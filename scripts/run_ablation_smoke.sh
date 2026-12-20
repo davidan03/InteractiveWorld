@@ -30,14 +30,23 @@ TTS_MODE="${TTS_MODE:-estimated}"
 VIDEO_MODE="${VIDEO_MODE:-$(command -v ffmpeg >/dev/null 2>&1 && echo failures || echo off)}"
 EXTRA_ARGS=("$@")
 
-TASKS=(
-  --task-id WATCH-34001
-  --task-id WATCH-14014
-  --task-id WATCH-103004
-  --task-id GUIDE-14015
-  --task-id GUIDE-14018
-  --task-id GUIDE-109009
-)
+TASKS=()
+if [[ -n "${TASK_IDS:-}" ]]; then
+  IFS=',' read -r -a _task_arr <<< "${TASK_IDS}"
+  for _tid in "${_task_arr[@]}"; do
+    [[ -n "${_tid}" ]] && TASKS+=(--task-id "${_tid}")
+  done
+else
+  TASKS=(
+    --task-id WATCH-34001
+    --task-id WATCH-14014
+    --task-id WATCH-103004
+    --task-id GUIDE-14015
+    --task-id GUIDE-14018
+    --task-id GUIDE-109009
+  )
+fi
+ARMS="${ARMS:-01_vanilla,02_latency,03_latency_tts_bargein}"
 
 COMMON_ARGS=(
   --assistant-provider "${ASSISTANT_PROVIDER}"
@@ -70,8 +79,23 @@ mkdir -p "${OUT_ROOT}"
 echo "git_commit=${GIT_SHA} seed=${SEED} assistant=${ASSISTANT_MODEL} human=${HUMAN_MODEL}" \
   > "${OUT_ROOT}/run_metadata.txt"
 
-run_arm "01_vanilla" --latency-mode off --tts-mode off
-run_arm "02_latency" --latency-mode measured --tts-mode off
-run_arm "03_latency_tts_bargein" --latency-mode measured --tts-mode "${TTS_MODE}" --barge-in
+IFS=',' read -r -a _arm_arr <<< "${ARMS}"
+for _arm in "${_arm_arr[@]}"; do
+  case "${_arm}" in
+    01_vanilla)
+      run_arm "01_vanilla" --latency-mode off --tts-mode off
+      ;;
+    02_latency)
+      run_arm "02_latency" --latency-mode measured --tts-mode off
+      ;;
+    03_latency_tts_bargein)
+      run_arm "03_latency_tts_bargein" --latency-mode measured --tts-mode "${TTS_MODE}" --barge-in
+      ;;
+    *)
+      echo "ERROR: unknown arm '${_arm}'" >&2
+      exit 2
+      ;;
+  esac
+done
 
 echo "Done. Results in ${OUT_ROOT}"
