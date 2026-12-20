@@ -11,82 +11,125 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+DEFAULT_MANIFEST = Path(__file__).resolve().parents[1] / "benchmark/tasks/manifest.json"
 
-def _load_arm(arm_dir: Path) -> dict[str, Any]:
+
+def _load_family_map(manifest_path: Path) -> dict[str, str]:
+    if not manifest_path.is_file():
+        return {}
+    data = json.loads(manifest_path.read_text())
+    return {
+        str(t["task_id"]): str(t.get("assigned_family") or "Unknown")
+        for t in data.get("tasks") or []
+        if "task_id" in t
+    }
+
+
+def _fmt_mean_std(xs: list[float], pct: bool = False) -> str:
+    if not xs:
+        return "—"
+    scale = 100.0 if pct else 1.0
+    mean = sum(xs) / len(xs)
+    if len(xs) < 2:
+        return f"{mean * scale:.1f}%" if pct else f"{mean:.2f}"
+    var = sum((x - mean) ** 2 for x in xs) / (len(xs) - 1)
+    std = math.sqrt(var)
+    if pct:
+        return f"{mean * scale:.1f}% ± {std * scale:.1f}%"
+    return f"{mean:.2f} ± {std:.2f}"
+
+
+def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    task_id = str(data.get("task_id") or path.stem)
+    native = data.get("native_taskpack_outcome") or {}
+    goal = data.get("task_goal") or {}
+    passed = bool(native.get("strict_success") or goal.get("met"))
+    mcr = float(goal.get("done", 0)) / float(goal["n"]) if goal.get("n") else None
+    counters = data.get("counters") or {}
+    lat = counters.get("latency") or {}
+    aud = counters.get("audio") or {}
+    return {
+        "task_id": task_id,
+        "family": family_map.get(task_id, "Unknown"),
+        "passed": passed,
+        "mcr": mcr,
+        "sim_s": float(lat["sim_time_s"]) if lat else None,
+        "infer_s": float(lat.get("mean_inference_latency_s", 0.0)) if lat else None,
+        "speech_s": float(aud.get("mean_assistant_speech_s", 0.0)) if aud else None,
+        "stale_s": float(lat.get("mean_staleness_s", 0.0)) if lat else None,
+        "timeliness": float(lat.get("mean_timeliness_score", 0.0)) if lat else None,
+        "inflight_act": int(lat.get("actions_elapsed_while_inflight", 0)) if lat else None,
+        "barge_ins": int(lat.get("barge_in_count", 0)) if lat else None,
+        "idle_waits": int(counters.get("latency_idle_wait_ticks", 0)) if lat else None,
+        "stop_reason": str(counters.get("stop_reason") or ""),
+    }
+
+
+def _aggregate(label: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
+    n = len(tasks)
+    passes = sum(1 for t in tasks if t["passed"])
+    mcr_vals = [t["mcr"] for t in tasks if t["mcr"] is not None]
+    sim_vals = [t["sim_s"] for t in tasks if t["sim_s"] is not None]
+    infer_vals = [t["infer_s"] for t in tasks if t["infer_s"] is not None]
+    speech_vals = [t["speech_s"] for t in tasks if t["speech_s"] is not None]
+    stale_vals = [t["stale_s"] for t in tasks if t["stale_s"] is not None]
+    timely_vals = [t["timeliness"] for t in tasks if t["timeliness"] is not None]
+    has_lat = bool(infer_vals)
+    return {
+        "arm": label,
+        "n": n,
+        "pass_pct": f"{100.0 * passes / n:.1f}% ({passes}/{n})" if n else "—",
+        "mcr_pct": _fmt_mean_std(mcr_vals, pct=True),
+        "sim_s": _fmt_mean_std(sim_vals),
+        "infer_s": _fmt_mean_std(infer_vals),
+        "speech_s": _fmt_mean_std(speech_vals),
+        "stale_s": _fmt_mean_std(stale_vals),
+        "timeliness": _fmt_mean_std(timely_vals),
+        "inflight_act": str(sum(t["inflight_act"] or 0 for t in tasks)) if has_lat else "—",
+        "barge_ins": str(sum(t["barge_ins"] or 0 for t in tasks)) if has_lat else "—",
+        "idle_waits": str(sum(t["idle_waits"] or 0 for t in tasks)) if has_lat else "—",
+    }
+
+
+def _load_arm_tasks(arm_dir: Path, family_map: dict[str, str]) -> list[dict[str, Any]]:
     eval_files = sorted(arm_dir.rglob("*_taskpack_eval.json"))
     if not eval_files:
         eval_files = sorted(
             p for p in arm_dir.rglob("*_eval.json") if not p.name.endswith("_taskpack_eval.json")
         )
-
-    n_tasks = 0
-    passes = 0
-    mcr_vals: list[float] = []
-    lat_infer: list[float] = []
-    lat_stale: list[float] = []
-    lat_timely: list[float] = []
-    sim_times: list[float] = []
-    speech_s: list[float] = []
-    inflight_actions = 0
-    barge_ins = 0
-
+    rows: list[dict[str, Any]] = []
     for path in eval_files:
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        n_tasks += 1
-        native = data.get("native_taskpack_outcome") or {}
-        goal = data.get("task_goal") or {}
-        if native.get("strict_success") or goal.get("met"):
-            passes += 1
-        if goal.get("n"):
-            mcr_vals.append(float(goal.get("done", 0)) / float(goal["n"]))
-        counters = data.get("counters") or {}
-        lat = counters.get("latency") or {}
-        if lat:
-            lat_infer.append(float(lat.get("mean_inference_latency_s", 0.0)))
-            lat_stale.append(float(lat.get("mean_staleness_s", 0.0)))
-            lat_timely.append(float(lat.get("mean_timeliness_score", 0.0)))
-            sim_times.append(float(lat.get("sim_time_s", 0.0)))
-            inflight_actions += int(lat.get("actions_elapsed_while_inflight", 0))
-            barge_ins += int(lat.get("barge_in_count", 0))
-        aud = counters.get("audio") or {}
-        if aud:
-            speech_s.append(float(aud.get("mean_assistant_speech_s", 0.0)))
+        row = _extract_task_row(path, family_map)
+        if row is not None:
+            rows.append(row)
+    return rows
 
-    def _mean(xs: list[float]) -> str:
-        return f"{sum(xs) / len(xs):.2f}" if xs else "—"
 
-    return {
-        "arm": arm_dir.name,
-        "n": n_tasks,
-        "pass_pct": f"{100.0 * passes / n_tasks:.1f}%" if n_tasks else "—",
-        "mcr_pct": f"{100.0 * sum(mcr_vals) / len(mcr_vals):.1f}%" if mcr_vals else "—",
-        "sim_s": _mean(sim_times),
-        "infer_s": _mean(lat_infer),
-        "speech_s": _mean(speech_s),
-        "stale_s": _mean(lat_stale),
-        "timeliness": _mean(lat_timely),
-        "inflight_act": str(inflight_actions) if lat_infer else "—",
-        "barge_ins": str(barge_ins) if lat_infer else "—",
-    }
+def _load_arm(arm_dir: Path, family_map: dict[str, str] | None = None) -> dict[str, Any]:
+    tasks = _load_arm_tasks(arm_dir, family_map or {})
+    return _aggregate(arm_dir.name, tasks)
 
 
 def format_markdown_table(rows: list[dict[str, Any]]) -> str:
     header = (
-        "| Arm | n | Pass | MCR | Sim (s) | Infer (s) | Speech (s) | Stale (s) | Timeliness | In-Flight Act | Barge-Ins |\n"
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| Arm | n | Pass | MCR | Sim (s) | Infer (s) | Speech (s) | Stale (s) | Timeliness | In-Flight Act | Barge-Ins | Idle Waits |\n"
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     )
     lines = [header]
     for r in rows:
         lines.append(
             f"| {r['arm']} | {r['n']} | {r['pass_pct']} | {r['mcr_pct']} | "
             f"{r['sim_s']} | {r['infer_s']} | {r['speech_s']} | {r['stale_s']} | "
-            f"{r['timeliness']} | {r['inflight_act']} | {r['barge_ins']} |"
+            f"{r['timeliness']} | {r['inflight_act']} | {r['barge_ins']} | {r['idle_waits']} |"
         )
     return "\n".join(lines)
 
@@ -94,10 +137,51 @@ def format_markdown_table(rows: list[dict[str, Any]]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Summarize ablation run directory.")
     parser.add_argument("run_root", type=Path, help="Parent directory containing arm subdirs")
+    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--per-family", action="store_true", help="Also print per-family rows")
+    parser.add_argument("--per-task", action="store_true", help="Also print per-task comparison")
     args = parser.parse_args(argv)
+    family_map = _load_family_map(args.manifest)
     arm_dirs = sorted(p for p in args.run_root.iterdir() if p.is_dir())
-    rows = [_load_arm(d) for d in arm_dirs]
+    arm_tasks = {d.name: _load_arm_tasks(d, family_map) for d in arm_dirs}
+    rows = [_aggregate(name, tasks) for name, tasks in arm_tasks.items()]
     print(format_markdown_table(rows))
+    if args.per_family:
+        fam_rows: list[dict[str, Any]] = []
+        for name, tasks in arm_tasks.items():
+            by_fam: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for t in tasks:
+                by_fam[t["family"]].append(t)
+            for fam in sorted(by_fam):
+                fam_rows.append(_aggregate(f"{name} / {fam}", by_fam[fam]))
+        if fam_rows:
+            print("\n### Per-Family Breakdown\n")
+            print(format_markdown_table(fam_rows))
+    if args.per_task:
+        task_ids = sorted({t["task_id"] for tasks in arm_tasks.values() for t in tasks})
+        if task_ids:
+            arm_names = list(arm_tasks.keys())
+            print("\n### Per-Task Comparison\n")
+            print("| Task | Family | " + " | ".join(arm_names) + " |")
+            print("| :--- | :--- | " + " | ".join(":---" for _ in arm_names) + " |")
+            by_arm_id = {
+                name: {t["task_id"]: t for t in tasks} for name, tasks in arm_tasks.items()
+            }
+            for tid in task_ids:
+                cells = []
+                for name in arm_names:
+                    t = by_arm_id[name].get(tid)
+                    if not t:
+                        cells.append("—")
+                    else:
+                        mark = "PASS" if t["passed"] else "FAIL"
+                        extra = (
+                            f" ({t['inflight_act']} act, {t['barge_ins']} bi)"
+                            if t["inflight_act"] is not None
+                            else ""
+                        )
+                        cells.append(f"{mark}{extra}")
+                print(f"| {tid} | {family_map.get(tid, 'Unknown')} | " + " | ".join(cells) + " |")
     return 0
 
 
