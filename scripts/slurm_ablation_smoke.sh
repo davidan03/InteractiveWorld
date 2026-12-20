@@ -67,8 +67,16 @@ export HF_HUB_OFFLINE=1
 export no_proxy="127.0.0.1,localhost,${no_proxy:-}"
 export NO_PROXY="${no_proxy}"
 export PYTHONUNBUFFERED=1
+export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-300}"
+LOCAL_CACHE_DIR="/tmp/iw_vllm_cache_${SLURM_JOB_ID:-$$}"
+mkdir -p "${LOCAL_CACHE_DIR}"
+export XDG_CACHE_HOME="${LOCAL_CACHE_DIR}/xdg"
+export VLLM_CACHE_ROOT="${LOCAL_CACHE_DIR}/vllm"
+export TRITON_CACHE_DIR="${LOCAL_CACHE_DIR}/triton"
+export TORCHINDUCTOR_CACHE_DIR="${LOCAL_CACHE_DIR}/inductor"
 source "${ASSETS_ENV}"
 
+ENFORCE_EAGER="${ENFORCE_EAGER:-1}"
 VLLM_ARGS=(
   --model "${MODEL_PATH}"
   --served-model-name "${MODEL}"
@@ -77,6 +85,9 @@ VLLM_ARGS=(
   --gpu-memory-utilization "${GPU_MEM_UTIL}"
   --max-model-len "${MAX_MODEL_LEN}"
 )
+if [[ "${ENFORCE_EAGER}" == "1" ]]; then
+  VLLM_ARGS+=(--enforce-eager)
+fi
 if [[ -n "${CHAT_TEMPLATE_KWARGS}" ]]; then
   VLLM_ARGS+=(--default-chat-template-kwargs "${CHAT_TEMPLATE_KWARGS}")
 fi
