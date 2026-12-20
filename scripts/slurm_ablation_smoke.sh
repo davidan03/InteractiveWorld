@@ -21,7 +21,7 @@ set -euo pipefail
 
 REPO_ROOT="/mmfs1/gscratch/krishna/dan29/interaction-models"
 ASSETS_ENV="/mmfs1/gscratch/krishna/dan29/interactiveworld-assets/env.sh"
-VLLM_ENV="${VLLM_ENV:-qwen35-serve}"
+VLLM_ENV="${VLLM_ENV:-vllm}"
 VLLM_PYTHON="/mmfs1/gscratch/krishna/dan29/conda/envs/${VLLM_ENV}/bin/python"
 if [[ ! -x "${VLLM_PYTHON}" ]]; then
   VLLM_PYTHON="/mmfs1/gscratch/cse/dan29/conda/envs/${VLLM_ENV}/bin/python"
