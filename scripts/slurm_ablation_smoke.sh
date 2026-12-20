@@ -67,6 +67,7 @@ export HF_HUB_OFFLINE=1
 export no_proxy="127.0.0.1,localhost,${no_proxy:-}"
 export NO_PROXY="${no_proxy}"
 export PYTHONUNBUFFERED=1
+export VLLM_USE_FLASHINFER_SAMPLER=0
 export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-900}"
 LOCAL_CACHE_DIR="/tmp/iw_vllm_cache_${SLURM_JOB_ID:-$$}"
 mkdir -p "${LOCAL_CACHE_DIR}"
