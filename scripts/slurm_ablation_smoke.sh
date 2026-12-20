@@ -67,7 +67,7 @@ export HF_HUB_OFFLINE=1
 export no_proxy="127.0.0.1,localhost,${no_proxy:-}"
 export NO_PROXY="${no_proxy}"
 export PYTHONUNBUFFERED=1
-export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-300}"
+export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-900}"
 LOCAL_CACHE_DIR="/tmp/iw_vllm_cache_${SLURM_JOB_ID:-$$}"
 mkdir -p "${LOCAL_CACHE_DIR}"
 export XDG_CACHE_HOME="${LOCAL_CACHE_DIR}/xdg"
@@ -113,7 +113,7 @@ cleanup() {
 trap cleanup EXIT
 
 VLLM_READY=0
-for i in $(seq 1 300); do
+for i in $(seq 1 900); do
   if curl --noproxy '*' -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1; then
     echo "vLLM ready after $((i * 2))s"
     VLLM_READY=1
@@ -127,7 +127,7 @@ for i in $(seq 1 300); do
   sleep 2
 done
 if [[ "${VLLM_READY}" -ne 1 ]]; then
-  echo "ERROR: vLLM did not become ready within 600s. Tail of log:" >&2
+  echo "ERROR: vLLM did not become ready within 1800s. Tail of log:" >&2
   tail -n 60 "${OUT_ROOT}/vllm_server.log" >&2
   exit 1
 fi
