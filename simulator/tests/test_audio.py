@@ -19,6 +19,12 @@ for _p in (_REPO_ROOT, _INTERACTION_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from simulator.interaction.assistant_backend import (
+    _gemini_parts,
+    _openai_content,
+    _split_messages,
+    _wire_messages,
+)
 from simulator.interaction.audio import (
     _read_wav_pcm,
     AudioChannel,
@@ -111,6 +117,42 @@ class AudioUnitTest(unittest.TestCase):
             self.assertEqual(summary["assistant_utterances"], 1)
             self.assertEqual(summary["human_utterances"], 1)
             self.assertGreater(summary["total_assistant_speech_s"], 1.0)
+
+    def test_native_audio_wire_serialization_openai_and_gemini(self) -> None:
+        cfg = AudioConfig(tts_mode="estimated", words_per_second=2.5, base_overhead_s=0.1)
+        utt = EstimatedTTSAdapter(cfg).synthesize("Grab the cup")
+        b64 = utt.to_wav_b64()
+        self.assertTrue(len(b64) > 20)
+
+        sys_p, imgs, text, audios = _split_messages(
+            [
+                {"role": "system", "content": "sys"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Latest segment."},
+                        {"type": "audio_wav_b64", "data": b64},
+                    ],
+                },
+            ]
+        )
+        self.assertEqual(sys_p, "sys")
+        self.assertEqual(imgs, [])
+        self.assertEqual(text, "Latest segment.")
+        self.assertEqual(audios, [b64])
+
+        rows = _wire_messages(
+            {"messages": [{"role": "user", "text": text, "audio_wav_b64": audios}]}
+        )
+        oa = _openai_content(rows[0])
+        self.assertIsInstance(oa, list)
+        self.assertEqual(oa[1]["type"], "input_audio")
+        self.assertEqual(oa[1]["input_audio"]["format"], "wav")
+        self.assertEqual(oa[1]["input_audio"]["data"], b64)
+
+        gm = _gemini_parts(rows[0])
+        self.assertEqual(gm[1]["inline_data"]["mime_type"], "audio/wav")
+        self.assertEqual(gm[1]["inline_data"]["data"], b64)
 
 
 class AudioLatencyIntegrationTest(unittest.TestCase):

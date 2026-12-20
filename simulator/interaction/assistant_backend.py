@@ -226,10 +226,11 @@ def _pil_to_png_bytes(image: Any) -> bytes:
     return buffer.getvalue()
 
 
-def _split_messages(messages: list[dict]) -> tuple[str, list[Any], str]:
+def _split_messages(messages: list[dict]) -> tuple[str, list[Any], str, list[str]]:
     system = ""
     images: list[Any] = []
     texts: list[str] = []
+    audios_b64: list[str] = []
     for message in messages:
         if message.get("role") == "system":
             system = str(message.get("content") or "")
@@ -245,7 +246,11 @@ def _split_messages(messages: list[dict]) -> tuple[str, list[Any], str]:
                 images.append(block["image"])
             elif block.get("type") == "text":
                 texts.append(str(block.get("text") or ""))
-    return system, images, "\n".join(text for text in texts if text)
+            elif block.get("type") == "audio_wav_b64":
+                b64 = str(block.get("data") or "")
+                if b64:
+                    audios_b64.append(b64)
+    return system, images, "\n".join(text for text in texts if text), audios_b64
 
 
 def _history_with_temporal_images(
@@ -510,7 +515,7 @@ class HttpJsonAssistant(AssistantBackend):
         )
 
     def generate(self, messages: list[dict]) -> str:
-        system, images, text = _split_messages(messages)
+        system, images, text, audios_b64 = _split_messages(messages)
         if system:
             self.system = system
         encoded_images = [
@@ -520,6 +525,8 @@ class HttpJsonAssistant(AssistantBackend):
         turn: dict[str, Any] = {"role": "user", "text": text}
         if encoded_images:
             turn["images_b64"] = encoded_images
+        if audios_b64:
+            turn["audio_wav_b64"] = list(audios_b64)
         self._history.append(turn)
         self._frame_provenance_batches.append(
             _current_capture_provenance(self.capture, len(encoded_images))
@@ -707,20 +714,29 @@ def _wire_messages(request: Mapping[str, object]) -> list[dict[str, object]]:
             raise AssistantBackendError(
                 f"model request message {index} images_b64 must be a string list"
             )
-        rows.append(
-            {
-                "role": role,
-                "text": str(raw.get("text") or ""),
-                "images_b64": list(raw_images),
-            }
-        )
+        raw_audios = raw.get("audio_wav_b64") or []
+        if not isinstance(raw_audios, list) or not all(
+            isinstance(value, str) for value in raw_audios
+        ):
+            raise AssistantBackendError(
+                f"model request message {index} audio_wav_b64 must be a string list"
+            )
+        row_out: dict[str, object] = {
+            "role": role,
+            "text": str(raw.get("text") or ""),
+            "images_b64": list(raw_images),
+        }
+        if raw_audios:
+            row_out["audio_wav_b64"] = list(raw_audios)
+        rows.append(row_out)
     return rows
 
 
 def _openai_content(row: Mapping[str, object]) -> str | list[dict[str, object]]:
     text = str(row.get("text") or "")
     images = row.get("images_b64") or []
-    if not images:
+    audios = row.get("audio_wav_b64") or []
+    if not images and not audios:
         return text
     blocks: list[dict[str, object]] = []
     if text:
@@ -731,6 +747,13 @@ def _openai_content(row: Mapping[str, object]) -> str | list[dict[str, object]]:
             "image_url": {"url": f"data:image/png;base64,{image}"},
         }
         for image in images
+    )
+    blocks.extend(
+        {
+            "type": "input_audio",
+            "input_audio": {"data": audio, "format": "wav"},
+        }
+        for audio in audios
     )
     return blocks
 
@@ -762,6 +785,10 @@ def _gemini_parts(row: Mapping[str, object]) -> list[dict[str, object]]:
     parts.extend(
         {"inline_data": {"mime_type": "image/png", "data": image}}
         for image in row.get("images_b64") or []
+    )
+    parts.extend(
+        {"inline_data": {"mime_type": "audio/wav", "data": audio}}
+        for audio in row.get("audio_wav_b64") or []
     )
     return parts or [{"text": " "}]
 

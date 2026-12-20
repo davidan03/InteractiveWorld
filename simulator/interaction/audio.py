@@ -22,6 +22,8 @@ Design goals:
 
 from __future__ import annotations
 
+import base64
+import io
 import math
 import os
 import shutil
@@ -192,6 +194,18 @@ class AudioUtterance:
             wf.writeframes(self.pcm_bytes)
         self.wav_path = str(target)
         return self.wav_path
+
+    def to_wav_b64(self) -> str:
+        """Encode 16-bit mono PCM as a base64 RIFF WAV string for omni APIs."""
+        if not self.pcm_bytes:
+            return ""
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(self.sample_rate)
+            wf.writeframes(self.pcm_bytes)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
 
     def summary_dict(self) -> dict[str, Any]:
         return {
