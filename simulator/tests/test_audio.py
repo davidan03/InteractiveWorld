@@ -373,6 +373,187 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
             any((p.get("inline_data") or {}).get("mime_type") == "audio/wav" for p in gem)
         )
 
+    def test_interaction_in_flight_idle_and_partial_say_isolation(self) -> None:
+        from simulator.interaction.episode_loop import _interaction_human_command
+        from simulator.interaction.taskpack_interaction import (
+            HumanTurnContext,
+            TaskPackInteractionSession,
+        )
+
+        # 1. Idle turn while assistant is silently thinking: must NOT invoke Human LLM
+        class _IdleInteraction:
+            def __init__(self) -> None:
+                self.seen_speech: list[str] = []
+
+            def prepare_human_turn(self, speech: str, pending: list) -> HumanTurnContext:
+                self.seen_speech.append(speech)
+                return HumanTurnContext(
+                    source="idle",
+                    new_assistant_speech="",
+                    active_instruction="",
+                    private_plan="",
+                    receives_frames=False,
+                )
+
+        proto = _MockProto()
+        idle_inter = _IdleInteraction()
+        cmd, from_q, turn = _interaction_human_command(
+            proto,
+            idle_inter,
+            {"held": []},
+            {
+                "mode": "silence",
+                "say": "",
+                "partial_say": "",
+                "_in_flight_wait": True,
+                "done": False,
+            },
+            [],
+        )
+        self.assertIsNone(cmd)
+        self.assertFalse(from_q)
+        self.assertEqual(turn.source, "idle")
+        self.assertEqual(idle_inter.seen_speech, [""])
+
+        # 2. Mid-playback partial_say must NOT pollute prepare_human_turn state
+        class _WatchInteraction:
+            def __init__(self) -> None:
+                self.seen_speech: list[str] = []
+                self._watch_assistant_ever_spoken = False
+                self.active_instruction = ""
+
+            def prepare_human_turn(self, speech: str, pending: list) -> HumanTurnContext:
+                self.seen_speech.append(speech)
+                if speech.strip():
+                    self._watch_assistant_ever_spoken = True
+                    self.active_instruction = speech
+                return HumanTurnContext(
+                    source="queued",
+                    new_assistant_speech="",
+                    active_instruction=self.active_instruction,
+                    private_plan="",
+                    receives_frames=False,
+                    preempt_queue=bool(speech.strip() and pending),
+                )
+
+            def human_observation(self, obs: dict, turn: HumanTurnContext) -> dict:
+                return dict(obs)
+
+        class _QueuedProto(_MockProto):
+            def __init__(self, **kwargs) -> None:
+                super().__init__(**kwargs)
+                self._pending_human_say = ""
+
+            def _apply_interaction_human_policy(self, obs, fam, cmds):
+                return list(cmds), ""
+
+        qproto = _QueuedProto(initial_pending_cmds=["[Walk] <table_1> (1)"])
+        watch_inter = _WatchInteraction()
+        cmd2, from_q2, turn2 = _interaction_human_command(
+            qproto,
+            watch_inter,
+            {"held": []},
+            {
+                "mode": "silence",
+                "say": "",
+                "partial_say": '[Assistant is currently speaking — heard so far: "Stop..."]',
+                "_in_flight_wait": True,
+                "done": False,
+            },
+            [],
+        )
+        self.assertEqual(watch_inter.seen_speech, [""])
+        self.assertFalse(watch_inter._watch_assistant_ever_spoken)
+        self.assertEqual(watch_inter.active_instruction, "")
+        self.assertTrue(from_q2)
+        self.assertEqual(cmd2, "[Walk] <table_1> (1)")
+
+    def test_end_to_end_real_http_backend_dlog_and_iocapture(self) -> None:
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from simulator.interaction.assistant_backend import make_backend
+        from simulator.interaction.io_capture import IOCapture
+        from simulator.physical_world.dialogue_log import DialogueLog
+
+        replies = iter(["$interrupt$Grab the red mug now.", "$done$"])
+        seen_bodies: list[dict] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                seen_bodies.append(json.loads(self.rfile.read(length).decode("utf-8")))
+                text = next(replies, "$done$")
+                resp = json.dumps(
+                    {
+                        "id": "cmpl-test",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": text},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def log_message(self, fmt: str, *args) -> None:
+                return None
+
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cap = IOCapture(tmp, "e2e_test", {"model": "Qwen/Qwen3.5-9B"})
+                dlog = DialogueLog(str(Path(tmp) / "dialogue.jsonl"), task_id="test_task", tag="e2e_test")
+                backend = make_backend(
+                    "openai-compatible",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                    model="Qwen/Qwen3.5-9B",
+                    timeout_s=10.0,
+                )
+                backend.capture = cap
+                env = _MockEnv(frames_per_step=12)
+                proto = _MockProto(max_ticks=6, human_responses=["[Grab] <mug> (1)"])
+                args = _make_args(
+                    latency_mode="measured",
+                    latency_scale=1.0,
+                    barge_in=True,
+                    tts_mode="estimated",
+                    tts_words_per_second=2.5,
+                    save_audio_dir=str(Path(tmp) / "audio"),
+                )
+                run_episode(
+                    env,
+                    proto,
+                    backend,
+                    dlog,
+                    args,
+                    {"frames": ["init_0"], "held": [], "score": {"success": False}},
+                )
+                counters = eval_counters(proto, backend)
+                dlog.close(counters=counters, stop_reason=proto._stop_reason)
+                cap_summary = cap.close(summary=counters)
+                # Ensure all emitted payloads are strictly JSON-serializable
+                encoded = json.dumps({"counters": counters, "cap": cap_summary})
+                self.assertIn("latency", encoded)
+                self.assertIn("audio", encoded)
+                self.assertEqual(proto._stop_reason, "assistant_done")
+                self.assertEqual(env.executed, ["[Grab] <mug> (1)"])
+                self.assertEqual(len(seen_bodies), 2)
+                self.assertTrue(list((Path(tmp) / "audio").glob("tick*.wav")))
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

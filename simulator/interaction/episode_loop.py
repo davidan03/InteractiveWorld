@@ -2007,6 +2007,12 @@ def _interaction_human_command(
         )
         return command, True, turn
 
+    if (
+        assistant.get("_in_flight_wait")
+        and turn.source == "idle"
+        and not assistant.get("partial_say")
+    ):
+        return None, False, turn
     human_frames = frames if turn.receives_frames else []
     human_observation = interaction.human_observation(
         {
@@ -2028,7 +2034,7 @@ def _interaction_human_command(
         command, row = _model_interaction_human_command(
             proto,
             human_observation,
-            turn.new_assistant_speech,
+            turn.new_assistant_speech or str(assistant.get("partial_say") or ""),
             human_frames,
         )
     finally:
@@ -2701,7 +2707,13 @@ def run_episode(  # noqa: C901
                         partial_say = (
                             f'[Assistant is currently speaking — heard so far: "{prefix_text}..."]'
                         )
-                a_out = {"mode": "silence", "say": partial_say, "done": False}
+                a_out = {
+                    "mode": "silence",
+                    "say": "",
+                    "partial_say": partial_say,
+                    "_in_flight_wait": True,
+                    "done": False,
+                }
                 raw = ""
                 decision_raw = ""
                 turn_metadata = {}
@@ -2846,7 +2858,13 @@ def run_episode(  # noqa: C901
                         text=f"delay={in_flight_item.total_delay_s:.2f}s",
                         ref=f"deliver_at_s={in_flight_item.deliver_at_s:.2f}",
                     )
-                    a_out = {"mode": "silence", "say": "", "done": False}
+                    a_out = {
+                        "mode": "silence",
+                        "say": "",
+                        "partial_say": "",
+                        "_in_flight_wait": True,
+                        "done": False,
+                    }
         if not assistant_in_flight_wait:
             recovery_budget.note_assistant(
                 mode=str(a_out.get("mode") or "silence"),
@@ -3016,7 +3034,9 @@ def run_episode(  # noqa: C901
                 t0 = time.perf_counter()
                 cmd = proto._human_command(
                     human_obs(obs, activity) if activity else obs,
-                    proto._merge_carried_say(a_out.get("say", "")),
+                    proto._merge_carried_say(
+                        a_out.get("say", "") or a_out.get("partial_say", "")
+                    ),
                     human_frames,
                 )
                 proto._n["human_calls"] += 1
