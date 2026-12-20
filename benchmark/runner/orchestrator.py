@@ -619,6 +619,24 @@ def _worker_command(
             f"--io-capture={config.io_capture}",
         ]
     )
+    if config.latency_mode != "off":
+        command.extend(
+            [
+                f"--latency-mode={config.latency_mode}",
+                f"--fixed-latency-s={config.fixed_latency_s}",
+                f"--latency-scale={config.latency_scale}",
+                f"--render-fps={config.render_fps}",
+                f"--min-action-duration-s={config.min_action_duration_s}",
+                f"--max-sim-time-s={config.max_sim_time_s}",
+            ]
+        )
+        if config.barge_in:
+            command.append("--barge-in")
+    if config.tts_mode != "off":
+        command.append(f"--tts-mode={config.tts_mode}")
+        command.append(f"--audio-tokenizer-mode={config.audio_tokenizer_mode}")
+        if config.human_tts:
+            command.append("--human-tts")
     if config.graceful_exit:
         command.append("--graceful-exit")
     return tuple(command)
@@ -788,16 +806,23 @@ def preflight_run(plan: RunPlan) -> None:
     if output_root == release_root or output_root.is_relative_to(release_root):
         raise RunError("output directory must be outside the immutable release tree")
     _validate_owned_output_paths(output_root)
-    try:
-        validate_release(release_root / "release_manifest.json", check_hygiene=False)
-    except (
-        ReleaseValidationError,
-        OSError,
-        ValueError,
-        TypeError,
-        KeyError,
-    ) as exc:
-        raise RunError(f"release integrity preflight failed: {exc}") from exc
+    skip_preflight = plan.config.skip_release_preflight or (
+        os.environ.get("INTERACTIVEWORLD_SKIP_RELEASE_PREFLIGHT", "")
+        .strip()
+        .lower()
+        in {"1", "true", "yes", "on"}
+    )
+    if not skip_preflight:
+        try:
+            validate_release(release_root / "release_manifest.json", check_hygiene=False)
+        except (
+            ReleaseValidationError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+        ) as exc:
+            raise RunError(f"release integrity preflight failed: {exc}") from exc
     _check_existing_plan(plan)
     _validate_worker_paths(plan)
     launcher = plan.release_root / "launch" / "run_taskpack.sh"

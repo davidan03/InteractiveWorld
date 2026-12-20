@@ -1,0 +1,422 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Real-time simulation clock and asynchronous assistant latency layer.
+
+Separates simulation time from wall-clock assistant inference latency (and future
+TTS speaking duration). When enabled (``mode`` in ``{"fixed", "measured"}``):
+
+* Assistant responses generated at ``sim_time_s`` with delay ``delay_s`` are
+  buffered in-flight until ``deliver_at_s = sim_time_s + delay_s``.
+* While an assistant response is in flight, the human continues executing queued
+  or default (e.g. WATCH) actions; each executed action advances ``sim_time_s``
+  by its rendered physical duration ``max(min_action_duration_s, frames / render_fps)``.
+* If the human has no action to execute while waiting for an in-flight response,
+  ``sim_time_s`` advances to ``deliver_at_s`` (counted as idle wait time).
+* When ``mode == "off"`` (the default), the loop behaves identically to the
+  original synchronous InteractiveBench protocol.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+LATENCY_MODES: tuple[str, ...] = ("off", "fixed", "measured")
+DEFAULT_RENDER_FPS: float = 12.0
+DEFAULT_MIN_ACTION_DURATION_S: float = 0.5
+DEFAULT_FIXED_DELAY_S: float = 2.0
+DEFAULT_REPLY_WINDOW_S: tuple[float, float] = (1.0, 5.0)
+DEFAULT_URGENT_WINDOW_S: tuple[float, float] = (0.5, 2.0)
+
+
+def piecewise_latency_score(
+    delay_s: float,
+    full_credit_s: float = 1.0,
+    zero_credit_s: float = 5.0,
+) -> float:
+    """Piecewise-linear timeliness score q_L(delta; a, b) in [0, 100].
+
+    Returns 100.0 when ``delay_s <= full_credit_s``, 0.0 when
+    ``delay_s >= zero_credit_s``, and linearly interpolates in between.
+    """
+    delay = max(0.0, float(delay_s))
+    a = float(full_credit_s)
+    b = float(zero_credit_s)
+    if b <= a:
+        return 100.0 if delay <= a else 0.0
+    if delay <= a:
+        return 100.0
+    if delay >= b:
+        return 0.0
+    return 100.0 * (b - delay) / (b - a)
+
+
+@dataclass(frozen=True)
+class LatencyConfig:
+    """Configuration for real-time simulation clock and assistant latency."""
+
+    mode: str = "off"
+    fixed_delay_s: float = DEFAULT_FIXED_DELAY_S
+    latency_scale: float = 1.0
+    min_delay_s: float = 0.0
+    max_delay_s: float = 0.0
+    render_fps: float = DEFAULT_RENDER_FPS
+    min_action_duration_s: float = DEFAULT_MIN_ACTION_DURATION_S
+    max_sim_time_s: float = 0.0
+    barge_in: bool = False
+    reply_window_s: tuple[float, float] = DEFAULT_REPLY_WINDOW_S
+    urgent_window_s: tuple[float, float] = DEFAULT_URGENT_WINDOW_S
+
+    def __post_init__(self) -> None:
+        if self.mode not in LATENCY_MODES:
+            raise ValueError(
+                f"invalid latency mode {self.mode!r}; expected one of {LATENCY_MODES}"
+            )
+        if self.fixed_delay_s < 0.0:
+            raise ValueError("fixed_delay_s must be >= 0")
+        if self.latency_scale < 0.0:
+            raise ValueError("latency_scale must be >= 0")
+        if self.min_delay_s < 0.0 or self.max_delay_s < 0.0:
+            raise ValueError("min_delay_s and max_delay_s must be >= 0")
+        if self.max_delay_s > 0.0 and self.max_delay_s < self.min_delay_s:
+            raise ValueError("max_delay_s must be >= min_delay_s when set")
+        if self.render_fps <= 0.0:
+            raise ValueError("render_fps must be > 0")
+        if self.min_action_duration_s < 0.0:
+            raise ValueError("min_action_duration_s must be >= 0")
+        if self.max_sim_time_s < 0.0:
+            raise ValueError("max_sim_time_s must be >= 0")
+
+    @property
+    def enabled(self) -> bool:
+        return self.mode != "off"
+
+    @classmethod
+    def from_namespace(cls, args: Any) -> LatencyConfig:
+        """Build a LatencyConfig from an argparse.Namespace with safe defaults."""
+        if args is None:
+            return cls()
+        mode = str(getattr(args, "latency_mode", "off") or "off").strip().lower()
+        return cls(
+            mode=mode,
+            fixed_delay_s=float(
+                getattr(args, "fixed_latency_s", DEFAULT_FIXED_DELAY_S)
+                if getattr(args, "fixed_latency_s", None) is not None
+                else DEFAULT_FIXED_DELAY_S
+            ),
+            latency_scale=float(
+                getattr(args, "latency_scale", 1.0)
+                if getattr(args, "latency_scale", None) is not None
+                else 1.0
+            ),
+            min_delay_s=float(getattr(args, "min_latency_s", 0.0) or 0.0),
+            max_delay_s=float(getattr(args, "max_latency_s", 0.0) or 0.0),
+            render_fps=float(
+                getattr(args, "render_fps", DEFAULT_RENDER_FPS) or DEFAULT_RENDER_FPS
+            ),
+            min_action_duration_s=float(
+                getattr(args, "min_action_duration_s", DEFAULT_MIN_ACTION_DURATION_S)
+                if getattr(args, "min_action_duration_s", None) is not None
+                else DEFAULT_MIN_ACTION_DURATION_S
+            ),
+            max_sim_time_s=float(getattr(args, "max_sim_time_s", 0.0) or 0.0),
+            barge_in=bool(getattr(args, "barge_in", False)),
+        )
+
+
+@dataclass
+class InFlightResponse:
+    """An assistant response generated at ``dispatched_at_s`` awaiting delivery."""
+
+    dispatched_at_tick: int
+    dispatched_at_s: float
+    inference_latency_s: float
+    speech_duration_s: float
+    deliver_at_s: float
+    a_out: dict[str, Any]
+    raw: str = ""
+    decision_raw: str = ""
+    turn_metadata: dict[str, Any] = field(default_factory=dict)
+    heard_at_dispatch: str = ""
+    n_frames_at_dispatch: int = 0
+    audio_utterance: Any = None
+    actions_elapsed_while_inflight: int = 0
+    commands_while_inflight: list[str] = field(default_factory=list)
+
+    @property
+    def total_delay_s(self) -> float:
+        return max(0.0, self.deliver_at_s - self.dispatched_at_s)
+
+    def played_fraction(self, sim_time_s: float) -> float:
+        """Fraction [0, 1] of TTS speech playback completed by ``sim_time_s``.
+
+        Provides a playback-aligned speech hook for Step 2 (audio/TTS barge-in).
+        """
+        speech_start_s = self.dispatched_at_s + self.inference_latency_s
+        if self.speech_duration_s <= 0.0:
+            return 1.0 if sim_time_s >= speech_start_s else 0.0
+        if sim_time_s <= speech_start_s:
+            return 0.0
+        if sim_time_s >= self.deliver_at_s:
+            return 1.0
+        return (sim_time_s - speech_start_s) / self.speech_duration_s
+
+
+class SimulationClock:
+    """Tracks physical simulation time and buffers in-flight assistant turns."""
+
+    def __init__(self, config: LatencyConfig | None = None) -> None:
+        self.config: LatencyConfig = config or LatencyConfig()
+        self.sim_time_s: float = 0.0
+        self.total_idle_wait_s: float = 0.0
+        self.total_action_time_s: float = 0.0
+        self.total_actions: int = 0
+        self.in_flight: InFlightResponse | None = None
+        self.deliveries: list[dict[str, Any]] = []
+        self.barge_ins: list[dict[str, Any]] = []
+        self._last_action_duration_s: float = 0.0
+
+    @property
+    def enabled(self) -> bool:
+        return self.config.enabled
+
+    @property
+    def has_in_flight(self) -> bool:
+        return self.in_flight is not None
+
+    def compute_inference_delay_s(self, measured_gen_s: float) -> float:
+        """Compute simulated inference delay in seconds for the configured mode."""
+        if self.config.mode == "off":
+            return 0.0
+        if self.config.mode == "fixed":
+            delay = self.config.fixed_delay_s
+        else:
+            delay = max(0.0, float(measured_gen_s)) * self.config.latency_scale
+        if self.config.min_delay_s > 0.0:
+            delay = max(delay, self.config.min_delay_s)
+        if self.config.max_delay_s > 0.0:
+            delay = min(delay, self.config.max_delay_s)
+        return delay
+
+    def action_duration_s(self, frame_count: int) -> float:
+        """Convert rendered frame count at ``render_fps`` into physical seconds."""
+        rendered_s = max(0, int(frame_count)) / self.config.render_fps
+        return max(self.config.min_action_duration_s, rendered_s)
+
+    def schedule_response(
+        self,
+        *,
+        tick: int,
+        a_out: dict[str, Any],
+        measured_gen_s: float,
+        speech_duration_s: float = 0.0,
+        raw: str = "",
+        decision_raw: str = "",
+        turn_metadata: dict[str, Any] | None = None,
+        heard_at_dispatch: str = "",
+        n_frames_at_dispatch: int = 0,
+        audio_utterance: Any = None,
+    ) -> InFlightResponse:
+        """Buffer an assistant response to arrive at ``sim_time_s + total_delay``."""
+        if self.in_flight is not None:
+            raise RuntimeError(
+                "cannot schedule a new assistant response while one is already in flight"
+            )
+        infer_s = self.compute_inference_delay_s(measured_gen_s)
+        speech_s = max(0.0, float(speech_duration_s)) if self.enabled else 0.0
+        deliver_at = self.sim_time_s + infer_s + speech_s
+        item = InFlightResponse(
+            dispatched_at_tick=int(tick),
+            dispatched_at_s=self.sim_time_s,
+            inference_latency_s=infer_s,
+            speech_duration_s=speech_s,
+            deliver_at_s=deliver_at,
+            a_out=dict(a_out),
+            raw=raw,
+            decision_raw=decision_raw,
+            turn_metadata=dict(turn_metadata or {}),
+            heard_at_dispatch=heard_at_dispatch,
+            n_frames_at_dispatch=int(n_frames_at_dispatch),
+            audio_utterance=audio_utterance,
+        )
+        self.in_flight = item
+        return item
+
+    def is_delivery_ready(self) -> bool:
+        """Return True if an in-flight response has reached its delivery timestamp."""
+        if self.in_flight is None:
+            return False
+        return self.sim_time_s + 1e-9 >= self.in_flight.deliver_at_s
+
+    def pop_ready_response(self, tick: int) -> tuple[InFlightResponse, dict[str, Any]] | None:
+        """Deliver and record the in-flight response if ``sim_time_s >= deliver_at_s``."""
+        if not self.is_delivery_ready():
+            return None
+        assert self.in_flight is not None
+        item = self.in_flight
+        self.in_flight = None
+        staleness_s = max(0.0, self.sim_time_s - item.dispatched_at_s)
+        mode = str(item.a_out.get("mode") or "silence")
+        window = (
+            self.config.urgent_window_s
+            if mode == "error"
+            else self.config.reply_window_s
+        )
+        timeliness = piecewise_latency_score(staleness_s, window[0], window[1])
+        record = {
+            "dispatched_at_tick": item.dispatched_at_tick,
+            "delivered_at_tick": int(tick),
+            "dispatched_at_s": round(item.dispatched_at_s, 3),
+            "delivered_at_s": round(self.sim_time_s, 3),
+            "inference_latency_s": round(item.inference_latency_s, 3),
+            "speech_duration_s": round(item.speech_duration_s, 3),
+            "staleness_s": round(staleness_s, 3),
+            "actions_elapsed_while_inflight": item.actions_elapsed_while_inflight,
+            "commands_while_inflight": list(item.commands_while_inflight),
+            "mode": mode,
+            "done": bool(item.a_out.get("done")),
+            "timeliness_score": round(timeliness, 2),
+        }
+        self.deliveries.append(record)
+        return item, record
+
+    def advance_for_action(self, frame_count: int, command: str = "") -> float:
+        """Advance simulation clock by an executed human action's physical duration."""
+        dt = self.action_duration_s(frame_count)
+        self.sim_time_s += dt
+        self.total_action_time_s += dt
+        self.total_actions += 1
+        self._last_action_duration_s = dt
+        if self.in_flight is not None:
+            self.in_flight.actions_elapsed_while_inflight += 1
+            if command:
+                self.in_flight.commands_while_inflight.append(command)
+        return dt
+
+    def interrupt_in_flight(
+        self,
+        tick: int,
+        *,
+        human_say: str,
+        reason: str = "human_barge_in",
+    ) -> dict[str, Any] | None:
+        """Cancel an in-flight assistant turn due to human barge-in.
+
+        Slices the assistant's audio and text at ``played_fraction(sim_time_s)``
+        so the listener only receives the played prefix and the assistant learns
+        exactly where it was cut off. Returns ``None`` if nothing is in flight
+        or playback has already finished.
+        """
+        if self.in_flight is None or self.is_delivery_ready():
+            return None
+        item = self.in_flight
+        frac = item.played_fraction(self.sim_time_s)
+        if frac >= 1.0:
+            return None
+        self.in_flight = None
+        full_text = str(item.a_out.get("say") or "").strip()
+        truncated_audio = None
+        if item.audio_utterance is not None and hasattr(
+            item.audio_utterance, "slice_by_fraction"
+        ):
+            truncated_audio = item.audio_utterance.slice_by_fraction(frac)
+            played_prefix = truncated_audio.text
+        else:
+            words = full_text.split()
+            if frac <= 0.0 or not words:
+                played_prefix = ""
+            else:
+                keep = max(1, int(len(words) * frac))
+                played_prefix = " ".join(words[:keep])
+        remainder = full_text[len(played_prefix) :].strip() if played_prefix else full_text
+        phase = "thinking" if frac <= 0.0 else "speaking"
+        record = {
+            "dispatched_at_tick": item.dispatched_at_tick,
+            "interrupted_at_tick": int(tick),
+            "dispatched_at_s": round(item.dispatched_at_s, 3),
+            "interrupted_at_s": round(self.sim_time_s, 3),
+            "phase": phase,
+            "reason": reason,
+            "played_fraction": round(frac, 4),
+            "played_prefix": played_prefix,
+            "cut_off_remainder": remainder,
+            "full_text": full_text,
+            "human_say": human_say,
+            "actions_elapsed_while_inflight": item.actions_elapsed_while_inflight,
+        }
+        self.barge_ins.append(record)
+        return {**record, "truncated_audio": truncated_audio}
+
+    def advance_for_idle_wait(self) -> float:
+        """Advance simulation clock to ``in_flight.deliver_at_s`` when human is idle."""
+        if self.in_flight is None:
+            return 0.0
+        wait_s = max(0.0, self.in_flight.deliver_at_s - self.sim_time_s)
+        if wait_s > 0.0:
+            self.sim_time_s = self.in_flight.deliver_at_s
+            self.total_idle_wait_s += wait_s
+        return wait_s
+
+    def budget_exceeded(self) -> bool:
+        """Return True if a real-time simulation budget is set and exhausted."""
+        return (
+            self.config.max_sim_time_s > 0.0
+            and self.sim_time_s >= self.config.max_sim_time_s
+        )
+
+    def summary(self) -> dict[str, Any]:
+        """Return aggregate latency and simulation-time metrics for reporting."""
+        n = len(self.deliveries)
+        spoken = [d for d in self.deliveries if d["mode"] != "silence"]
+        n_spoken = len(spoken)
+        return {
+            "latency_mode": self.config.mode,
+            "render_fps": self.config.render_fps,
+            "sim_time_s": round(self.sim_time_s, 3),
+            "total_action_time_s": round(self.total_action_time_s, 3),
+            "total_idle_wait_s": round(self.total_idle_wait_s, 3),
+            "total_actions_timed": self.total_actions,
+            "deliveries_count": n,
+            "spoken_deliveries_count": n_spoken,
+            "mean_inference_latency_s": (
+                round(sum(d["inference_latency_s"] for d in self.deliveries) / n, 3)
+                if n
+                else 0.0
+            ),
+            "mean_staleness_s": (
+                round(sum(d["staleness_s"] for d in self.deliveries) / n, 3)
+                if n
+                else 0.0
+            ),
+            "mean_actions_while_inflight": (
+                round(
+                    sum(d["actions_elapsed_while_inflight"] for d in self.deliveries)
+                    / n,
+                    3,
+                )
+                if n
+                else 0.0
+            ),
+            "mean_timeliness_score": (
+                round(sum(d["timeliness_score"] for d in spoken) / n_spoken, 2)
+                if n_spoken
+                else 100.0
+            ),
+            "max_sim_time_s": self.config.max_sim_time_s,
+            "sim_time_budget_exceeded": self.budget_exceeded(),
+            "barge_in_enabled": self.config.barge_in,
+            "barge_in_count": len(self.barge_ins),
+            "mean_barge_in_played_fraction": (
+                round(
+                    sum(b["played_fraction"] for b in self.barge_ins)
+                    / len(self.barge_ins),
+                    3,
+                )
+                if self.barge_ins
+                else 0.0
+            ),
+        }

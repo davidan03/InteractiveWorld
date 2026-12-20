@@ -160,6 +160,37 @@ def _add_runtime_arguments(parser: argparse.ArgumentParser) -> None:
     runtime.add_argument("--human-http-attempt-limit", type=int)
     runtime.add_argument("--human-http-retry-backoff-s", type=float)
     runtime.add_argument("--io-capture", choices=("auto", "off"))
+    runtime.add_argument(
+        "--latency-mode",
+        choices=("off", "fixed", "measured"),
+        help="assistant response latency simulation mode (default: off)",
+    )
+    runtime.add_argument("--fixed-latency-s", type=float)
+    runtime.add_argument("--latency-scale", type=float)
+    runtime.add_argument("--render-fps", type=float)
+    runtime.add_argument("--min-action-duration-s", type=float)
+    runtime.add_argument("--max-sim-time-s", type=float)
+    _add_boolean(
+        parser,
+        "barge-in",
+        "allow human speech to interrupt in-flight assistant thinking or TTS playback",
+    )
+    runtime.add_argument(
+        "--tts-mode",
+        choices=("off", "estimated", "kokoro", "piper", "espeak"),
+        help="TTS backend for spoken utterances (default: off)",
+    )
+    runtime.add_argument(
+        "--audio-tokenizer-mode",
+        choices=("off", "passthrough", "mimi", "encodec", "whisper"),
+        help="audio tokenizer / ASR adapter for received speech (default: off)",
+    )
+    _add_boolean(parser, "human-tts", "also synthesize human <speak> via TTS")
+    _add_boolean(
+        parser,
+        "skip-release-preflight",
+        "skip frozen release-tree integrity check (for fork development)",
+    )
     _add_boolean(parser, "graceful-exit", "ask Isaac Kit to perform normal teardown")
     _add_boolean(parser, "fail-fast", "stop all GPU workers after the first run error")
 

@@ -2232,6 +2232,77 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--max-ticks", type=int, default=0)
     parser.add_argument(
+        "--latency-mode",
+        default="off",
+        choices=("off", "fixed", "measured"),
+        help="assistant response latency simulation mode (default: off)",
+    )
+    parser.add_argument(
+        "--fixed-latency-s",
+        type=float,
+        default=2.0,
+        help="fixed assistant delay in seconds when --latency-mode=fixed",
+    )
+    parser.add_argument(
+        "--latency-scale",
+        type=float,
+        default=1.0,
+        help="multiplier applied to measured assistant inference latency",
+    )
+    parser.add_argument(
+        "--render-fps",
+        type=float,
+        default=12.0,
+        help="simulator render frame rate used to compute physical action duration",
+    )
+    parser.add_argument(
+        "--min-action-duration-s",
+        type=float,
+        default=0.5,
+        help="minimum physical duration floor (seconds) for an executed action",
+    )
+    parser.add_argument(
+        "--max-sim-time-s",
+        type=float,
+        default=0.0,
+        help="optional real-time simulation budget in seconds (0 disables)",
+    )
+    parser.add_argument(
+        "--barge-in",
+        action="store_true",
+        default=False,
+        help="allow human speech to interrupt in-flight assistant thinking or TTS playback",
+    )
+    parser.add_argument(
+        "--tts-mode",
+        default="off",
+        choices=("off", "estimated", "kokoro", "piper", "espeak"),
+        help="TTS backend for spoken utterances (default: off)",
+    )
+    parser.add_argument(
+        "--audio-tokenizer-mode",
+        default="off",
+        choices=("off", "passthrough", "mimi", "encodec", "whisper"),
+        help="audio tokenizer / ASR adapter for received speech (default: off)",
+    )
+    parser.add_argument(
+        "--tts-words-per-second",
+        type=float,
+        default=2.5,
+        help="speaking rate used when --tts-mode=estimated",
+    )
+    parser.add_argument(
+        "--human-tts",
+        action="store_true",
+        default=False,
+        help="also synthesize human <speak> utterances through TTS",
+    )
+    parser.add_argument(
+        "--save-audio-dir",
+        default="",
+        help="optional directory to save synthesized 16 kHz WAV utterances",
+    )
+    parser.add_argument(
         "--frame-budget",
         type=int,
         default=24,

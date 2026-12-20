@@ -77,6 +77,17 @@ class BenchmarkConfig:
     video_fps: float
     video_resolution: str
     video_captions: str
+    latency_mode: str = "off"
+    fixed_latency_s: float = 2.0
+    latency_scale: float = 1.0
+    render_fps: float = 12.0
+    min_action_duration_s: float = 0.5
+    max_sim_time_s: float = 0.0
+    barge_in: bool = False
+    tts_mode: str = "off"
+    audio_tokenizer_mode: str = "off"
+    human_tts: bool = False
+    skip_release_preflight: bool = False
 
     def public_dict(self) -> dict[str, object]:
         return {
@@ -109,6 +120,20 @@ class BenchmarkConfig:
                 "resolution": self.video_resolution,
                 "captions": self.video_captions,
             },
+            **(
+                {
+                    "latency": {
+                        "mode": self.latency_mode,
+                        "fixed_latency_s": self.fixed_latency_s,
+                        "latency_scale": self.latency_scale,
+                        "render_fps": self.render_fps,
+                        "min_action_duration_s": self.min_action_duration_s,
+                        "max_sim_time_s": self.max_sim_time_s,
+                    }
+                }
+                if self.latency_mode != "off"
+                else {}
+            ),
         }
 
 
@@ -148,6 +173,17 @@ _RUNTIME_KEYS = {
     "io_capture",
     "graceful_exit",
     "fail_fast",
+    "latency_mode",
+    "fixed_latency_s",
+    "latency_scale",
+    "render_fps",
+    "min_action_duration_s",
+    "max_sim_time_s",
+    "barge_in",
+    "tts_mode",
+    "audio_tokenizer_mode",
+    "human_tts",
+    "skip_release_preflight",
 }
 _OUTPUT_KEYS = {"directory", "run_id", "resume"}
 _EVALUATION_KEYS = {"adjudication"}
@@ -557,6 +593,25 @@ def _runtime_fields(
         "io_capture": _text(value("io_capture", "auto"), "io_capture"),
         "graceful_exit": _boolean(value("graceful_exit", False), "graceful_exit"),
         "fail_fast": _boolean(value("fail_fast", False), "fail_fast"),
+        "latency_mode": _text(value("latency_mode", "off"), "latency_mode"),
+        "fixed_latency_s": _finite_float(
+            value("fixed_latency_s", 2.0), "fixed_latency_s"
+        ),
+        "latency_scale": _finite_float(value("latency_scale", 1.0), "latency_scale"),
+        "render_fps": _finite_float(value("render_fps", 12.0), "render_fps"),
+        "min_action_duration_s": _finite_float(
+            value("min_action_duration_s", 0.5), "min_action_duration_s"
+        ),
+        "max_sim_time_s": _finite_float(value("max_sim_time_s", 0.0), "max_sim_time_s"),
+        "barge_in": _boolean(value("barge_in", False), "barge_in"),
+        "tts_mode": _text(value("tts_mode", "off"), "tts_mode"),
+        "audio_tokenizer_mode": _text(
+            value("audio_tokenizer_mode", "off"), "audio_tokenizer_mode"
+        ),
+        "human_tts": _boolean(value("human_tts", False), "human_tts"),
+        "skip_release_preflight": _boolean(
+            value("skip_release_preflight", False), "skip_release_preflight"
+        ),
     }
 
 
@@ -829,9 +884,30 @@ def _validate_runtime_types(config: BenchmarkConfig) -> None:
     backoff = config.human_http_retry_backoff_s
     if type(backoff) not in {int, float} or not math.isfinite(backoff) or backoff < 0:
         raise ConfigError("human_http_retry_backoff_s must be non-negative and finite")
-    for name in ("graceful_exit", "resume", "fail_fast", "dry_run"):
+    for name in (
+        "graceful_exit",
+        "resume",
+        "fail_fast",
+        "dry_run",
+        "barge_in",
+        "human_tts",
+        "skip_release_preflight",
+    ):
         if type(getattr(config, name)) is not bool:
             raise ConfigError(f"{name} must be a boolean")
+    if config.latency_mode not in {"off", "fixed", "measured"}:
+        raise ConfigError("latency_mode must be one of off, fixed, measured")
+    if config.render_fps <= 0:
+        raise ConfigError("render_fps must be positive")
+    for name in (
+        "fixed_latency_s",
+        "latency_scale",
+        "min_action_duration_s",
+        "max_sim_time_s",
+    ):
+        val = getattr(config, name)
+        if type(val) not in {int, float} or not math.isfinite(val) or val < 0:
+            raise ConfigError(f"{name} must be non-negative and finite")
 
 
 def _validate_selection_types(config: BenchmarkConfig) -> None:

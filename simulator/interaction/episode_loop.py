@@ -25,6 +25,8 @@ from .agent_protocol import (
     IsaacAgentLoop,
 )
 from .assistant_backend import select_temporal_image_batches
+from .audio import AudioChannel, AudioConfig
+from .latency import LatencyConfig, SimulationClock
 from .task_runtime import assert_unscored_state
 
 # A step rejection the tick can absorb: the engine refused this command while leaving the environment
@@ -2603,7 +2605,22 @@ def run_episode(  # noqa: C901
         ):
             recovery_observation_snapshot = None
 
+    sim_clock = SimulationClock(LatencyConfig.from_namespace(args))
+    proto._sim_clock = sim_clock
+    audio_channel = AudioChannel(AudioConfig.from_namespace(args))
+    proto._audio_channel = audio_channel
+    proto._last_assistant_audio = None
+    proto._last_human_audio = None
+
     for tick in range(proto.max_ticks + recovery_budget.allowance):
+        if sim_clock.enabled and sim_clock.budget_exceeded():
+            proto._stop_reason = "max_sim_time"
+            dlog.marker(
+                "max_sim_time",
+                text=f"tick={tick}",
+                ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+            )
+            break
         if not recovery_budget.can_start_turn():
             break
         recovery_budget.begin_turn()
@@ -2639,176 +2656,271 @@ def run_episode(  # noqa: C901
         if hasattr(backend, "on_tick"):
             backend.on_tick(obs, proto, tick)
         # (a) ASSISTANT -- pixels + the person's speech, nothing symbolic.
-        handed, omitted_opening_frames = _assistant_frame_batch(
-            fb,
-            tick,
-            fresh_frames,
-            interaction,
-            int(getattr(args, "assistant_frame_cap", 0) or 0),
-        )
-        _assert_initial_interaction_frame_cap(args, handed, tick, interaction)
-        assistant_frame_batches.append(list(handed))
-        human_handed, _ = _assistant_frame_batch(
-            fb,
-            tick,
-            fresh_frames,
-            interaction,
-            int(getattr(args, "human_frame_cap", 32) or 0),
-        )
-        human_frame_batches.append(list(human_handed))
-        if interaction is not None and tick == 0:
-            proto._n["assistant_opening_frames"] = len(handed)
-        if omitted_opening_frames:
-            proto._n["assistant_opening_history_frames_omitted"] = (
-                proto._n.get("assistant_opening_history_frames_omitted", 0)
-                + omitted_opening_frames
-            )
-        new_prov = ledger.deliver(handed)
-        first_prompt = tick == 0
-        assistant_view = (
-            interaction.assistant_observation(obs, first=first_prompt)
-            if interaction is not None
-            else (assistant_obs(obs, goal_text) if goal_text else obs)
-        )
-        heard = proto._last_human_say
-        if interaction is not None and tick == 0:
-            heard = " ".join(
-                value
-                for value in (
-                    interaction.first_handoff_say(),
-                    proto._last_human_say,
+        assistant_in_flight_wait = False
+        delivery_record: dict[str, Any] | None = None
+        if sim_clock.enabled and sim_clock.has_in_flight:
+            if sim_clock.is_delivery_ready():
+                popped = sim_clock.pop_ready_response(tick)
+                assert popped is not None
+                delivered, delivery_record = popped
+                a_out = delivered.a_out
+                raw = delivered.raw
+                decision_raw = delivered.decision_raw
+                turn_metadata = {**delivered.turn_metadata, "latency": delivery_record}
+                heard_this_tick = delivered.heard_at_dispatch
+                handed = []
+                msgs = []
+                human_handed, _ = _assistant_frame_batch(
+                    fb,
+                    tick,
+                    fresh_frames,
+                    interaction,
+                    int(getattr(args, "human_frame_cap", 32) or 0),
                 )
-                if value
+                human_frame_batches.append(list(human_handed))
+                fresh_frames = False
+            else:
+                assistant_in_flight_wait = True
+                human_handed, _ = _assistant_frame_batch(
+                    fb,
+                    tick,
+                    fresh_frames,
+                    interaction,
+                    int(getattr(args, "human_frame_cap", 32) or 0),
+                )
+                human_frame_batches.append(list(human_handed))
+                fresh_frames = False
+                a_out = {"mode": "silence", "say": "", "done": False}
+                raw = ""
+                decision_raw = ""
+                turn_metadata = {}
+                heard_this_tick = ""
+                handed = []
+                msgs = []
+        else:
+            handed, omitted_opening_frames = _assistant_frame_batch(
+                fb,
+                tick,
+                fresh_frames,
+                interaction,
+                int(getattr(args, "assistant_frame_cap", 0) or 0),
             )
-        msgs = _with_declare_clause(
-            proto._assistant_messages(
-                assistant_view,
-                first=first_prompt,
-                frames=handed,
-                heard=heard,
+            _assert_initial_interaction_frame_cap(args, handed, tick, interaction)
+            assistant_frame_batches.append(list(handed))
+            human_handed, _ = _assistant_frame_batch(
+                fb,
+                tick,
+                fresh_frames,
+                interaction,
+                int(getattr(args, "human_frame_cap", 32) or 0),
             )
-        )
-        if not fresh_frames:
-            proto._n["idle_textonly_turns"] += 1
-        fresh_frames = False
-        heard_this_tick = heard
-        proto._last_human_say = ""
-        if cap is not None:
-            cap.begin_turn(tick)
-            cap.set_frame_provenance(new_prov)
-            cap.record(
-                heard=heard_this_tick,
-                n_frames_new=len(handed),
-                frames_new=new_prov,
-                answers_visible_cumulative=ledger.answers_seen(),
-                answers_visible_last_step=(
-                    _answer_keys_visible(obs, answers)
-                    if interaction is not None
-                    else (_answers_visible(obs, task_id) if task_id else None)
-                ),
-                held=sorted(obs.get("held") or []),
+            human_frame_batches.append(list(human_handed))
+            if interaction is not None and tick == 0:
+                proto._n["assistant_opening_frames"] = len(handed)
+            if omitted_opening_frames:
+                proto._n["assistant_opening_history_frames_omitted"] = (
+                    proto._n.get("assistant_opening_history_frames_omitted", 0)
+                    + omitted_opening_frames
+                )
+            new_prov = ledger.deliver(handed)
+            first_prompt = tick == 0
+            assistant_view = (
+                interaction.assistant_observation(obs, first=first_prompt)
+                if interaction is not None
+                else (assistant_obs(obs, goal_text) if goal_text else obs)
             )
-        t0 = time.perf_counter()
-        raw = backend.generate(msgs)
-        proto._tk["t_gen_s"].append(round(proto._tadd("t_gen_s", t0), 3))
-        decision_fn = getattr(backend, "decision_text", None)
-        decision_raw = decision_fn(raw) if decision_fn is not None else raw
-        metadata_fn = getattr(backend, "turn_metadata", None)
-        turn_metadata = metadata_fn() if metadata_fn is not None else {}
-        a_out = parse_assistant_eval(proto, decision_raw)
-        recovery_budget.note_assistant(
-            mode=str(a_out.get("mode") or "silence"),
-            say=str(a_out.get("say") or ""),
-            done=bool(a_out.get("done")),
-        )
-        update_recovery_observation_context("assistant_turn")
-        deferred_done = _should_defer_assistant_done(
-            a_out, interaction, proto._pending_cmds
-        )
-        if deferred_done:
-            proto._n["assistant_done_deferred"] = (
-                proto._n.get("assistant_done_deferred", 0) + 1
+            heard = proto._last_human_say
+            if interaction is not None and tick == 0:
+                heard = " ".join(
+                    value
+                    for value in (
+                        interaction.first_handoff_say(),
+                        proto._last_human_say,
+                    )
+                    if value
+                )
+            msgs = _with_declare_clause(
+                proto._assistant_messages(
+                    assistant_view,
+                    first=first_prompt,
+                    frames=handed,
+                    heard=heard,
+                )
             )
-            print(
-                f"[bench_eval] deferring Assistant $done$ at tick {tick}: "
-                f"the Human still has {len(proto._pending_cmds)} queued action(s)",
-                flush=True,
-            )
-            dlog.marker(
-                "assistant_done_deferred",
-                text=f"tick={tick}",
-                ref=f"{len(proto._pending_cmds)} queued action(s)",
-            )
-            a_out = {**a_out, "mode": "silence", "say": "", "done": False}
-        proto._last_assistant_mode = a_out.get("mode", "silence")
-        if interaction is not None:
-            assistant_state = interaction.assistant_state(obs)
-            interaction.note_assistant_turn(
+            if not fresh_frames:
+                proto._n["idle_textonly_turns"] += 1
+            fresh_frames = False
+            heard_this_tick = heard
+            proto._last_human_say = ""
+            if cap is not None:
+                cap.begin_turn(tick)
+                cap.set_frame_provenance(new_prov)
+                cap.record(
+                    heard=heard_this_tick,
+                    n_frames_new=len(handed),
+                    frames_new=new_prov,
+                    answers_visible_cumulative=ledger.answers_seen(),
+                    answers_visible_last_step=(
+                        _answer_keys_visible(obs, answers)
+                        if interaction is not None
+                        else (_answers_visible(obs, task_id) if task_id else None)
+                    ),
+                    held=sorted(obs.get("held") or []),
+                )
+            t0 = time.perf_counter()
+            raw = backend.generate(msgs)
+            gen_elapsed_s = proto._tadd("t_gen_s", t0)
+            proto._tk["t_gen_s"].append(round(gen_elapsed_s, 3))
+            decision_fn = getattr(backend, "decision_text", None)
+            decision_raw = decision_fn(raw) if decision_fn is not None else raw
+            metadata_fn = getattr(backend, "turn_metadata", None)
+            turn_metadata = metadata_fn() if metadata_fn is not None else {}
+            a_out = parse_assistant_eval(proto, decision_raw)
+            speech_dur_s = 0.0
+            audio_utt = None
+            if (
+                audio_channel.enabled
+                and a_out.get("mode") != "silence"
+                and a_out.get("say")
+            ):
+                audio_utt = audio_channel.process_utterance(
+                    str(a_out.get("say") or ""),
+                    speaker="assistant",
+                    tick=tick,
+                )
+                if audio_utt is not None:
+                    speech_dur_s = audio_utt.duration_s
+                    proto._last_assistant_audio = audio_utt
+                    turn_metadata = {
+                        **turn_metadata,
+                        "audio": audio_utt.summary_dict(),
+                    }
+                    if audio_utt.asr_text is not None:
+                        a_out = {**a_out, "say": audio_utt.delivered_text()}
+            if sim_clock.enabled:
+                in_flight_item = sim_clock.schedule_response(
+                    tick=tick,
+                    a_out=a_out,
+                    measured_gen_s=gen_elapsed_s,
+                    speech_duration_s=speech_dur_s,
+                    raw=raw,
+                    decision_raw=decision_raw,
+                    turn_metadata=turn_metadata,
+                    heard_at_dispatch=heard_this_tick,
+                    n_frames_at_dispatch=len(handed),
+                    audio_utterance=audio_utt,
+                )
+                if sim_clock.is_delivery_ready():
+                    popped = sim_clock.pop_ready_response(tick)
+                    assert popped is not None
+                    delivered, delivery_record = popped
+                    a_out = delivered.a_out
+                    turn_metadata = {
+                        **delivered.turn_metadata,
+                        "latency": delivery_record,
+                    }
+                else:
+                    assistant_in_flight_wait = True
+                    dlog.marker(
+                        "assistant_in_flight",
+                        text=f"delay={in_flight_item.total_delay_s:.2f}s",
+                        ref=f"deliver_at_s={in_flight_item.deliver_at_s:.2f}",
+                    )
+                    a_out = {"mode": "silence", "say": "", "done": False}
+        if not assistant_in_flight_wait:
+            recovery_budget.note_assistant(
                 mode=str(a_out.get("mode") or "silence"),
                 say=str(a_out.get("say") or ""),
                 done=bool(a_out.get("done")),
-                goal_success=bool(assistant_state.get("goal_success")),
             )
-            proto._assistant_turn_trace.append(
-                {
-                    "tick": tick,
-                    "mode": a_out.get("mode"),
-                    "say": a_out.get("say", ""),
-                    "raw": raw,
-                    "decision_raw": decision_raw,
-                    "heard": heard_this_tick,
-                    "n_frames": len(handed),
-                    "prompt": _prompt_for_audit(
-                        backend.audit_messages(msgs)
-                        if hasattr(backend, "audit_messages")
-                        else msgs
-                    ),
-                    "interaction_state": assistant_state,
-                    "assistant_done_deferred": deferred_done,
+            update_recovery_observation_context("assistant_turn")
+            deferred_done = _should_defer_assistant_done(
+                a_out, interaction, proto._pending_cmds
+            )
+            if deferred_done:
+                proto._n["assistant_done_deferred"] = (
+                    proto._n.get("assistant_done_deferred", 0) + 1
+                )
+                print(
+                    f"[bench_eval] deferring Assistant $done$ at tick {tick}: "
+                    f"the Human still has {len(proto._pending_cmds)} queued action(s)",
+                    flush=True,
+                )
+                dlog.marker(
+                    "assistant_done_deferred",
+                    text=f"tick={tick}",
+                    ref=f"{len(proto._pending_cmds)} queued action(s)",
+                )
+                a_out = {**a_out, "mode": "silence", "say": "", "done": False}
+            proto._last_assistant_mode = a_out.get("mode", "silence")
+            if interaction is not None:
+                assistant_state = interaction.assistant_state(obs)
+                interaction.note_assistant_turn(
+                    mode=str(a_out.get("mode") or "silence"),
+                    say=str(a_out.get("say") or ""),
+                    done=bool(a_out.get("done")),
+                    goal_success=bool(assistant_state.get("goal_success")),
+                )
+                proto._assistant_turn_trace.append(
+                    {
+                        "tick": tick,
+                        "mode": a_out.get("mode"),
+                        "say": a_out.get("say", ""),
+                        "raw": raw,
+                        "decision_raw": decision_raw,
+                        "heard": heard_this_tick,
+                        "n_frames": len(handed),
+                        "prompt": _prompt_for_audit(
+                            backend.audit_messages(msgs)
+                            if hasattr(backend, "audit_messages")
+                            else msgs
+                        ),
+                        "interaction_state": assistant_state,
+                        "assistant_done_deferred": deferred_done,
+                        **turn_metadata,
+                    }
+                )
+            if cap is not None:
+                cap.record(
+                    parsed_mode=a_out.get("mode"),
+                    parsed_say=a_out.get("say"),
+                    parsed_done=bool(a_out.get("done")),
                     **turn_metadata,
-                }
-            )
-        if cap is not None:
-            cap.record(
-                parsed_mode=a_out.get("mode"),
-                parsed_say=a_out.get("say"),
-                parsed_done=bool(a_out.get("done")),
-                **turn_metadata,
-            )
-        if a_out.get("mode") == "silence":
-            dlog.silence(
-                "assistant",
-                prompted=True,
-                reason=(
-                    "deferred_done"
-                    if deferred_done
-                    else (
-                        "empty_generation"
-                        if not (raw or "").strip()
-                        else "chose_silence"
-                    )
-                ),
-                mode=a_out.get("mode"),
-            )
-        else:
-            dlog.utterance(
-                "assistant",
-                a_out.get("say", "") or "(declares the task finished)",
-                raw_text=raw[:600],
-                mode=a_out.get("mode"),
-            )
-        if a_out.get("done"):
-            # Scoring happens before the person's turn only after any already-accepted TaskPack
-            # action sequence has drained.
-            proto._stop_reason = "assistant_done"
-            proto._n["declared_at_tick"] = tick
-            print(
-                f"[bench_eval] ⭐ ASSISTANT DECLARED DONE at tick {tick} -- the world is scored as "
-                f"it stands now; nothing after this counts.",
-                flush=True,
-            )
-            dlog.marker("assistant_done", text=f"tick={tick}")
-            break
+                )
+            if a_out.get("mode") == "silence":
+                dlog.silence(
+                    "assistant",
+                    prompted=True,
+                    reason=(
+                        "deferred_done"
+                        if deferred_done
+                        else (
+                            "empty_generation"
+                            if not (raw or "").strip()
+                            else "chose_silence"
+                        )
+                    ),
+                    mode=a_out.get("mode"),
+                )
+            else:
+                dlog.utterance(
+                    "assistant",
+                    a_out.get("say", "") or "(declares the task finished)",
+                    raw_text=raw[:600],
+                    mode=a_out.get("mode"),
+                )
+            if a_out.get("done"):
+                # Scoring happens before the person's turn only after any already-accepted TaskPack
+                # action sequence has drained.
+                proto._stop_reason = "assistant_done"
+                proto._n["declared_at_tick"] = tick
+                print(
+                    f"[bench_eval] ⭐ ASSISTANT DECLARED DONE at tick {tick} -- the world is scored as "
+                    f"it stands now; nothing after this counts.",
+                    flush=True,
+                )
+                dlog.marker("assistant_done", text=f"tick={tick}")
+                break
 
         # (b) HUMAN. TaskPack interaction preempts an unfinished motor queue whenever the assistant
         # speaks, then asks the configured Human backend to realize the new instruction.
@@ -2905,6 +3017,12 @@ def run_episode(  # noqa: C901
             )
         if proto._last_human_say:
             proto._n["human_spoke"] = proto._n.get("human_spoke", 0) + 1
+            if audio_channel.enabled and audio_channel.config.human_tts:
+                proto._last_human_audio = audio_channel.process_utterance(
+                    proto._last_human_say,
+                    speaker="human",
+                    tick=tick,
+                )
             dlog.utterance(
                 "human", proto._last_human_say, channel="speech", acted=bool(cmd)
             )
@@ -2998,6 +3116,52 @@ def run_episode(  # noqa: C901
                 logical_tick=tick,
             )
         if not cmd:
+            if (
+                sim_clock.enabled
+                and sim_clock.config.barge_in
+                and sim_clock.has_in_flight
+                and proto._last_human_say
+            ):
+                barge_rec = sim_clock.interrupt_in_flight(
+                    tick, human_say=proto._last_human_say
+                )
+                if barge_rec is not None:
+                    proto._n["barge_in_count"] = proto._n.get("barge_in_count", 0) + 1
+                    proto._last_assistant_audio = barge_rec["truncated_audio"]
+                    dlog.marker(
+                        "assistant_barge_in",
+                        text=f"phase={barge_rec['phase']}, played={barge_rec['played_fraction']:.2f}",
+                        ref=barge_rec["played_prefix"][:80],
+                    )
+                    if barge_rec["played_prefix"]:
+                        proto._last_human_say = (
+                            f'[Interrupted your speech after: "{barge_rec["played_prefix"]}..."] '
+                            f"{proto._last_human_say}"
+                        )
+                    else:
+                        proto._last_human_say = (
+                            f"[User spoke while you were thinking] {proto._last_human_say}"
+                        )
+                    continue
+            if sim_clock.enabled and sim_clock.has_in_flight:
+                wait_s = sim_clock.advance_for_idle_wait()
+                proto._n["latency_idle_wait_ticks"] = (
+                    proto._n.get("latency_idle_wait_ticks", 0) + 1
+                )
+                dlog.marker(
+                    "latency_idle_wait",
+                    text=f"{wait_s:.2f}s",
+                    ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                )
+                if sim_clock.budget_exceeded():
+                    proto._stop_reason = "max_sim_time"
+                    dlog.marker(
+                        "max_sim_time",
+                        text=f"tick={tick}",
+                        ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                    )
+                    break
+                continue
             proto._n["human_none"] += 1
             tick_accounting = recovery_budget.note_no_action()
             update_recovery_observation_context(tick_accounting)
@@ -3117,9 +3281,47 @@ def run_episode(  # noqa: C901
                 )
             if attempt_score.get("success") and "first_goal_tick" not in proto._n:
                 proto._n["first_goal_tick"] = tick
+        step_frame_count = (
+            len(proto._obs_frames(visible_attempt["_observation"]))
+            if visible_attempt is not None
+            else 0
+        )
+        action_dt_s = sim_clock.advance_for_action(step_frame_count, command=cmd)
+        if (
+            sim_clock.enabled
+            and sim_clock.config.barge_in
+            and sim_clock.has_in_flight
+            and proto._last_human_say
+        ):
+            barge_rec = sim_clock.interrupt_in_flight(
+                tick, human_say=proto._last_human_say
+            )
+            if barge_rec is not None:
+                proto._n["barge_in_count"] = proto._n.get("barge_in_count", 0) + 1
+                proto._last_assistant_audio = barge_rec["truncated_audio"]
+                dlog.marker(
+                    "assistant_barge_in",
+                    text=f"phase={barge_rec['phase']}, played={barge_rec['played_fraction']:.2f}",
+                    ref=barge_rec["played_prefix"][:80],
+                )
+                if barge_rec["played_prefix"]:
+                    proto._last_human_say = (
+                        f'[Interrupted your speech after: "{barge_rec["played_prefix"]}..."] '
+                        f"{proto._last_human_say}"
+                    )
+                else:
+                    proto._last_human_say = (
+                        f"[User spoke while you were thinking] {proto._last_human_say}"
+                    )
         if interaction is not None:
             proto._human_action_trace[-1]["attempts"] = public_attempts
             proto._human_action_trace[-1]["attempt_count"] = len(public_attempts)
+            proto._human_action_trace[-1]["sim_time_s"] = round(
+                sim_clock.sim_time_s, 3
+            )
+            proto._human_action_trace[-1]["action_duration_s"] = round(
+                action_dt_s, 3
+            )
         if step_exc is not None:
             exc = step_exc
             if is_recoverable_step_error(exc):
@@ -3612,6 +3814,19 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
         "human_http_fail": http_fail,
         "assistant_backend_stats": bstats,
         "stop_reason": proto._stop_reason,
+        "latency_idle_wait_ticks": int(n.get("latency_idle_wait_ticks", 0)),
+        **(
+            {"latency": proto._sim_clock.summary()}
+            if getattr(proto, "_sim_clock", None) is not None
+            and proto._sim_clock.enabled
+            else {}
+        ),
+        **(
+            {"audio": proto._audio_channel.summary()}
+            if getattr(proto, "_audio_channel", None) is not None
+            and proto._audio_channel.enabled
+            else {}
+        ),
         "eval_valid": (
             http_fail == 0
             and int(bstats.get("http_fail", 0)) == 0

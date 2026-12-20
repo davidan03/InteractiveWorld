@@ -1,0 +1,634 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Embodiment-agnostic audio and speech modality layer (Step 2a).
+
+Provides pluggable Text-to-Speech (TTS) synthesis and pretrained audio
+tokenization / ASR adapters so that assistant and human utterances carry real
+16 kHz audio waveforms, exact speaking durations (``speech_duration_s``), and
+optional discrete audio tokens or ASR transcripts.
+
+Design goals:
+* Zero heavy ML imports at module load time (optional neural backends such as
+  Kokoro, Mimi, EnCodec, and Whisper are imported lazily only when selected).
+* Feeds ``speech_duration_s`` directly into ``SimulationClock.schedule_response``
+  so speaking duration compounds with inference latency on the shared clock.
+* Includes playback-aligned slicing (``AudioUtterance.slice_by_fraction``) so
+  full-duplex barge-in (Step 2b) can reuse the exact same utterance primitives.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import shutil
+import struct
+import subprocess
+import tempfile
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+TTS_MODES: tuple[str, ...] = ("off", "estimated", "kokoro", "piper", "espeak")
+TOKENIZER_MODES: tuple[str, ...] = ("off", "passthrough", "mimi", "encodec", "whisper")
+DEFAULT_SAMPLE_RATE: int = 16000
+DEFAULT_WORDS_PER_SECOND: float = 2.5
+DEFAULT_BASE_OVERHEAD_S: float = 0.15
+
+
+@dataclass(frozen=True)
+class AudioConfig:
+    """Configuration for TTS synthesis and audio tokenization."""
+
+    tts_mode: str = "off"
+    tokenizer_mode: str = "off"
+    sample_rate: int = DEFAULT_SAMPLE_RATE
+    words_per_second: float = DEFAULT_WORDS_PER_SECOND
+    base_overhead_s: float = DEFAULT_BASE_OVERHEAD_S
+    human_tts: bool = False
+    kokoro_voice: str = "af_heart"
+    piper_model: str = ""
+    whisper_model: str = "base.en"
+    mimi_model: str = "kyutai/mimi"
+    encodec_model: str = "facebook/encodec_24khz"
+    save_audio_dir: str = ""
+
+    def __post_init__(self) -> None:
+        if self.tts_mode not in TTS_MODES:
+            raise ValueError(
+                f"invalid tts_mode {self.tts_mode!r}; expected one of {TTS_MODES}"
+            )
+        if self.tokenizer_mode not in TOKENIZER_MODES:
+            raise ValueError(
+                f"invalid tokenizer_mode {self.tokenizer_mode!r}; "
+                f"expected one of {TOKENIZER_MODES}"
+            )
+        if self.sample_rate <= 0:
+            raise ValueError("sample_rate must be > 0")
+        if self.words_per_second <= 0.0:
+            raise ValueError("words_per_second must be > 0")
+        if self.base_overhead_s < 0.0:
+            raise ValueError("base_overhead_s must be >= 0")
+
+    @property
+    def enabled(self) -> bool:
+        return self.tts_mode != "off"
+
+    @classmethod
+    def from_namespace(cls, args: Any) -> AudioConfig:
+        if args is None:
+            return cls()
+        tts_mode = str(getattr(args, "tts_mode", "off") or "off").strip().lower()
+        tokenizer_mode = (
+            str(getattr(args, "audio_tokenizer_mode", "off") or "off").strip().lower()
+        )
+        return cls(
+            tts_mode=tts_mode,
+            tokenizer_mode=tokenizer_mode,
+            sample_rate=int(
+                getattr(args, "audio_sample_rate", DEFAULT_SAMPLE_RATE)
+                or DEFAULT_SAMPLE_RATE
+            ),
+            words_per_second=float(
+                getattr(args, "tts_words_per_second", DEFAULT_WORDS_PER_SECOND)
+                or DEFAULT_WORDS_PER_SECOND
+            ),
+            base_overhead_s=float(
+                getattr(args, "tts_base_overhead_s", DEFAULT_BASE_OVERHEAD_S)
+                if getattr(args, "tts_base_overhead_s", None) is not None
+                else DEFAULT_BASE_OVERHEAD_S
+            ),
+            human_tts=bool(getattr(args, "human_tts", False)),
+            kokoro_voice=str(getattr(args, "kokoro_voice", "af_heart") or "af_heart"),
+            piper_model=str(getattr(args, "piper_model", "") or ""),
+            whisper_model=str(getattr(args, "whisper_model", "base.en") or "base.en"),
+            mimi_model=str(getattr(args, "mimi_model", "kyutai/mimi") or "kyutai/mimi"),
+            encodec_model=str(
+                getattr(args, "encodec_model", "facebook/encodec_24khz")
+                or "facebook/encodec_24khz"
+            ),
+            save_audio_dir=str(getattr(args, "save_audio_dir", "") or ""),
+        )
+
+
+@dataclass
+class AudioUtterance:
+    """A single synthesized spoken turn with aligned text, waveform, and tokens."""
+
+    speaker: str
+    text: str
+    sample_rate: int
+    duration_s: float
+    pcm_bytes: bytes = b""
+    wav_path: str = ""
+    audio_tokens: list[list[int]] | None = None
+    asr_text: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def n_samples(self) -> int:
+        return len(self.pcm_bytes) // 2
+
+    @property
+    def n_tokens(self) -> int:
+        if not self.audio_tokens:
+            return 0
+        return sum(len(codebook) for codebook in self.audio_tokens)
+
+    def delivered_text(self) -> str:
+        """Text received by a text-based listener (ASR output when available)."""
+        return self.asr_text if self.asr_text is not None else self.text
+
+    def slice_by_fraction(self, fraction: float) -> AudioUtterance:
+        """Return the playback-aligned prefix heard up to ``fraction`` in [0, 1].
+
+        Slices both the 16-bit PCM waveform and the aligned word prefix cleanly
+        for barge-in / mid-utterance interruption handling.
+        """
+        frac = max(0.0, min(1.0, float(fraction)))
+        if frac >= 1.0:
+            return self
+        words = self.text.split()
+        if frac <= 0.0 or not words:
+            prefix_text = ""
+        else:
+            keep_words = max(1, int(math.floor(len(words) * frac)))
+            prefix_text = " ".join(words[:keep_words])
+        keep_samples = int(round(self.n_samples * frac))
+        sliced_pcm = self.pcm_bytes[: keep_samples * 2]
+        sliced_tokens = None
+        if self.audio_tokens is not None:
+            sliced_tokens = [
+                cb[: int(round(len(cb) * frac))] for cb in self.audio_tokens
+            ]
+        return AudioUtterance(
+            speaker=self.speaker,
+            text=prefix_text,
+            sample_rate=self.sample_rate,
+            duration_s=round(self.duration_s * frac, 4),
+            pcm_bytes=sliced_pcm,
+            wav_path="",
+            audio_tokens=sliced_tokens,
+            asr_text=None,
+            metadata={
+                **self.metadata,
+                "truncated_fraction": round(frac, 4),
+                "original_text": self.text,
+            },
+        )
+
+    def write_wav(self, path: str | Path) -> str:
+        """Persist 16-bit mono PCM audio to a standard RIFF WAV file."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(target), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(self.sample_rate)
+            wf.writeframes(self.pcm_bytes)
+        self.wav_path = str(target)
+        return self.wav_path
+
+    def summary_dict(self) -> dict[str, Any]:
+        return {
+            "speaker": self.speaker,
+            "text": self.text,
+            "duration_s": round(self.duration_s, 3),
+            "sample_rate": self.sample_rate,
+            "n_samples": self.n_samples,
+            "n_tokens": self.n_tokens,
+            "asr_text": self.asr_text,
+            "wav_path": self.wav_path,
+        }
+
+
+def _make_silence_pcm(duration_s: float, sample_rate: int) -> bytes:
+    n_samples = max(0, int(round(duration_s * sample_rate)))
+    return b"\x00\x00" * n_samples
+
+
+def _read_wav_pcm(path: Path) -> tuple[bytes, int, float]:
+    with wave.open(str(path), "rb") as wf:
+        sr = wf.getframerate()
+        n_frames = wf.getnframes()
+        raw = wf.readframes(n_frames)
+        # Convert stereo to mono if needed.
+        if wf.getnchannels() == 2 and wf.getsampwidth() == 2:
+            samples = struct.unpack(f"<{len(raw) // 2}h", raw)
+            mono = [
+                int((samples[i] + samples[i + 1]) // 2)
+                for i in range(0, len(samples), 2)
+            ]
+            raw = struct.pack(f"<{len(mono)}h", *mono)
+    duration_s = n_frames / float(sr) if sr > 0 else 0.0
+    return raw, sr, duration_s
+
+
+class TTSAdapter:
+    """Base interface for converting text utterances into 16 kHz audio."""
+
+    def __init__(self, config: AudioConfig) -> None:
+        self.config = config
+
+    def synthesize(self, text: str, speaker: str = "assistant") -> AudioUtterance:
+        raise NotImplementedError
+
+
+class OffTTSAdapter(TTSAdapter):
+    def synthesize(self, text: str, speaker: str = "assistant") -> AudioUtterance:
+        return AudioUtterance(
+            speaker=speaker,
+            text=text,
+            sample_rate=self.config.sample_rate,
+            duration_s=0.0,
+            pcm_bytes=b"",
+            metadata={"tts_backend": "off"},
+        )
+
+
+class EstimatedTTSAdapter(TTSAdapter):
+    """Fast, deterministic speaking-duration TTS for CPU tests and ablations."""
+
+    def synthesize(self, text: str, speaker: str = "assistant") -> AudioUtterance:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return AudioUtterance(
+                speaker=speaker,
+                text="",
+                sample_rate=self.config.sample_rate,
+                duration_s=0.0,
+                pcm_bytes=b"",
+                metadata={"tts_backend": "estimated"},
+            )
+        n_words = len(cleaned.split())
+        duration_s = self.config.base_overhead_s + (
+            n_words / self.config.words_per_second
+        )
+        pcm = _make_silence_pcm(duration_s, self.config.sample_rate)
+        return AudioUtterance(
+            speaker=speaker,
+            text=cleaned,
+            sample_rate=self.config.sample_rate,
+            duration_s=round(duration_s, 4),
+            pcm_bytes=pcm,
+            metadata={"tts_backend": "estimated", "n_words": n_words},
+        )
+
+
+class KokoroTTSAdapter(TTSAdapter):
+    """Local neural TTS backed by Kokoro-82M (lazy-imported)."""
+
+    def __init__(self, config: AudioConfig) -> None:
+        super().__init__(config)
+        self._pipeline: Any = None
+
+    def _ensure_pipeline(self) -> Any:
+        if self._pipeline is None:
+            try:
+                from kokoro import KPipeline  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Kokoro TTS requires the 'kokoro' package (pip install kokoro soundfile)"
+                ) from exc
+            self._pipeline = KPipeline(lang_code="a")
+        return self._pipeline
+
+    def synthesize(self, text: str, speaker: str = "assistant") -> AudioUtterance:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return OffTTSAdapter(self.config).synthesize("", speaker=speaker)
+        import numpy as np  # type: ignore[import-not-found]
+
+        pipeline = self._ensure_pipeline()
+        chunks = [
+            audio
+            for _, _, audio in pipeline(cleaned, voice=self.config.kokoro_voice)
+            if audio is not None
+        ]
+        if not chunks:
+            return EstimatedTTSAdapter(self.config).synthesize(cleaned, speaker=speaker)
+        wav = np.concatenate(chunks).astype(np.float32)
+        sr = 24000
+        pcm16 = np.clip(wav * 32767.0, -32768, 32767).astype(np.int16).tobytes()
+        duration_s = len(wav) / float(sr)
+        return AudioUtterance(
+            speaker=speaker,
+            text=cleaned,
+            sample_rate=sr,
+            duration_s=round(duration_s, 4),
+            pcm_bytes=pcm16,
+            metadata={"tts_backend": "kokoro", "voice": self.config.kokoro_voice},
+        )
+
+
+class PiperTTSAdapter(TTSAdapter):
+    """Local neural TTS via the lightweight ``piper`` CLI binary."""
+
+    def synthesize(self, text: str, speaker: str = "assistant") -> AudioUtterance:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return OffTTSAdapter(self.config).synthesize("", speaker=speaker)
+        piper_bin = shutil.which("piper")
+        if not piper_bin:
+            raise RuntimeError("Piper TTS requested but 'piper' binary was not found in PATH")
+        if not self.config.piper_model:
+            raise RuntimeError("Piper TTS requested but --piper-model path was not provided")
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            subprocess.run(
+                [piper_bin, "--model", self.config.piper_model, "--output_file", str(tmp_path)],
+                input=cleaned,
+                text=True,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            pcm, sr, dur = _read_wav_pcm(tmp_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return AudioUtterance(
+            speaker=speaker,
+            text=cleaned,
+            sample_rate=sr,
+            duration_s=round(dur, 4),
+            pcm_bytes=pcm,
+            metadata={"tts_backend": "piper", "model": self.config.piper_model},
+        )
+
+
+class EspeakTTSAdapter(TTSAdapter):
+    """Fallback local TTS via ``espeak-ng`` or ``espeak``."""
+
+    def synthesize(self, text: str, speaker: str = "assistant") -> AudioUtterance:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return OffTTSAdapter(self.config).synthesize("", speaker=speaker)
+        binary = shutil.which("espeak-ng") or shutil.which("espeak")
+        if not binary:
+            raise RuntimeError(
+                "espeak TTS requested but neither 'espeak-ng' nor 'espeak' is in PATH"
+            )
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            subprocess.run(
+                [binary, "-w", str(tmp_path), cleaned],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            pcm, sr, dur = _read_wav_pcm(tmp_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return AudioUtterance(
+            speaker=speaker,
+            text=cleaned,
+            sample_rate=sr,
+            duration_s=round(dur, 4),
+            pcm_bytes=pcm,
+            metadata={"tts_backend": os.path.basename(binary)},
+        )
+
+
+class AudioTokenizerAdapter:
+    """Base interface for encoding/decoding audio for the receiving agent."""
+
+    def __init__(self, config: AudioConfig) -> None:
+        self.config = config
+
+    def encode(self, utterance: AudioUtterance) -> AudioUtterance:
+        return utterance
+
+
+class OffTokenizerAdapter(AudioTokenizerAdapter):
+    pass
+
+
+class PassthroughTokenizerAdapter(AudioTokenizerAdapter):
+    """Preserves raw 16 kHz PCM/WAV for native audio-capable models."""
+
+    def encode(self, utterance: AudioUtterance) -> AudioUtterance:
+        utterance.metadata["tokenizer_backend"] = "passthrough"
+        return utterance
+
+
+class MimiTokenizerAdapter(AudioTokenizerAdapter):
+    """Encodes audio into discrete neural codec tokens via Kyutai Mimi."""
+
+    def __init__(self, config: AudioConfig) -> None:
+        super().__init__(config)
+        self._model: Any = None
+        self._extractor: Any = None
+
+    def _ensure_model(self) -> tuple[Any, Any]:
+        if self._model is None:
+            try:
+                from transformers import (  # type: ignore[import-not-found]
+                    AutoFeatureExtractor,
+                    MimiModel,
+                )
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Mimi audio tokenizer requires 'transformers' with MimiModel support"
+                ) from exc
+            self._extractor = AutoFeatureExtractor.from_pretrained(self.config.mimi_model)
+            self._model = MimiModel.from_pretrained(self.config.mimi_model)
+            self._model.eval()
+        return self._model, self._extractor
+
+    def encode(self, utterance: AudioUtterance) -> AudioUtterance:
+        if not utterance.pcm_bytes:
+            utterance.audio_tokens = []
+            return utterance
+        import numpy as np  # type: ignore[import-not-found]
+        import torch  # type: ignore[import-not-found]
+
+        model, extractor = self._ensure_model()
+        wav = (
+            np.frombuffer(utterance.pcm_bytes, dtype=np.int16).astype(np.float32)
+            / 32768.0
+        )
+        inputs = extractor(
+            raw_audio=wav, sampling_rate=utterance.sample_rate, return_tensors="pt"
+        )
+        with torch.no_grad():
+            codes = model.encode(inputs["input_values"]).audio_codes
+        utterance.audio_tokens = codes[0].cpu().tolist()
+        utterance.metadata["tokenizer_backend"] = "mimi"
+        return utterance
+
+
+class EncodecTokenizerAdapter(AudioTokenizerAdapter):
+    """Encodes audio into discrete neural codec tokens via Meta EnCodec."""
+
+    def __init__(self, config: AudioConfig) -> None:
+        super().__init__(config)
+        self._model: Any = None
+        self._processor: Any = None
+
+    def _ensure_model(self) -> tuple[Any, Any]:
+        if self._model is None:
+            try:
+                from transformers import (  # type: ignore[import-not-found]
+                    AutoProcessor,
+                    EncodecModel,
+                )
+            except ImportError as exc:
+                raise RuntimeError(
+                    "EnCodec audio tokenizer requires 'transformers' with EncodecModel"
+                ) from exc
+            self._processor = AutoProcessor.from_pretrained(self.config.encodec_model)
+            self._model = EncodecModel.from_pretrained(self.config.encodec_model)
+            self._model.eval()
+        return self._model, self._processor
+
+    def encode(self, utterance: AudioUtterance) -> AudioUtterance:
+        if not utterance.pcm_bytes:
+            utterance.audio_tokens = []
+            return utterance
+        import numpy as np  # type: ignore[import-not-found]
+        import torch  # type: ignore[import-not-found]
+
+        model, processor = self._ensure_model()
+        wav = (
+            np.frombuffer(utterance.pcm_bytes, dtype=np.int16).astype(np.float32)
+            / 32768.0
+        )
+        inputs = processor(
+            raw_audio=wav, sampling_rate=utterance.sample_rate, return_tensors="pt"
+        )
+        with torch.no_grad():
+            encoded = model.encode(inputs["input_values"], inputs.get("padding_mask"))
+        # Shape: (frames, batch, codebooks, seq) -> flatten frames along time
+        codes = encoded.audio_codes[:, 0, :, :].permute(1, 0, 2).reshape(
+            encoded.audio_codes.shape[2], -1
+        )
+        utterance.audio_tokens = codes.cpu().tolist()
+        utterance.metadata["tokenizer_backend"] = "encodec"
+        return utterance
+
+
+class WhisperTokenizerAdapter(AudioTokenizerAdapter):
+    """Transcribes synthesized speech back to text via local Whisper ASR."""
+
+    def __init__(self, config: AudioConfig) -> None:
+        super().__init__(config)
+        self._model: Any = None
+
+    def _ensure_model(self) -> Any:
+        if self._model is None:
+            try:
+                from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Whisper ASR bridge requires 'faster-whisper' (pip install faster-whisper)"
+                ) from exc
+            self._model = WhisperModel(self.config.whisper_model)
+        return self._model
+
+    def encode(self, utterance: AudioUtterance) -> AudioUtterance:
+        if not utterance.pcm_bytes:
+            utterance.asr_text = ""
+            return utterance
+        model = self._ensure_model()
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            utterance.write_wav(tmp_path)
+            segments, _ = model.transcribe(str(tmp_path))
+            utterance.asr_text = " ".join(s.text.strip() for s in segments).strip()
+        finally:
+            tmp_path.unlink(missing_ok=True)
+            utterance.wav_path = ""
+        utterance.metadata["tokenizer_backend"] = "whisper"
+        return utterance
+
+
+def build_tts_adapter(config: AudioConfig) -> TTSAdapter:
+    adapters: dict[str, type[TTSAdapter]] = {
+        "off": OffTTSAdapter,
+        "estimated": EstimatedTTSAdapter,
+        "kokoro": KokoroTTSAdapter,
+        "piper": PiperTTSAdapter,
+        "espeak": EspeakTTSAdapter,
+    }
+    return adapters[config.tts_mode](config)
+
+
+def build_audio_tokenizer(config: AudioConfig) -> AudioTokenizerAdapter:
+    adapters: dict[str, type[AudioTokenizerAdapter]] = {
+        "off": OffTokenizerAdapter,
+        "passthrough": PassthroughTokenizerAdapter,
+        "mimi": MimiTokenizerAdapter,
+        "encodec": EncodecTokenizerAdapter,
+        "whisper": WhisperTokenizerAdapter,
+    }
+    return adapters[config.tokenizer_mode](config)
+
+
+class AudioChannel:
+    """Episode-level audio facade coordinating TTS, tokenization, and logging."""
+
+    def __init__(
+        self,
+        config: AudioConfig | None = None,
+        *,
+        tts: TTSAdapter | None = None,
+        tokenizer: AudioTokenizerAdapter | None = None,
+    ) -> None:
+        self.config: AudioConfig = config or AudioConfig()
+        self.tts: TTSAdapter = tts or build_tts_adapter(self.config)
+        self.tokenizer: AudioTokenizerAdapter = tokenizer or build_audio_tokenizer(
+            self.config
+        )
+        self.records: list[dict[str, Any]] = []
+
+    @property
+    def enabled(self) -> bool:
+        return self.config.enabled
+
+    def process_utterance(
+        self,
+        text: str,
+        *,
+        speaker: str,
+        tick: int,
+    ) -> AudioUtterance | None:
+        """Synthesize and optionally tokenize a spoken utterance."""
+        if not self.enabled or not (text or "").strip():
+            return None
+        if speaker == "human" and not self.config.human_tts:
+            return None
+        utt = self.tts.synthesize(text, speaker=speaker)
+        utt = self.tokenizer.encode(utt)
+        if self.config.save_audio_dir and utt.pcm_bytes:
+            out_file = (
+                Path(self.config.save_audio_dir)
+                / f"tick{int(tick):04d}_{speaker}.wav"
+            )
+            utt.write_wav(out_file)
+        self.records.append({"tick": int(tick), **utt.summary_dict()})
+        return utt
+
+    def summary(self) -> dict[str, Any]:
+        asst = [r for r in self.records if r["speaker"] == "assistant"]
+        hum = [r for r in self.records if r["speaker"] == "human"]
+        total_asst_s = sum(r["duration_s"] for r in asst)
+        total_hum_s = sum(r["duration_s"] for r in hum)
+        return {
+            "tts_mode": self.config.tts_mode,
+            "tokenizer_mode": self.config.tokenizer_mode,
+            "sample_rate": self.config.sample_rate,
+            "assistant_utterances": len(asst),
+            "total_assistant_speech_s": round(total_asst_s, 3),
+            "mean_assistant_speech_s": (
+                round(total_asst_s / len(asst), 3) if asst else 0.0
+            ),
+            "human_utterances": len(hum),
+            "total_human_speech_s": round(total_hum_s, 3),
+        }
