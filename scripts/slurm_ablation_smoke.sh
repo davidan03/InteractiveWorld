@@ -36,11 +36,15 @@ OUT_ROOT="${OUT_ROOT:-/mmfs1/gscratch/krishna/dan29/runs/ablation_smoke_${STAMP}
 
 export PATH="/mmfs1/sw/miniforge3/25.9.1-0/bin:${PATH}"
 export HF_HOME="/mmfs1/gscratch/krishna/dan29/hf"
+export HF_HUB_OFFLINE=1
+export no_proxy="127.0.0.1,localhost,${no_proxy:-}"
+export NO_PROXY="${no_proxy}"
+export PYTHONUNBUFFERED=1
 source "${ASSETS_ENV}"
 
 echo "=== Starting vLLM: model=${MODEL} env=${VLLM_ENV} util=${GPU_MEM_UTIL} port=${PORT} ==="
 mkdir -p "${OUT_ROOT}"
-"${VLLM_PYTHON}" -m vllm.entrypoints.openai.api_server \
+"${VLLM_PYTHON}" -u -m vllm.entrypoints.openai.api_server \
   --model "${MODEL}" \
   --host 127.0.0.1 \
   --port "${PORT}" \
@@ -57,18 +61,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for i in $(seq 1 120); do
-  if curl -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1; then
+VLLM_READY=0
+for i in $(seq 1 300); do
+  if curl --noproxy '*' -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1; then
     echo "vLLM ready after $((i * 2))s"
+    VLLM_READY=1
     break
   fi
   if ! kill -0 "${VLLM_PID}" 2>/dev/null; then
     echo "ERROR: vLLM exited early. Tail of log:" >&2
-    tail -n 40 "${OUT_ROOT}/vllm_server.log" >&2
+    tail -n 60 "${OUT_ROOT}/vllm_server.log" >&2
     exit 1
   fi
   sleep 2
 done
+if [[ "${VLLM_READY}" -ne 1 ]]; then
+  echo "ERROR: vLLM did not become ready within 600s. Tail of log:" >&2
+  tail -n 60 "${OUT_ROOT}/vllm_server.log" >&2
+  exit 1
+fi
 
 cd "${REPO_ROOT}"
 OUT_ROOT="${OUT_ROOT}" \
