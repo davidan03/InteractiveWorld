@@ -2,7 +2,7 @@
 #SBATCH --job-name=iw_ablation_smoke
 #SBATCH --account=krishna
 #SBATCH --partition=ckpt
-#SBATCH --gres=gpu:l40s:1
+#SBATCH --gres=gpu:a40:1
 #SBATCH --cpus-per-task=12
 #SBATCH --mem=64G
 #SBATCH --time=02:00:00
