@@ -244,9 +244,13 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
                 return super().generate(msgs)
 
         class _BargeInProto(_MockProto):
+            def __init__(self, **kwargs) -> None:
+                super().__init__(**kwargs)
+                self.seen_partial_speech: list[str] = []
+
             def _human_command(self, obs: dict, assistant_say: str, frames: list) -> str:
-                # Emit speech while assistant is still speaking (no assistant_say delivered yet)
-                if not assistant_say and not self._pending_cmds and self._n["human_calls"] == 0:
+                if assistant_say.startswith("[Assistant is currently speaking"):
+                    self.seen_partial_speech.append(assistant_say)
                     self._last_human_say = "Wait, I already have the pan!"
                     return ""
                 return super()._human_command(obs, assistant_say, frames)

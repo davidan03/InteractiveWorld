@@ -252,6 +252,27 @@ class SimulationClock:
             return False
         return self.sim_time_s + 1e-9 >= self.in_flight.deliver_at_s
 
+    def partial_playback_prefix(self) -> tuple[float, str] | None:
+        """Return ``(played_fraction, played_prefix)`` if in-flight TTS is mid-speech.
+
+        Returns ``None`` if nothing is in flight, the assistant is still thinking
+        (``played_fraction <= 0``), or playback has already completed.
+        """
+        if self.in_flight is None or self.is_delivery_ready():
+            return None
+        item = self.in_flight
+        frac = item.played_fraction(self.sim_time_s)
+        if frac <= 0.0 or frac >= 1.0:
+            return None
+        if item.audio_utterance is not None and hasattr(
+            item.audio_utterance, "slice_by_fraction"
+        ):
+            prefix = item.audio_utterance.slice_by_fraction(frac).text
+        else:
+            words = str(item.a_out.get("say") or "").strip().split()
+            prefix = " ".join(words[: max(1, int(len(words) * frac))]) if words else ""
+        return (frac, prefix) if prefix else None
+
     def pop_ready_response(self, tick: int) -> tuple[InFlightResponse, dict[str, Any]] | None:
         """Deliver and record the in-flight response if ``sim_time_s >= deliver_at_s``."""
         if not self.is_delivery_ready():

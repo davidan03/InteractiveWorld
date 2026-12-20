@@ -2690,7 +2690,15 @@ def run_episode(  # noqa: C901
                 )
                 human_frame_batches.append(list(human_handed))
                 fresh_frames = False
-                a_out = {"mode": "silence", "say": "", "done": False}
+                partial_say = ""
+                if sim_clock.config.barge_in:
+                    partial = sim_clock.partial_playback_prefix()
+                    if partial is not None:
+                        _, prefix_text = partial
+                        partial_say = (
+                            f'[Assistant is currently speaking — heard so far: "{prefix_text}..."]'
+                        )
+                a_out = {"mode": "silence", "say": partial_say, "done": False}
                 raw = ""
                 decision_raw = ""
                 turn_metadata = {}
