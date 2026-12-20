@@ -81,7 +81,7 @@ run_arm() {
 
 mkdir -p "${OUT_ROOT}"
 echo "git_commit=${GIT_SHA} seed=${SEED} assistant=${ASSISTANT_MODEL} human=${HUMAN_MODEL}" \
-  > "${OUT_ROOT}/run_metadata.txt"
+  > "${OUT_ROOT}/run_metadata_${ARMS//,/_}.txt"
 
 IFS=',' read -r -a _arm_arr <<< "${ARMS}"
 for _arm in "${_arm_arr[@]}"; do

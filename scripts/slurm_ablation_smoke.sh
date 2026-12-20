@@ -99,10 +99,11 @@ fi
 
 echo "=== Starting vLLM: model=${MODEL} path=${MODEL_PATH} env=${VLLM_ENV} util=${GPU_MEM_UTIL} max_len=${MAX_MODEL_LEN} port=${PORT} ==="
 mkdir -p "${OUT_ROOT}"
+VLLM_LOG="${OUT_ROOT}/vllm_server_${SLURM_JOB_ID:-local}.log"
 LD_LIBRARY_PATH="${VLLM_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
   "${VLLM_PYTHON}" -u -m vllm.entrypoints.openai.api_server \
   "${VLLM_ARGS[@]}" \
-  > "${OUT_ROOT}/vllm_server.log" 2>&1 &
+  > "${VLLM_LOG}" 2>&1 &
 VLLM_PID=$!
 
 cleanup() {
@@ -122,14 +123,14 @@ for i in $(seq 1 900); do
   fi
   if ! kill -0 "${VLLM_PID}" 2>/dev/null; then
     echo "ERROR: vLLM exited early. Tail of log:" >&2
-    tail -n 60 "${OUT_ROOT}/vllm_server.log" >&2
+    tail -n 60 "${VLLM_LOG}" >&2
     exit 1
   fi
   sleep 2
 done
 if [[ "${VLLM_READY}" -ne 1 ]]; then
   echo "ERROR: vLLM did not become ready within 1800s. Tail of log:" >&2
-  tail -n 60 "${OUT_ROOT}/vllm_server.log" >&2
+  tail -n 60 "${VLLM_LOG}" >&2
   exit 1
 fi
 
@@ -144,4 +145,4 @@ GPU_ID=0 \
 
 echo ""
 echo "=== Ablation Summary ==="
-/mmfs1/sw/miniforge3/25.9.1-0/bin/python3 "${REPO_ROOT}/scripts/summarize_ablation.py" "${OUT_ROOT}" | tee "${OUT_ROOT}/summary.md"
+/mmfs1/sw/miniforge3/25.9.1-0/bin/python3 "${REPO_ROOT}/scripts/summarize_ablation.py" "${OUT_ROOT}" --per-family --per-task | tee "${OUT_ROOT}/summary_${SLURM_JOB_ID:-local}.md"
