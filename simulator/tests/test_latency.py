@@ -427,6 +427,28 @@ class EpisodeLoopLatencyIntegrationTest(unittest.TestCase):
         self.assertTrue(proto._sim_clock.budget_exceeded())
         self.assertEqual(env.executed, [])
 
+    def test_idle_wait_ticks_do_not_consume_semantic_tick_budget(self) -> None:
+        # Tight max_ticks=2 with fixed_latency_s=3.0 requires 2 idle-wait fast-forwards
+        # plus 2 semantic turns (assistant reply + $done$). Without refunding idle-wait
+        # ticks, the episode would hit max_ticks before $done$ is delivered.
+        env = _MockEnv(frames_per_step=12)
+        proto = _MockProto(max_ticks=2, human_responses=["[Grab] <cup> (1)"])
+        backend = _MockBackend(["$interrupt$Grab the cup.", "$done$"])
+        dlog = _DummyLogger()
+        args = _make_args(latency_mode="fixed", fixed_latency_s=3.0, render_fps=12.0)
+
+        run_episode(
+            env,
+            proto,
+            backend,
+            dlog,
+            args,
+            self._initial_obs(),
+        )
+        self.assertEqual(env.executed, ["[Grab] <cup> (1)"])
+        self.assertEqual(proto._stop_reason, "assistant_done")
+        self.assertGreaterEqual(proto._n.get("latency_idle_wait_ticks", 0), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

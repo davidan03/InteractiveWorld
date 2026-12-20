@@ -2612,7 +2612,10 @@ def run_episode(  # noqa: C901
     proto._last_assistant_audio = None
     proto._last_human_audio = None
 
-    for tick in range(proto.max_ticks + recovery_budget.allowance):
+    max_loop_ticks = proto.max_ticks + recovery_budget.allowance + (
+        proto.max_ticks * 2 if sim_clock.enabled else 0
+    )
+    for tick in range(max_loop_ticks):
         if sim_clock.enabled and sim_clock.budget_exceeded():
             proto._stop_reason = "max_sim_time"
             dlog.marker(
@@ -3153,6 +3156,9 @@ def run_episode(  # noqa: C901
                     continue
             if sim_clock.enabled and sim_clock.has_in_flight:
                 wait_s = sim_clock.advance_for_idle_wait()
+                recovery_budget.semantic_ticks = max(
+                    0, recovery_budget.semantic_ticks - 1
+                )
                 proto._n["latency_idle_wait_ticks"] = (
                     proto._n.get("latency_idle_wait_ticks", 0) + 1
                 )
