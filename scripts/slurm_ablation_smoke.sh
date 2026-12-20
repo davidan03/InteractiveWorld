@@ -34,6 +34,7 @@ STAMP="$(date +%Y%m%d_%H%M%S)"
 GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
 OUT_ROOT="${OUT_ROOT:-/mmfs1/gscratch/krishna/dan29/runs/ablation_smoke_${STAMP}_${GIT_SHA}_job${SLURM_JOB_ID:-local}}"
 
+export PATH="/mmfs1/sw/miniforge3/25.9.1-0/bin:${PATH}"
 export HF_HOME="/mmfs1/gscratch/krishna/dan29/hf"
 source "${ASSETS_ENV}"
 

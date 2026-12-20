@@ -27,6 +27,7 @@ HUMAN_URL="${HUMAN_URL:-http://127.0.0.1:8000/v1}"
 GPU_ID="${GPU_ID:-0}"
 SEED="${SEED:-0}"
 TTS_MODE="${TTS_MODE:-estimated}"
+VIDEO_MODE="${VIDEO_MODE:-$(command -v ffmpeg >/dev/null 2>&1 && echo failures || echo off)}"
 EXTRA_ARGS=("$@")
 
 TASKS=(
@@ -47,7 +48,7 @@ COMMON_ARGS=(
   --human-base-url "${HUMAN_URL}"
   --gpus "${GPU_ID}"
   --seed "${SEED}"
-  --video failures
+  --video "${VIDEO_MODE}"
   --skip-release-preflight
   "${TASKS[@]}"
 )
