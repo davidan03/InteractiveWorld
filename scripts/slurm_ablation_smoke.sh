@@ -22,17 +22,44 @@ set -euo pipefail
 REPO_ROOT="/mmfs1/gscratch/krishna/dan29/interaction-models"
 ASSETS_ENV="/mmfs1/gscratch/krishna/dan29/interactiveworld-assets/env.sh"
 VLLM_ENV="${VLLM_ENV:-vllm}"
-VLLM_PYTHON="/mmfs1/gscratch/krishna/dan29/conda/envs/${VLLM_ENV}/bin/python"
-if [[ ! -x "${VLLM_PYTHON}" ]]; then
-  VLLM_PYTHON="/mmfs1/gscratch/cse/dan29/conda/envs/${VLLM_ENV}/bin/python"
+VLLM_ENV_DIR="/mmfs1/gscratch/krishna/dan29/conda/envs/${VLLM_ENV}"
+if [[ ! -d "${VLLM_ENV_DIR}" ]]; then
+  VLLM_ENV_DIR="/mmfs1/gscratch/cse/dan29/conda/envs/${VLLM_ENV}"
 fi
+VLLM_PYTHON="${VLLM_ENV_DIR}/bin/python"
 
 MODEL="${MODEL:-Qwen/Qwen3.5-9B}"
 PORT="${PORT:-8000}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.72}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
+CHAT_TEMPLATE_KWARGS="${CHAT_TEMPLATE_KWARGS-{\"enable_thinking\": false}}"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
 OUT_ROOT="${OUT_ROOT:-/mmfs1/gscratch/krishna/dan29/runs/ablation_smoke_${STAMP}_${GIT_SHA}_job${SLURM_JOB_ID:-local}}"
+
+resolve_local_model_path() {
+  local model_id="$1"
+  if [[ -d "${model_id}" ]]; then
+    echo "${model_id}"
+    return 0
+  fi
+  local slug="models--${model_id//\//--}"
+  local hub
+  for hub in /mmfs1/gscratch/cse/dan29/hf/hub /mmfs1/gscratch/krishna/dan29/hf/hub; do
+    local snap_dir="${hub}/${slug}/snapshots"
+    if [[ -d "${snap_dir}" ]]; then
+      local first
+      first="$(ls -1 "${snap_dir}" 2>/dev/null | head -n 1 || true)"
+      if [[ -n "${first}" && -f "${snap_dir}/${first}/config.json" ]]; then
+        echo "${snap_dir}/${first}"
+        return 0
+      fi
+    fi
+  done
+  echo "${model_id}"
+}
+
+MODEL_PATH="$(resolve_local_model_path "${MODEL}")"
 
 export PATH="/mmfs1/sw/miniforge3/25.9.1-0/bin:${PATH}"
 export HF_HOME="/mmfs1/gscratch/krishna/dan29/hf"
@@ -42,14 +69,27 @@ export NO_PROXY="${no_proxy}"
 export PYTHONUNBUFFERED=1
 source "${ASSETS_ENV}"
 
-echo "=== Starting vLLM: model=${MODEL} env=${VLLM_ENV} util=${GPU_MEM_UTIL} port=${PORT} ==="
+VLLM_ARGS=(
+  --model "${MODEL_PATH}"
+  --served-model-name "${MODEL}"
+  --host 127.0.0.1
+  --port "${PORT}"
+  --gpu-memory-utilization "${GPU_MEM_UTIL}"
+  --max-model-len "${MAX_MODEL_LEN}"
+)
+if [[ -n "${CHAT_TEMPLATE_KWARGS}" ]]; then
+  VLLM_ARGS+=(--default-chat-template-kwargs "${CHAT_TEMPLATE_KWARGS}")
+fi
+if [[ -n "${EXTRA_VLLM_ARGS:-}" ]]; then
+  # shellcheck disable=SC2206
+  VLLM_ARGS+=(${EXTRA_VLLM_ARGS})
+fi
+
+echo "=== Starting vLLM: model=${MODEL} path=${MODEL_PATH} env=${VLLM_ENV} util=${GPU_MEM_UTIL} max_len=${MAX_MODEL_LEN} port=${PORT} ==="
 mkdir -p "${OUT_ROOT}"
-"${VLLM_PYTHON}" -u -m vllm.entrypoints.openai.api_server \
-  --model "${MODEL}" \
-  --host 127.0.0.1 \
-  --port "${PORT}" \
-  --gpu-memory-utilization "${GPU_MEM_UTIL}" \
-  --max-model-len 16384 \
+LD_LIBRARY_PATH="${VLLM_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+  "${VLLM_PYTHON}" -u -m vllm.entrypoints.openai.api_server \
+  "${VLLM_ARGS[@]}" \
   > "${OUT_ROOT}/vllm_server.log" 2>&1 &
 VLLM_PID=$!
 
