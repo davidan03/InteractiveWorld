@@ -26,6 +26,16 @@ def find_ffmpeg() -> str:
     binary = shutil.which("ffmpeg")
     if binary:
         return binary
+    for candidate in (
+        Path("/mmfs1/gscratch/krishna/dan29/bin/ffmpeg"),
+        *sorted(
+            Path("/mmfs1/gscratch/krishna/dan29/isaac-sim-5.1-pydeps/imageio_ffmpeg/binaries").glob(
+                "ffmpeg-*"
+            )
+        ),
+    ):
+        if candidate.is_file():
+            return str(candidate)
     try:
         import imageio_ffmpeg  # type: ignore[import-not-found]
 
@@ -43,12 +53,20 @@ def collect_timed_clips(
     deliveries_by_tick: dict[int, float] = {}
     if eval_json is not None and eval_json.is_file():
         data: dict[str, Any] = json.loads(eval_json.read_text())
+        for turn in data.get("assistant_turns") or []:
+            lat = turn.get("latency") if isinstance(turn, dict) else None
+            if isinstance(lat, dict):
+                tick = int(lat.get("dispatched_at_tick", turn.get("tick", 0)))
+                start_s = float(lat.get("dispatched_at_s", 0.0)) + float(
+                    lat.get("inference_latency_s", 0.0)
+                )
+                deliveries_by_tick[tick] = start_s
         for row in (data.get("counters") or {}).get("latency_deliveries") or []:
             tick = int(row.get("dispatched_at_tick", 0))
             start_s = float(row.get("dispatched_at_s", 0.0)) + float(
                 row.get("inference_latency_s", 0.0)
             )
-            deliveries_by_tick[tick] = start_s
+            deliveries_by_tick.setdefault(tick, start_s)
 
     clips: list[tuple[float, Path]] = []
     fallback_t = 0.0

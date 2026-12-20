@@ -61,7 +61,7 @@ resolve_local_model_path() {
 
 MODEL_PATH="$(resolve_local_model_path "${MODEL}")"
 
-export PATH="/mmfs1/sw/miniforge3/25.9.1-0/bin:${PATH}"
+export PATH="/mmfs1/gscratch/krishna/dan29/bin:/mmfs1/sw/miniforge3/25.9.1-0/bin:${PATH}"
 export HF_HOME="/mmfs1/gscratch/krishna/dan29/hf"
 export HF_HUB_OFFLINE=1
 export no_proxy="127.0.0.1,localhost,${no_proxy:-}"
