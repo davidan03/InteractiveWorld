@@ -2029,12 +2029,16 @@ def _interaction_human_command(
         },
         turn,
     )
+    if assistant.get("partial_prefix"):
+        human_observation["_interaction_barge_in_partial_say"] = str(
+            assistant["partial_prefix"]
+        )
     model_transcript_start = len(proto._transcript)
     try:
         command, row = _model_interaction_human_command(
             proto,
             human_observation,
-            turn.new_assistant_speech or str(assistant.get("partial_say") or ""),
+            turn.new_assistant_speech,
             human_frames,
         )
     finally:
@@ -2700,10 +2704,12 @@ def run_episode(  # noqa: C901
                 human_frame_batches.append(list(human_handed))
                 fresh_frames = False
                 partial_say = ""
-                if sim_clock.config.barge_in:
+                partial_prefix = ""
+                if sim_clock.config.barge_in and not recovery_budget.active_expected:
                     partial = sim_clock.partial_playback_prefix()
                     if partial is not None:
                         _, prefix_text = partial
+                        partial_prefix = prefix_text
                         partial_say = (
                             f'[Assistant is currently speaking — heard so far: "{prefix_text}..."]'
                         )
@@ -2711,6 +2717,7 @@ def run_episode(  # noqa: C901
                     "mode": "silence",
                     "say": "",
                     "partial_say": partial_say,
+                    "partial_prefix": partial_prefix,
                     "_in_flight_wait": True,
                     "done": False,
                 }
@@ -2862,6 +2869,7 @@ def run_episode(  # noqa: C901
                         "mode": "silence",
                         "say": "",
                         "partial_say": "",
+                        "partial_prefix": "",
                         "_in_flight_wait": True,
                         "done": False,
                     }
@@ -3032,8 +3040,16 @@ def run_episode(  # noqa: C901
                 )
             else:
                 t0 = time.perf_counter()
+                base_human_obs = human_obs(obs, activity) if activity else obs
+                if a_out.get("partial_prefix"):
+                    base_human_obs = {
+                        **base_human_obs,
+                        "_interaction_barge_in_partial_say": str(
+                            a_out["partial_prefix"]
+                        ),
+                    }
                 cmd = proto._human_command(
-                    human_obs(obs, activity) if activity else obs,
+                    base_human_obs,
                     proto._merge_carried_say(
                         a_out.get("say", "") or a_out.get("partial_say", "")
                     ),

@@ -1064,6 +1064,16 @@ class IsaacAgentLoop:
                     "action; do not add another. Do not mechanically replay a step the Assistant "
                     "has replaced or reconstruct that old step's prerequisites. "
                 )
+        barge_in_partial = str(obs.get("_interaction_barge_in_partial_say") or "").strip()
+        barge_in_block = (
+            f'ASSISTANT CURRENTLY SPEAKING (in progress, heard so far): "{barge_in_partial}..."\n'
+            "FULL-DUPLEX BARGE-IN: The assistant has not finished speaking yet. You may continue "
+            "your action in <action> and/or interrupt right now by speaking in <speak> if what "
+            "you heard so far is outdated, wrong, unclear, or already handled (keep <speak> empty "
+            "to let the assistant finish).\n"
+            if barge_in_partial
+            else ""
+        )
         return (
             f"TASK CONTEXT: {task_context}\n"
             f"TURN MODE: {turn_source}\n"
@@ -1079,6 +1089,7 @@ class IsaacAgentLoop:
                 if heard
                 else "NEW ASSISTANT SPEECH: (none)\n"
             )
+            + barge_in_block
             + (
                 f'{active_label}: "{active}"\n'
                 if active
@@ -1308,6 +1319,16 @@ class IsaacAgentLoop:
         self._last_human_mode = mode
         system = human_system(task, mode, visible_only=vis_only, described=bool(desc))
         heard = assistant_say.strip()[:300]
+        barge_in_partial = str(obs.get("_interaction_barge_in_partial_say") or "").strip()
+        barge_in_block = (
+            f'ASSISTANT CURRENTLY SPEAKING (in progress, heard so far): "{barge_in_partial}..."\n'
+            "FULL-DUPLEX BARGE-IN: The assistant has not finished speaking yet. You may continue "
+            "your action in <action> and/or interrupt right now by speaking in <speak> if what "
+            "you heard so far is outdated, wrong, unclear, or already handled (keep <speak> empty "
+            "to let the assistant finish).\n"
+            if barge_in_partial
+            else ""
+        )
         user_text = (
             self._objlist_block(objs, desc, vis_only)
             + f"You are holding: {(', '.join(held) if held else 'nothing')}.\n"
@@ -1316,6 +1337,7 @@ class IsaacAgentLoop:
                 if heard
                 else "The assistant has said nothing since your last action.\n"
             )
+            + barge_in_block
             + f"{self._grammar_generic(put_verb)}\n"
             + (
                 f"RESULT of your last action: {self._last_cmd_error}\n"

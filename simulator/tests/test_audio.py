@@ -468,6 +468,59 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         self.assertTrue(from_q2)
         self.assertEqual(cmd2, "[Walk] <table_1> (1)")
 
+        # 3. _interaction_human_command attaches _interaction_barge_in_partial_say AFTER
+        # interaction.human_observation() returns, even if it drops unknown input keys.
+        class _DroppingInteraction:
+            def prepare_human_turn(self, speech: str, pending: list) -> HumanTurnContext:
+                self.seen_speech = speech
+                return HumanTurnContext(
+                    source="watch_default",
+                    new_assistant_speech="",
+                    active_instruction="",
+                    private_plan="[Grab] <mug> (1)",
+                    receives_frames=False,
+                )
+
+            def human_observation(self, obs: dict, turn: HumanTurnContext) -> dict:
+                return {"held": list(obs.get("held") or []), "interaction_family": "WATCH"}
+
+        class _CaptureProto(_MockProto):
+            def __init__(self, **kwargs) -> None:
+                super().__init__(**kwargs)
+                self.captured_obs: list[dict] = []
+                self.captured_say: list[str] = []
+                self._pending_human_say = ""
+                self._last_human_say = ""
+                self._tk = {"t_human_s": []}
+
+            def _human_command(self, obs: dict, assistant_say: str, frames: list) -> str:
+                self.captured_obs.append(dict(obs))
+                self.captured_say.append(assistant_say)
+                return "[Grab] <mug> (1)"
+
+        cproto = _CaptureProto()
+        drop_inter = _DroppingInteraction()
+        _interaction_human_command(
+            cproto,
+            drop_inter,
+            {"held": [], "_interaction_barge_in_partial_say": "should_be_dropped"},
+            {
+                "mode": "silence",
+                "say": "",
+                "partial_say": '[Assistant is currently speaking — heard so far: "Stop..."]',
+                "partial_prefix": "Stop, wrong mug",
+                "_in_flight_wait": True,
+                "done": False,
+            },
+            [],
+        )
+        self.assertEqual(drop_inter.seen_speech, "")
+        self.assertEqual(cproto.captured_say, [""])
+        self.assertEqual(
+            cproto.captured_obs[0].get("_interaction_barge_in_partial_say"),
+            "Stop, wrong mug",
+        )
+
     def test_end_to_end_real_http_backend_dlog_and_iocapture(self) -> None:
         import json
         import threading
@@ -553,6 +606,63 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_human_prompt_includes_barge_in_cue_only_during_partial_playback(self) -> None:
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+
+        proto = object.__new__(IsaacAgentLoop)
+        proto._last_cmd_error = ""
+        proto._transcript = []
+        proto._n = {"ticks": 1, "human_calls": 0}
+        proto._error_turn = None
+        proto._error_mode = "normal"
+
+        # TaskPack path: _interaction_human_user_text
+        base_obs = {
+            "task": "make_coffee",
+            "interaction_family": "WATCH",
+            "interaction_task_context": "Make coffee.",
+            "interaction_turn_source": "watch_default",
+            "interaction_active_instruction": "",
+            "interaction_private_plan": "[Grab] <mug> (1)",
+        }
+        plain_text = proto._interaction_human_user_text(
+            base_obs, "", ["mug_1"], {"mug_1": "mug"}, False, []
+        )
+        self.assertNotIn("FULL-DUPLEX BARGE-IN", plain_text)
+        self.assertIn("NEW ASSISTANT SPEECH: (none)", plain_text)
+
+        barge_obs = {
+            **base_obs,
+            "_interaction_barge_in_partial_say": "Stop, don't grab the blue",
+        }
+        barge_text = proto._interaction_human_user_text(
+            barge_obs, "", ["mug_1"], {"mug_1": "mug"}, False, []
+        )
+        self.assertIn("NEW ASSISTANT SPEECH: (none)", barge_text)
+        self.assertIn("ASSISTANT CURRENTLY SPEAKING", barge_text)
+        self.assertIn("FULL-DUPLEX BARGE-IN", barge_text)
+        self.assertIn("Stop, don't grab the blue...", barge_text)
+
+        # Generic non-TaskPack path: _human_prompt
+        gen_plain_obs = {"task": "make_coffee"}
+        _, gen_plain_text, _ = proto._human_prompt(
+            gen_plain_obs, "", ["mug_1"], {"mug_1": "mug"}, False, [], "Place"
+        )
+        self.assertNotIn("FULL-DUPLEX BARGE-IN", gen_plain_text)
+        self.assertIn("The assistant has said nothing since your last action.", gen_plain_text)
+
+        gen_barge_obs = {
+            "task": "make_coffee",
+            "_interaction_barge_in_partial_say": "Stop, don't grab the blue",
+        }
+        _, gen_barge_text, _ = proto._human_prompt(
+            gen_barge_obs, "", ["mug_1"], {"mug_1": "mug"}, False, [], "Place"
+        )
+        self.assertIn("The assistant has said nothing since your last action.", gen_barge_text)
+        self.assertIn("ASSISTANT CURRENTLY SPEAKING", gen_barge_text)
+        self.assertIn("FULL-DUPLEX BARGE-IN", gen_barge_text)
+        self.assertIn("Stop, don't grab the blue...", gen_barge_text)
 
 
 if __name__ == "__main__":
