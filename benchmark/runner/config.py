@@ -87,6 +87,7 @@ class BenchmarkConfig:
     tts_mode: str = "off"
     audio_tokenizer_mode: str = "off"
     human_tts: bool = False
+    save_audio_dir: str = ""
     skip_release_preflight: bool = False
 
     def public_dict(self) -> dict[str, object]:
@@ -183,6 +184,7 @@ _RUNTIME_KEYS = {
     "tts_mode",
     "audio_tokenizer_mode",
     "human_tts",
+    "save_audio_dir",
     "skip_release_preflight",
 }
 _OUTPUT_KEYS = {"directory", "run_id", "resume"}
@@ -609,6 +611,7 @@ def _runtime_fields(
             value("audio_tokenizer_mode", "off"), "audio_tokenizer_mode"
         ),
         "human_tts": _boolean(value("human_tts", False), "human_tts"),
+        "save_audio_dir": _text(value("save_audio_dir", ""), "save_audio_dir"),
         "skip_release_preflight": _boolean(
             value("skip_release_preflight", False), "skip_release_preflight"
         ),

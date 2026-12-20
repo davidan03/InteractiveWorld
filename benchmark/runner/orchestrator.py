@@ -637,6 +637,8 @@ def _worker_command(
         command.append(f"--audio-tokenizer-mode={config.audio_tokenizer_mode}")
         if config.human_tts:
             command.append("--human-tts")
+        if config.save_audio_dir:
+            command.append(f"--save-audio-dir={config.save_audio_dir}")
     if config.graceful_exit:
         command.append("--graceful-exit")
     return tuple(command)

@@ -186,6 +186,10 @@ def _add_runtime_arguments(parser: argparse.ArgumentParser) -> None:
         help="audio tokenizer / ASR adapter for received speech (default: off)",
     )
     _add_boolean(parser, "human-tts", "also synthesize human <speak> via TTS")
+    runtime.add_argument(
+        "--save-audio-dir",
+        help="optional directory to save synthesized 16 kHz WAV utterances",
+    )
     _add_boolean(
         parser,
         "skip-release-preflight",
