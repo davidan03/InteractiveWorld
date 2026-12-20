@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=iw_ablation_smoke
 #SBATCH --account=krishna
-#SBATCH --partition=ckpt
-#SBATCH --gres=gpu:a40:1
+#SBATCH --partition=ckpt-all
+#SBATCH --gres=gpu:1
+#SBATCH --constraint="a40|a100|l40|l40s|h200"
 #SBATCH --cpus-per-task=12
 #SBATCH --mem=64G
 #SBATCH --time=02:00:00
