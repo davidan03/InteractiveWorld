@@ -482,6 +482,7 @@ class IsaacAgentLoop:
         first: bool,
         frames: list | None = None,
         heard: str = "",
+        audio_wav_b64: str = "",
     ) -> list[dict]:
         """Build this tick's assistant chat turn from the PIXEL observation: this command's (downscaled) FPV
         frames (obs["frames"], 1..n uniformly sampled across the motion) as images + a terse text marker and
@@ -517,6 +518,8 @@ class IsaacAgentLoop:
         # What the PERSON said out loud since the last turn. This is the only channel from them to the
         # assistant -- it cannot see their action, only the video and this. Without it, an "ask when
         # stuck" question ("what should I do?") never reaches the assistant.
+        if audio_wav_b64:
+            content.append({"type": "audio_wav_b64", "audio_wav_b64": audio_wav_b64})
         if heard:
             prefix = (
                 "After the setup actions, the person says"

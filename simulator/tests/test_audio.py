@@ -344,6 +344,35 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         self.assertIn("Wait, I already have the pan!", backend.seen_prompts[1])
         self.assertIn("[Put] <pan> (1) <stove> (1)", env.executed)
 
+    def test_agent_protocol_attaches_human_audio_wav_b64(self) -> None:
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+
+        proto = object.__new__(IsaacAgentLoop)
+        utt = EstimatedTTSAdapter(AudioConfig(tts_mode="estimated")).synthesize(
+            "Where is the mug?", speaker="human"
+        )
+        wav_b64 = utt.to_wav_b64()
+        msgs = proto._assistant_messages(
+            {"task": "make_coffee", "goal": []},
+            first=False,
+            frames=[],
+            heard=utt.text,
+            audio_wav_b64=wav_b64,
+        )
+        user_content = msgs[0]["content"]
+        audio_blocks = [b for b in user_content if b.get("type") == "audio_wav_b64"]
+        self.assertEqual(len(audio_blocks), 1)
+        self.assertEqual(audio_blocks[0]["audio_wav_b64"], wav_b64)
+
+        from simulator.interaction.assistant_backend import _openai_content, _gemini_parts
+
+        oai = _openai_content({"text": "Latest segment.", "images": [], "audio_wav_b64": [wav_b64]})
+        self.assertTrue(any(p.get("type") == "input_audio" for p in oai))
+        gem = _gemini_parts({"text": "Latest segment.", "images": [], "audio_wav_b64": [wav_b64]})
+        self.assertTrue(
+            any((p.get("inline_data") or {}).get("mime_type") == "audio/wav" for p in gem)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

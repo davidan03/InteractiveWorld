@@ -2750,19 +2750,28 @@ def run_episode(  # noqa: C901
                     )
                     if value
                 )
+            human_audio_utt = getattr(proto, "_last_human_audio", None)
+            human_audio_b64 = (
+                human_audio_utt.to_wav_b64()
+                if human_audio_utt is not None and getattr(human_audio_utt, "pcm16", b"")
+                else ""
+            )
+            msg_kwargs: dict[str, Any] = {
+                "first": first_prompt,
+                "frames": handed,
+                "heard": heard,
+            }
+            if human_audio_b64:
+                msg_kwargs["audio_wav_b64"] = human_audio_b64
             msgs = _with_declare_clause(
-                proto._assistant_messages(
-                    assistant_view,
-                    first=first_prompt,
-                    frames=handed,
-                    heard=heard,
-                )
+                proto._assistant_messages(assistant_view, **msg_kwargs)
             )
             if not fresh_frames:
                 proto._n["idle_textonly_turns"] += 1
             fresh_frames = False
             heard_this_tick = heard
             proto._last_human_say = ""
+            proto._last_human_audio = None
             if cap is not None:
                 cap.begin_turn(tick)
                 cap.set_frame_provenance(new_prov)
