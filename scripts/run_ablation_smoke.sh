@@ -67,12 +67,16 @@ run_arm() {
   shift
   local out_dir="${OUT_ROOT}/${arm}"
   echo "=== [${arm}] git=${GIT_SHA} seed=${SEED} out=${out_dir} ==="
+  local rc=0
   env -u CUDA_VISIBLE_DEVICES "${REPO_ROOT}/launch/interactiveworld.sh" \
     "${COMMON_ARGS[@]}" \
     --run-id "smoke_${STAMP}_${arm}" \
     --output-dir "${out_dir}" \
     "$@" \
-    "${EXTRA_ARGS[@]}"
+    "${EXTRA_ARGS[@]}" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "WARN: [${arm}] exited ${rc} (continuing remaining arms)" >&2
+  fi
 }
 
 mkdir -p "${OUT_ROOT}"

@@ -3340,11 +3340,24 @@ def run_episode(  # noqa: C901
                 )
             if attempt_score.get("success") and "first_goal_tick" not in proto._n:
                 proto._n["first_goal_tick"] = tick
-        step_frame_count = (
-            len(proto._obs_frames(visible_attempt["_observation"]))
-            if visible_attempt is not None
-            else 0
-        )
+        if visible_attempt is not None:
+            vis_obs = visible_attempt["_observation"]
+            if vis_obs.get("walk_no_motion"):
+                step_frame_count = 0
+            else:
+                raw_motion_frames = int(
+                    (getattr(env, "_counters", None) or {}).get(
+                        "motion_frames_last", 0
+                    )
+                    or 0
+                )
+                step_frame_count = (
+                    raw_motion_frames
+                    if raw_motion_frames > 0
+                    else len(proto._obs_frames(vis_obs))
+                )
+        else:
+            step_frame_count = 0
         action_dt_s = sim_clock.advance_for_action(step_frame_count, command=cmd)
         if (
             sim_clock.enabled
@@ -3381,6 +3394,7 @@ def run_episode(  # noqa: C901
             proto._human_action_trace[-1]["action_duration_s"] = round(
                 action_dt_s, 3
             )
+            proto._human_action_trace[-1]["motion_frames"] = step_frame_count
         if step_exc is not None:
             exc = step_exc
             if is_recoverable_step_error(exc):

@@ -449,6 +449,36 @@ class EpisodeLoopLatencyIntegrationTest(unittest.TestCase):
         self.assertEqual(proto._stop_reason, "assistant_done")
         self.assertGreaterEqual(proto._n.get("latency_idle_wait_ticks", 0), 2)
 
+    def test_action_duration_prefers_raw_motion_frames_last(self) -> None:
+        # Simulate IsaacEnv returning only 4 downsampled obs["frames"] while
+        # recording 36 raw physics motion frames (3.0s at 12 fps).
+        class _RawMotionEnv(_MockEnv):
+            def __init__(self) -> None:
+                super().__init__(frames_per_step=4)
+                self._counters = {"motion_frames_last": 0}
+
+            def step(self, cmd: str) -> dict:
+                obs = super().step(cmd)
+                self._counters["motion_frames_last"] = 36
+                return obs
+
+        env = _RawMotionEnv()
+        proto = _MockProto(max_ticks=4, human_responses=["[Walk] <fridge> (1)"])
+        backend = _MockBackend(["$interrupt$Check the fridge.", "$done$"])
+        dlog = _DummyLogger()
+        args = _make_args(latency_mode="fixed", fixed_latency_s=1.0, render_fps=12.0)
+
+        run_episode(
+            env,
+            proto,
+            backend,
+            dlog,
+            args,
+            self._initial_obs(),
+        )
+        self.assertEqual(env.executed, ["[Walk] <fridge> (1)"])
+        self.assertAlmostEqual(proto._sim_clock.total_action_time_s, 3.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

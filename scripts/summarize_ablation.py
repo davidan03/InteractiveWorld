@@ -53,10 +53,30 @@ def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] 
     native = data.get("native_taskpack_outcome") or {}
     goal = data.get("task_goal") or {}
     passed = bool(native.get("strict_success") or goal.get("met"))
-    mcr = float(goal.get("done", 0)) / float(goal["n"]) if goal.get("n") else None
+    shared_score = goal.get("shared_score") or {}
+    if shared_score.get("progress") is not None:
+        mcr = float(shared_score["progress"])
+    elif goal.get("progress") is not None:
+        mcr = float(goal["progress"])
+    elif goal.get("done") is not None and goal.get("n"):
+        mcr = float(goal["done"]) / float(goal["n"])
+    else:
+        mcr = None
     counters = data.get("counters") or {}
     lat = counters.get("latency") or {}
     aud = counters.get("audio") or {}
+    if lat:
+        if "actions_elapsed_while_inflight" in lat:
+            inflight_act = int(lat["actions_elapsed_while_inflight"])
+        else:
+            inflight_act = int(
+                round(
+                    float(lat.get("mean_actions_while_inflight", 0.0))
+                    * int(lat.get("deliveries_count", 0))
+                )
+            )
+    else:
+        inflight_act = None
     return {
         "task_id": task_id,
         "family": family_map.get(task_id, "Unknown"),
@@ -67,7 +87,7 @@ def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] 
         "speech_s": float(aud.get("mean_assistant_speech_s", 0.0)) if aud else None,
         "stale_s": float(lat.get("mean_staleness_s", 0.0)) if lat else None,
         "timeliness": float(lat.get("mean_timeliness_score", 0.0)) if lat else None,
-        "inflight_act": int(lat.get("actions_elapsed_while_inflight", 0)) if lat else None,
+        "inflight_act": inflight_act,
         "barge_ins": int(lat.get("barge_in_count", 0)) if lat else None,
         "idle_waits": int(counters.get("latency_idle_wait_ticks", 0)) if lat else None,
         "stop_reason": str(counters.get("stop_reason") or ""),
