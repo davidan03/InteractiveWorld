@@ -418,6 +418,86 @@ class SymmetricHumanSpeechAndPreemptionLoopTest(unittest.TestCase):
                 )
             )
 
+    def test_run_one_task_initial_record_has_no_name_error(self) -> None:
+        import tempfile
+        from unittest.mock import patch
+        from benchmark.evaluation import run_taskpack
+
+        for policy_mode in ("strict", "persona_audit"):
+            args = types.SimpleNamespace(
+                max_ticks=5,
+                action_retries=1,
+                stop_on_rejected_intervention=False,
+                human_policy="auto",
+                assistant="model",
+                assistant_backend="openai",
+                assistant_model="gpt-6-luna",
+                human_backend="openai",
+                human_model="gpt-6-luna",
+                human_object_interface="full_ids",
+                find_human_control="dynamic-guarded",
+                ask_human_control="strict" if policy_mode == "strict" else "prompt-only",
+                watch_human_turn_guard="on" if policy_mode == "strict" else "off",
+                human_policy_mode=policy_mode,
+                seed=0,
+                tag_prefix="TP",
+                human_base_url="",
+            )
+            frozen = types.SimpleNamespace(
+                pack={"task_id": "WATCH-103004"},
+                taskpack_file_sha256="abc123",
+                taskpack_digest="digest",
+                builder_spec_digest="bdist",
+                interaction=types.SimpleNamespace(
+                    authored_tick_budget=5,
+                    oracle_commands=("Walk",),
+                    family="WATCH",
+                ),
+                runtime=types.SimpleNamespace(tick_budget=5),
+            )
+            proto = types.SimpleNamespace(
+                _n={},
+                _transcript=[],
+                _assistant_turn_trace=[],
+                _human_action_trace=[],
+                _stop_reason="",
+            )
+            backend = types.SimpleNamespace(
+                name="openai",
+                _n={},
+                _latency_s=[],
+                reset=lambda: None,
+                stats=lambda: {"http_fail": 0, "calls": 0},
+            )
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with (
+                    patch.object(
+                        run_taskpack,
+                        "reset_task_artifacts",
+                        return_value=None,
+                    ),
+                    patch.object(
+                        run_taskpack,
+                        "_open_taskpack_scene",
+                        side_effect=RuntimeError("sentinel_open_fail"),
+                    ),
+                    patch(
+                        "simulator.interaction.episode_loop.reset_protocol",
+                        return_value=None,
+                    ),
+                    patch.object(
+                        run_taskpack,
+                        "_process_metrics",
+                        return_value={},
+                    ),
+                ):
+                    _env, record = run_taskpack._run_one_task(
+                        args, frozen, proto, backend, None, tmpdir
+                    )
+            self.assertEqual(record["human_policy_mode"], policy_mode)
+            self.assertIn("sentinel_open_fail", str(record["error"]))
+            self.assertNotIn("NameError", str(record["error"]))
+
 
 if __name__ == "__main__":
     unittest.main()

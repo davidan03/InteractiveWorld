@@ -2639,17 +2639,7 @@ def _run_one_task(
         "find_human_control": args.find_human_control,
         "ask_human_control": args.ask_human_control,
         "watch_human_turn_guard": args.watch_human_turn_guard,
-        "human_policy_mode": human_policy_mode,
-        **(
-            {
-                "persona_guard_audit": {
-                    name: int(counters.get(name, 0))
-                    for name in _PERSONA_AUDIT_COUNTERS
-                }
-            }
-            if human_policy_mode == "persona_audit"
-            else {}
-        ),
+        "human_policy_mode": str(getattr(args, "human_policy_mode", "strict") or "strict"),
         "seed": int(args.seed),
         "tag": tag,
     }
