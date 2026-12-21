@@ -121,6 +121,12 @@ def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] 
         "watch_late": int(counters.get("watch_late_interventions", 0)) if has_watch else None,
         "watch_missed": int(counters.get("watch_missed_interventions", 0)) if has_watch else None,
         "persona": persona_name,
+        "role_mode": str(counters.get("role_mode") or data.get("role_mode") or ""),
+        "sup_interrupts": (
+            int(counters["supervisor_interrupts"])
+            if "supervisor_interrupts" in counters
+            else None
+        ),
         "stop_reason": str(counters.get("stop_reason") or ""),
     }
 
@@ -139,6 +145,8 @@ def _aggregate(label: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
     timely_vals = [t["timeliness"] for t in tasks if t["timeliness"] is not None]
     watch_rows = [t for t in tasks if t["watch_timely"] is not None]
     personas = sorted({t["persona"] for t in tasks if t["persona"]})
+    role_modes = sorted({t["role_mode"] for t in tasks if t["role_mode"]})
+    has_sup_int = any(t["sup_interrupts"] is not None for t in tasks)
     has_lat = bool(infer_vals)
     has_chunks = any(t["walk_chunks"] is not None for t in tasks)
     has_preempt = any(t["walk_preempted"] is not None for t in tasks)
@@ -168,6 +176,12 @@ def _aggregate(label: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
             else "—"
         ),
         "persona": ",".join(personas) if personas else "—",
+        "role_mode": ",".join(role_modes) if role_modes else "",
+        "sup_interrupts": (
+            str(sum(t["sup_interrupts"] or 0 for t in tasks))
+            if has_sup_int
+            else "—"
+        ),
     }
 
 
@@ -191,18 +205,30 @@ def _load_arm(arm_dir: Path, family_map: dict[str, str] | None = None) -> dict[s
 
 
 def format_markdown_table(rows: list[dict[str, Any]]) -> str:
+    show_mode2 = any(
+        bool(r.get("role_mode")) or (r.get("sup_interrupts", "—") != "—")
+        for r in rows
+    )
     header = (
-        "| Arm | n | Valid | Pass | MCR | Sim (s) | Infer (s) | Speech (s) | HumSp (s) | ASR WER | Stale (s) | Timeliness | In-Flight Act | Chunks | Preempt | Barge-Ins | Idle Waits | WATCH T/L/M | Persona |\n"
+        "| Arm | n | Valid | Pass | MCR | Sim (s) | Infer (s) | Speech (s) | HumSp (s) | ASR WER | Stale (s) | Timeliness | In-Flight Act | Chunks | Preempt | Barge-Ins | Idle Waits | WATCH T/L/M | Persona |"
+    )
+    align = (
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
     )
-    lines = [header]
+    if show_mode2:
+        header += " Role | Sup Int |"
+        align += " :--- | ---: |"
+    lines = [header, align]
     for r in rows:
-        lines.append(
+        line = (
             f"| {r['arm']} | {r['n']} | {r['valid_str']} | {r['pass_pct']} | {r['mcr_pct']} | "
             f"{r['sim_s']} | {r['infer_s']} | {r['speech_s']} | {r['hum_speech_s']} | {r['asr_wer']} | {r['stale_s']} | "
             f"{r['timeliness']} | {r['inflight_act']} | {r['walk_chunks']} | {r['walk_preempted']} | {r['barge_ins']} | "
             f"{r['idle_waits']} | {r['watch_tlm']} | {r['persona']} |"
         )
+        if show_mode2:
+            line += f" {r.get('role_mode') or '—'} | {r.get('sup_interrupts', '—')} |"
+        lines.append(line)
     return "\n".join(lines)
 
 
