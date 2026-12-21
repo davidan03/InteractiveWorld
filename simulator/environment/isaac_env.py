@@ -79,6 +79,7 @@ class _LastDenseRenderDelivery:
     eye_pose: tuple | None
     segment: str
     delivered_pose: object
+    tpv_rgb: object = None
 
 
 # Dump every frame handed to the VLM into this directory (empty = off). Diagnostic only.
@@ -277,6 +278,7 @@ class IsaacEnv:
         strict_acceptance: bool = False,
         action_chunk_s: float = 0.0,
         render_fps: float = 12.0,
+        render_tpv: bool = False,
     ) -> None:
         self.scene = scene
         self.builder_spec_digest: str | None = None
@@ -287,6 +289,10 @@ class IsaacEnv:
         )  # sim-server pool pins each server to its own GPU (RL topology)
         self.action_chunk_s = max(0.0, float(action_chunk_s))
         self.render_fps = max(1e-3, float(render_fps))
+        self.render_tpv = bool(render_tpv)
+        self._tpv_frames: list = []
+        self._last_tpv_rgb = None
+        self._tpv_cam_state: dict = {}
         self._active_walk: _ActiveWalkCursor | None = None
         # render_obs: attach a per-observation egocentric FPV frame (pixels). Off by default (the symbolic
         # smokes/determinism test stay cheap -- no RTX warmup); the RL sim-server turns it ON. A multimodal
@@ -794,6 +800,9 @@ class IsaacEnv:
             self._clock_started = False
             self._seg_start = None  # motion cleared -> tick-0 obs renders the start frame, not a segment
             self._active_walk = None
+            self._tpv_frames = []
+            self._last_tpv_rgb = None
+            self._tpv_cam_state = {}
             self._render_seg_start_poses = None
             self._temporal_reset_pending = True
             self._dynamic_owned_paths.clear()
@@ -893,6 +902,9 @@ class IsaacEnv:
             self._clock_started = False
             self._seg_start = None
             self._active_walk = None
+            self._tpv_frames = []
+            self._last_tpv_rgb = None
+            self._tpv_cam_state = {}
             self._render_seg_start_poses = None
             self._temporal_reset_pending = True
             self._dynamic_render_proxy = None
@@ -4116,14 +4128,17 @@ class IsaacEnv:
         )
         self._apply_visual_state_render_frame(frame_index)
         self._drive_render_camera(camera_output)
+        self._drive_tpv_camera(fr)
         self._converge_render_history(consume=consume_temporal_reset)
         if dynamic_replay is None or not advance_simulation:
-            return self._read_render_frame(
+            rgb = self._read_render_frame(
                 advance=advance_simulation,
                 frame_index=frame_index,
                 frame=fr,
                 joints=_joints,
             )
+            self._last_tpv_rgb = self._read_tpv_frame()
+            return rgb
         import fpv_render
 
         fpv_render.advance_once(self.ctx["rcfg"])
@@ -4132,12 +4147,14 @@ class IsaacEnv:
         if focus is not None:
             self._dynamic_free_focus = focus
             self._dynamic_focus_path = dynamic_replay.focus_path
-        return self._read_render_frame(
+        rgb = self._read_render_frame(
             advance=False,
             frame_index=frame_index,
             frame=fr,
             joints=_joints,
         )
+        self._last_tpv_rgb = self._read_tpv_frame()
+        return rgb
 
     def _converge_render_history(self, *, consume: bool = True) -> int:
         """Clear cross-episode temporal history at fixed simulation time."""
@@ -4306,6 +4323,94 @@ class IsaacEnv:
             eye_push=0.0,
             aim_blend=1.0,
         )
+
+    def _drive_tpv_camera(self, fr) -> None:
+        """Aim /World/TpvCam at the body without touching FPV state or visibility."""
+        if not getattr(self, "render_tpv", False) or not self.ctx:
+            return
+        tcop = self.ctx.get("tcop")
+        if tcop is None:
+            return
+        import numpy as np
+        import smplh_camera
+
+        xy = getattr(fr, "xy", None)
+        if xy is None and self.env is not None:
+            xy = getattr(self.env.st, "root_xy", (0.0, 0.0))
+        if xy is None:
+            xy = (0.0, 0.0)
+        hx, hy = float(xy[0]), float(xy[1])
+        fpv_mode = str(getattr(fr, "fpv_mode", "") or "")
+        radius = 0.9 if fpv_mode == "walk" else 0.2
+        ox, oy = radius, radius
+        nav_grid = getattr(self.scene_obj, "nav_grid", None)
+        cam_state = getattr(self, "_tpv_cam_state", None)
+        if cam_state is None:
+            cam_state = self._tpv_cam_state = {}
+        if nav_grid is not None:
+            prev = cam_state.get("tpv_off")
+            cands = ([prev] if prev is not None else []) + [
+                (radius, radius),
+                (radius, -radius),
+                (-radius, radius),
+                (-radius, -radius),
+                (radius, 0.0),
+                (-radius, 0.0),
+                (0.0, radius),
+                (0.0, -radius),
+                (0.0, 0.0),
+            ]
+            ox, oy = 0.0, 0.0
+            for dx, dy in cands:
+                ci, cj = nav_grid.world_to_cell(hx + dx, hy + dy)
+                if nav_grid.is_free(ci, cj):
+                    ox, oy = dx, dy
+                    break
+            cam_state["tpv_off"] = (ox, oy)
+        base = np.array([hx, hy, 2.2])
+        eye = np.array([hx + ox, hy + oy, 2.2])
+        if nav_grid is not None:
+            import nav_planner
+
+            eye = nav_planner.push_eye_out(eye, base, nav_grid, min_fwd_frac=0.2)
+        boxes = cam_state.get("_solidboxes")
+        if boxes is None:
+            try:
+                boxes = cam_state["_solidboxes"] = (
+                    self.scene_obj.solid_boxes() if self.scene_obj is not None else []
+                )
+            except Exception:  # noqa: BLE001
+                boxes = cam_state["_solidboxes"] = []
+        lift = None
+        for _nm, mn, mx in boxes:
+            if (
+                float(mn[0]) - 0.05 <= float(eye[0]) <= float(mx[0]) + 0.05
+                and float(mn[1]) - 0.05 <= float(eye[1]) <= float(mx[1]) + 0.05
+                and float(eye[2]) <= float(mx[2]) + 0.10
+            ):
+                lift = float(mx[2]) if lift is None else max(lift, float(mx[2]))
+        if lift is not None:
+            eye[2] = min(lift + 0.30, 2.9)
+        smplh_camera.drive_tpv(
+            tcop, (float(eye[0]), float(eye[1]), float(eye[2])), (hx, hy, 1.0)
+        )
+
+    def _read_tpv_frame(self):
+        """Read /World/TpvCam pixels from the already-converged tick (never advances)."""
+        if not getattr(self, "render_tpv", False) or not self.ctx:
+            return None
+        a_t = self.ctx.get("a_t")
+        if a_t is None:
+            return None
+        import fpv_render
+
+        readback = fpv_render.read_rgb(
+            a_t,
+            int(self.ctx["W"]),
+            int(self.ctx["Hh"]),
+            max_retries=fpv_render.DEFAULT_READBACK_RETRIES,
+        )
+        return readback.rgb
 
     def _read_render_frame(
         self,
@@ -4530,6 +4635,13 @@ class IsaacEnv:
             else [self._copy_eye_pose(delivery.eye_pose) for _ in range(count)]
         )
         self._frame_segs = [delivery.segment for _ in range(count)]
+        if getattr(self, "render_tpv", False):
+            self._tpv_frames = [
+                self._copy_render_value(delivery.tpv_rgb)
+                if delivery.tpv_rgb is not None
+                else None
+                for _ in range(count)
+            ]
         self._static_no_motion_capture = True
         return output
 
@@ -4544,6 +4656,8 @@ class IsaacEnv:
         out = []
         self._eye_poses = []
         self._frame_segs = []
+        self._tpv_frames = []
+        self._last_tpv_rgb = None
         frames = self.env.motion.frames if self.env is not None else []
         cached = self._cached_render_delivery(picks, frames)
         if cached is not None:
@@ -4645,6 +4759,7 @@ class IsaacEnv:
         return tuple(cls._copy_render_value(value) for value in pose)
 
     def _store_dense_render_frame(self, index: int | None, frame, rgb) -> None:
+        tpv_rgb = getattr(self, "_last_tpv_rgb", None)
         self._last_dense_render_delivery = _LastDenseRenderDelivery(
             scene_identity=id(getattr(self, "scene_obj", None)),
             frame_identity=id(frame),
@@ -4654,6 +4769,7 @@ class IsaacEnv:
             eye_pose=self._copy_eye_pose(getattr(self, "_last_eye", None)),
             segment=str(getattr(frame, "seg", "") or ""),
             delivered_pose=getattr(self, "_last_delivered_pose", None),
+            tpv_rgb=self._copy_render_value(tpv_rgb) if tpv_rgb is not None else None,
         )
         if not getattr(self, "_dense_render_delivery_complete", True):
             return
@@ -4675,6 +4791,11 @@ class IsaacEnv:
             self._copy_eye_pose(self._last_eye),
             str(getattr(frame, "seg", "") or ""),
             getattr(self, "_last_delivered_pose", None),
+            (
+                self._encode_render_rgb(tpv_rgb)
+                if getattr(self, "render_tpv", False) and tpv_rgb is not None
+                else None
+            ),
         )
         self._dense_render_delivery_bytes = next_bytes
 
@@ -4703,6 +4824,12 @@ class IsaacEnv:
             else [self._copy_eye_pose(delivery.eye_pose)]
         )
         self._frame_segs = [delivery.segment]
+        if getattr(self, "render_tpv", False):
+            self._tpv_frames = [
+                self._copy_render_value(delivery.tpv_rgb)
+                if delivery.tpv_rgb is not None
+                else None
+            ]
         return True
 
     @staticmethod
@@ -4761,11 +4888,26 @@ class IsaacEnv:
             poses = tuple(entry[2] for entry in entries if entry[2] is not None)
             segments = tuple(entry[3] for entry in entries)
             last_eye = entries[-1][2] if entries else None
+            tpv_rgbs = tuple(
+                self._decode_render_rgb(entry[5])
+                if len(entry) > 5 and entry[5] is not None
+                else None
+                for entry in entries
+            )
         else:
-            rgbs, poses, segments, last_eye, _last_delivered_pose = cached
+            if len(cached) >= 6:
+                rgbs, poses, segments, last_eye, _last_delivered_pose, tpv_rgbs = cached
+            else:
+                rgbs, poses, segments, last_eye, _last_delivered_pose = cached
+                tpv_rgbs = ()
         self._eye_poses = [self._copy_eye_pose(pose) for pose in poses]
         self._frame_segs = list(segments)
         self._last_eye = self._copy_eye_pose(last_eye)
+        if getattr(self, "render_tpv", False):
+            self._tpv_frames = [
+                self._copy_render_value(img) if img is not None else None
+                for img in tpv_rgbs
+            ]
         output = [self._copy_render_value(rgb) for rgb in rgbs]
         if cached is None:
             self._store_render_delivery(picks, frames, output)
@@ -4783,6 +4925,10 @@ class IsaacEnv:
             tuple(self._frame_segs),
             self._copy_eye_pose(self._last_eye),
             getattr(self, "_last_delivered_pose", None),
+            tuple(
+                self._copy_render_value(img) if img is not None else None
+                for img in getattr(self, "_tpv_frames", ())
+            ),
         )
 
     def _online_trace_snapshot(
@@ -4940,6 +5086,7 @@ class IsaacEnv:
                         drove_openable,
                     )
                     self._drive_render_camera(camera_output)
+                    self._drive_tpv_camera(fr)
                     if trace_session is not None:
                         trace_session.authored_pre_step(
                             index,
@@ -4988,6 +5135,10 @@ class IsaacEnv:
                         frame=fr,
                         joints=_joints,
                     )
+                    if index in selected:
+                        self._last_tpv_rgb = self._read_tpv_frame()
+                    else:
+                        self._last_tpv_rgb = None
                     if trace_session is not None:
                         trace_session.delivered_readback(
                             index,
@@ -5125,6 +5276,26 @@ class IsaacEnv:
         self._frame_segs.append(str(getattr(fr, "seg", "") or ""))
         if self._last_eye is not None:
             self._eye_poses.append(self._last_eye)
+        if getattr(self, "render_tpv", False):
+            tpv_rgb = getattr(self, "_last_tpv_rgb", None)
+            self._tpv_frames.append(
+                self._copy_render_value(tpv_rgb) if tpv_rgb is not None else None
+            )
+
+    def _encode_tpv_frames_b64(self) -> list[str]:
+        import base64
+        import io
+
+        from PIL import Image
+
+        out: list[str] = []
+        for rgb in getattr(self, "_tpv_frames", ()):
+            if rgb is None:
+                continue
+            buf = io.BytesIO()
+            Image.fromarray(rgb).save(buf, format="PNG", compress_level=1)
+            out.append(base64.b64encode(buf.getvalue()).decode("ascii"))
+        return out
 
     def render_fpv_frames_b64(self) -> list:
         """Encode the exact validated model-facing frames as lossless base64 PNG strings."""
@@ -5193,6 +5364,7 @@ class IsaacEnv:
             ):
                 self._eye_poses = []
                 self._frame_segs = []
+                self._tpv_frames = []
                 self._static_no_motion_capture = False
                 frames_b64 = []
             else:
@@ -5225,6 +5397,10 @@ class IsaacEnv:
                     obs["frame_segs"] = list(self._frame_segs)
                 if getattr(self, "_static_no_motion_capture", False):
                     obs["capture_mode"] = "static_no_motion"
+                if getattr(self, "render_tpv", False):
+                    tpv_b64 = self._encode_tpv_frames_b64()
+                    obs["tpv_frames"] = tpv_b64
+                    obs["tpv_frame"] = tpv_b64[-1] if tpv_b64 else None
             # AFTER the render: the visibility pass reads the camera poses _render_picks just retained.
             # It also has to run BEFORE the object list, because under ISAAC_VIS_GATE that list IS the
             # visible set -- the one case where the pass is not pure measurement.

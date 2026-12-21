@@ -1,0 +1,715 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Tests for Mode 2: Embodied Interruptible Assistant."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import importlib.util
+import io
+import json
+import struct
+import sys
+import tempfile
+import threading
+import types
+import unittest
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from benchmark.runner import cli as runner_cli
+from benchmark.runner import config as runner_config
+from benchmark.runner import orchestrator as runner_orch
+from simulator.interaction import episode_loop as bel
+from simulator.interaction.agent_protocol import IsaacAgentLoop
+from simulator.interaction.latency import LatencyConfig
+from simulator.interaction.personas import (
+    _COMMON_SUPERVISOR_NOTE,
+    resolve_persona,
+)
+from simulator.physical_world.dialogue_log import DialogueLog
+from simulator.transport.isaac_sim_server import serialize_observation
+
+
+def _png_b64(color: tuple[int, int, int]) -> str:
+    r, g, b = color
+    w, h = 8, 8
+    raw = b"".join(b"\x00" + bytes((r, g, b)) * w for _ in range(h))
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b"")
+    return base64.b64encode(png).decode("ascii")
+
+
+class _FakeRgb:
+    def __init__(self, color: tuple[int, int, int]) -> None:
+        self.color = color
+
+    def copy(self) -> _FakeRgb:
+        return _FakeRgb(self.color)
+
+    @property
+    def __array_interface__(self) -> dict:
+        import struct
+
+        r, g, b = self.color
+        data = struct.pack("BBB", r, g, b) * 64
+        return {
+            "shape": (8, 8, 3),
+            "typestr": "|u1",
+            "data": data,
+            "version": 3,
+        }
+
+
+def _rgb(color: tuple[int, int, int]):
+    try:
+        import numpy as np
+
+        arr = np.zeros((8, 8, 3), dtype=np.uint8)
+        arr[:, :] = color
+        return arr
+    except ImportError:
+        return _FakeRgb(color)
+
+
+class _CommandParseError(Exception):
+    pass
+
+
+_CommandParseError.__name__ = "CommandParseError"
+
+
+class _MockSupervisorServer:
+    def __init__(self, replies: list[str]) -> None:
+        self.replies = list(replies)
+        self.requests: list[dict] = []
+        self._lock = threading.Lock()
+        server_ref = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                payload = json.loads(raw)
+                with server_ref._lock:
+                    server_ref.requests.append(payload)
+                    reply_text = (
+                        server_ref.replies.pop(0)
+                        if server_ref.replies
+                        else "$silent$"
+                    )
+                body = json.dumps(
+                    {
+                        "ok": True,
+                        "text": reply_text,
+                        "provider": "mock",
+                        "provider_model": "mock-sup",
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = self.httpd.server_address[1]
+        self.url = f"http://127.0.0.1:{port}/generate"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self) -> _MockSupervisorServer:
+        self.thread.start()
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2.0)
+
+
+class _FakeAssistantBackend:
+    def __init__(self, replies: list[str]) -> None:
+        self.replies = list(replies)
+        self.calls: list[list[dict]] = []
+        self._n: dict[str, int] = {"calls": 0, "http_fail": 0}
+        self.name = "fake"
+
+    def reset(self) -> None:
+        self.calls.clear()
+
+    def generate(self, messages: list[dict]) -> str:
+        self.calls.append(messages)
+        self._n["calls"] += 1
+        if not self.replies:
+            return "<reasoning>done</reasoning><action></action><speak>$done$</speak>"
+        return self.replies.pop(0)
+
+    def stats(self) -> dict[str, int]:
+        return dict(self._n)
+
+
+class _FakeMode2Env:
+    def __init__(
+        self,
+        *,
+        fpv_b64: str,
+        tpv_b64: str,
+        walk_chunks: int = 3,
+        frames_per_chunk: int = 1,
+        error_on_cmd: str | None = None,
+    ) -> None:
+        self.fpv_b64 = fpv_b64
+        self.tpv_b64 = tpv_b64
+        self.walk_chunks = walk_chunks
+        self.frames_per_chunk = max(1, int(frames_per_chunk))
+        self.error_on_cmd = error_on_cmd
+        self.action_chunk_s = 1.0
+        self.steps: list[str] = []
+        self.resumes: int = 0
+        self.cancels: int = 0
+        self._remaining_walk_chunks = 0
+        self._active_cmd: str | None = None
+
+    def _obs(self, *, walk_in_progress: bool = False) -> dict:
+        n = self.frames_per_chunk if walk_in_progress else 1
+        return {
+            "frames": [self.fpv_b64] * n,
+            "frame": self.fpv_b64,
+            "tpv_frames": [self.tpv_b64] * n,
+            "tpv_frame": self.tpv_b64,
+            "frame_segs": (["walk"] if walk_in_progress else ["idle"]) * n,
+            "objects": ["[Walk] <fridge_1>", "[Walk] <sink_2>"],
+            "_visible_object_keys_full": ["fridge_1", "sink_2"],
+            "held": [],
+            "put_verb": "PutInside",
+            "task": "bt_clean_kitchen",
+            "goal": [{"obj": "cup_1", "target": "sink_2", "kind": "inside", "done": False}],
+            "score": {"success": False},
+            "walk_in_progress": walk_in_progress,
+        }
+
+    def step(self, cmd: str) -> dict:
+        self.steps.append(cmd)
+        if self.error_on_cmd and cmd == self.error_on_cmd:
+            self.error_on_cmd = None
+            raise _CommandParseError(f"bad command syntax: {cmd}")
+        if cmd.startswith("[Walk]") and self.action_chunk_s > 0.0 and self.walk_chunks > 1:
+            self._active_cmd = cmd
+            self._remaining_walk_chunks = self.walk_chunks - 1
+            return self._obs(walk_in_progress=True)
+        self._active_cmd = None
+        self._remaining_walk_chunks = 0
+        return self._obs(walk_in_progress=False)
+
+    def resume_walk(self) -> dict:
+        self.resumes += 1
+        if self._remaining_walk_chunks <= 0:
+            self._active_cmd = None
+            return self._obs(walk_in_progress=False)
+        self._remaining_walk_chunks -= 1
+        in_prog = self._remaining_walk_chunks > 0
+        if not in_prog:
+            self._active_cmd = None
+        return self._obs(walk_in_progress=in_prog)
+
+    def cancel_walk(self) -> None:
+        self.cancels += 1
+        self._active_cmd = None
+        self._remaining_walk_chunks = 0
+
+
+def _frame_image_patch():
+    if importlib.util.find_spec("PIL") is not None:
+        from contextlib import nullcontext
+
+        return nullcontext()
+    return patch.object(
+        IsaacAgentLoop, "_frame_image", side_effect=lambda fb: fb
+    )
+
+
+def _make_proto(human_url: str, *, max_ticks: int = 8) -> IsaacAgentLoop:
+    proto = object.__new__(IsaacAgentLoop)
+    proto.human_server = human_url
+    proto.human_timeout_s = 10.0
+    proto.human_http_attempt_limit = 1
+    proto.human_http_retry_backoff_s = 0.0
+    proto.max_ticks = max_ticks
+    proto.per_interval = 4
+    proto.max_frames = 32
+    proto.frame_max_side = 512
+    bel.reset_protocol(proto)
+    return proto
+
+
+def _make_args(
+    *,
+    role_mode: str = "embodied_assistant",
+    supervisor_view: str = "tpv",
+    latency_mode: str = "off",
+    fixed_latency_s: float = 0.0,
+    tts_mode: str = "off",
+    human_tts: bool = False,
+    action_chunk_s: float = 1.0,
+    barge_in: bool = False,
+    human_persona: str = "speed_demon",
+    save_audio_dir: str = "",
+) -> argparse.Namespace:
+    return argparse.Namespace(
+        role_mode=role_mode,
+        supervisor_view=supervisor_view,
+        latency_mode=latency_mode,
+        fixed_latency_s=fixed_latency_s,
+        latency_scale=1.0,
+        render_fps=12.0,
+        min_action_duration_s=0.5,
+        max_sim_time_s=0.0,
+        action_chunk_s=action_chunk_s,
+        barge_in=barge_in,
+        human_persona=human_persona,
+        human_policy_mode="persona_audit",
+        tts_mode=tts_mode,
+        audio_tokenizer_mode="off",
+        tts_words_per_second=2.5,
+        human_tts=human_tts,
+        save_audio_dir=save_audio_dir,
+    )
+
+
+class EmbodiedAssistantTest(unittest.TestCase):
+    def test_cli_config_orchestrator_passthrough_and_mode1_invariance(self) -> None:
+        parser = runner_cli.build_parser()
+        ns_default = parser.parse_args(
+            ["--task-id", "WATCH-103004", "--assistant-provider", "http-json"]
+        )
+        default_cfg = runner_config.resolve_config(ns_default, {}, "r1")
+        self.assertEqual(default_cfg.role_mode, "wearable_assistant")
+        self.assertEqual(default_cfg.supervisor_view, "tpv")
+        self.assertNotIn("role_mode", default_cfg.public_dict())
+        self.assertNotIn("supervisor_view", default_cfg.public_dict())
+        default_cmd = runner_orch._worker_command(
+            Path("/repo"),
+            default_cfg,
+            Path("/repo/m.json"),
+            Path("/tmp/b.json"),
+            Path("/tmp/w"),
+            Path("/tmp/r.jsonl"),
+            0,
+            "0",
+        )
+        self.assertFalse(any(arg.startswith("--role-mode") for arg in default_cmd))
+        self.assertFalse(any(arg.startswith("--supervisor-view") for arg in default_cmd))
+
+        ns_mode2 = parser.parse_args(
+            [
+                "--task-id",
+                "WATCH-103004",
+                "--assistant-provider",
+                "http-json",
+                "--role-mode",
+                "embodied_assistant",
+                "--supervisor-view",
+                "both",
+            ]
+        )
+        mode2_cfg = runner_config.resolve_config(ns_mode2, {}, "r2")
+        self.assertEqual(mode2_cfg.role_mode, "embodied_assistant")
+        self.assertEqual(mode2_cfg.supervisor_view, "both")
+        pub = mode2_cfg.public_dict()
+        self.assertEqual(pub["role_mode"], "embodied_assistant")
+        self.assertEqual(pub["supervisor_view"], "both")
+        mode2_cmd = runner_orch._worker_command(
+            Path("/repo"),
+            mode2_cfg,
+            Path("/repo/m.json"),
+            Path("/tmp/b.json"),
+            Path("/tmp/w"),
+            Path("/tmp/r.jsonl"),
+            0,
+            "0",
+        )
+        self.assertIn("--role-mode=embodied_assistant", mode2_cmd)
+        self.assertIn("--supervisor-view=both", mode2_cmd)
+        roundtrip = runner_config._manifest_configuration_defaults(
+            {"configuration": pub}
+        )
+        self.assertEqual(roundtrip["runtime"]["role_mode"], "embodied_assistant")
+        self.assertEqual(roundtrip["runtime"]["supervisor_view"], "both")
+
+        lat_cfg = LatencyConfig.from_namespace(
+            types.SimpleNamespace(
+                role_mode="embodied_assistant", supervisor_view="both"
+            )
+        )
+        self.assertEqual(lat_cfg.role_mode, "embodied_assistant")
+        self.assertEqual(lat_cfg.supervisor_view, "both")
+
+    def test_persona_supervisor_role_and_privacy_isolation(self) -> None:
+        spec = resolve_persona("speed_demon", role="human_supervisor")
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        self.assertEqual(spec.role, "human_supervisor")
+        card = spec.human_card()
+        asst_block = spec.assistant_block()
+        self.assertIn(_COMMON_SUPERVISOR_NOTE, card)
+        self.assertIn("Familiarity with this house (PRIVATE)", card)
+        self.assertIn("Trust in the assistant (PRIVATE)", card)
+        self.assertNotIn("PRIVATE", asst_block)
+        self.assertNotIn("Trust in the assistant", asst_block)
+        self.assertNotIn("Familiarity with this house", asst_block)
+        self.assertIn("Speed preference", asst_block) if False else self.assertIn(
+            "solving the task fast", asst_block
+        )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("numpy") is not None,
+        "requires numpy (verified in isaac-python-5.1)",
+    )
+    def test_isaac_env_tpv_rendering_isolation_and_transport_whitelist(self) -> None:
+        from simulator.environment.isaac_env import IsaacEnv
+
+        fpv_rgb = _rgb((255, 0, 0))
+        tpv_rgb = _rgb((0, 0, 255))
+        advance_calls = {"count": 0}
+        drive_tpv_calls: list[tuple] = []
+
+        fake_fpv_render = types.ModuleType("fpv_render")
+        fake_fpv_render.DEFAULT_READBACK_RETRIES = 1
+        fake_fpv_render.advance_once = lambda _rcfg: advance_calls.__setitem__(
+            "count", advance_calls["count"] + 1
+        )
+        fake_fpv_render.read_rgb = lambda ann, _w, _h, max_retries=1: types.SimpleNamespace(
+            rgb=tpv_rgb if ann == "ANNOT_TPV" else fpv_rgb,
+            diagnostics=types.SimpleNamespace(retries=0),
+        )
+        fake_smplh_cam = types.ModuleType("smplh_camera")
+        fake_smplh_cam.drive_tpv = lambda cop, eye, target: drive_tpv_calls.append(
+            (cop, eye, target)
+        )
+
+        def _make_stub_env(render_tpv: bool) -> IsaacEnv:
+            env = object.__new__(IsaacEnv)
+            env.render_obs = True
+            env.render_tpv = render_tpv
+            env._tpv_frames = []
+            env._last_tpv_rgb = None
+            env._tpv_cam_state = {}
+            env._eye_poses = []
+            env._frame_segs = []
+            env._last_eye = ("EYE_FPV", (1.0, 2.0, 3.0))
+            env._last_delivered_pose = "POSE_FPV"
+            env._vis_full = {"fridge_1"}
+            env._counters = {}
+            env._t = {}
+            env._static_no_motion_capture = False
+            env._suppress_failed_zero_motion_capture = False
+            env.ctx = {
+                "a_f": "ANNOT_FPV",
+                "a_t": "ANNOT_TPV",
+                "tcop": "TCOP",
+                "rcfg": object(),
+                "W": 8,
+                "Hh": 8,
+            }
+            env.scene_obj = types.SimpleNamespace(
+                relations=lambda source="physics": set(),
+                held=set(),
+                solid_boxes=lambda: [],
+            )
+            env.env = types.SimpleNamespace(
+                motion=types.SimpleNamespace(frames=[]),
+                st=types.SimpleNamespace(root_xy=(1.0, 2.0)),
+            )
+            env._trace_current_at = set()
+            env._authored_trace = []
+            env.score = lambda: {"success": False}
+            env._goal_checklist = lambda: []
+            env.put_verb = "PutInside"
+            env.scene = "bt_clean_kitchen"
+            env._vis_record = lambda: None
+            env._actionable_objects = lambda: ["[Walk] <fridge_1>"]
+            env._render_frame_state = lambda _fr, _idx: (None, None, None, "CAM", False)
+            env._ensure_dynamic_render_proxy = lambda _j, update=True: None
+            env._apply_clutter_render_frame = lambda _idx: None
+            env._author_render_frame = lambda *a, **k: None
+            env._apply_visual_state_render_frame = lambda _idx: None
+            env._drive_render_camera = lambda _out: None
+            env._converge_render_history = lambda consume=True: 0
+            env._store_dense_render_frame = lambda *a, **k: None
+            env._store_render_delivery = lambda *a, **k: None
+            env._cached_render_delivery = lambda *a, **k: None
+            env._dense_execution_key = lambda _frames: ("k",)
+            env._reuse_last_dense_delivery = lambda *a, **k: False
+            env._start_frame = lambda: types.SimpleNamespace(
+                xy=(1.0, 2.0), fpv_mode="walk", seg="walk"
+            )
+            env._seg_start = None
+            env._seg_pick_indices = lambda _n: [None]
+            env._visual_state_changed_this_command = False
+            env.n_seg_frames = 1
+            env.strict_uniform_action_frames = False
+            env._clutter_render_replay = None
+            env._last_render_readback = None
+            env._last_readback_zero_dt = 0
+            return env
+
+        fake_reset = types.SimpleNamespace(
+            freeze_graspables=lambda *_a, **_k: {},
+            restore_graspables=lambda *_a, **_k: None,
+        )
+        extra_mods: dict[str, types.ModuleType] = {
+            "fpv_render": fake_fpv_render,
+            "smplh_camera": fake_smplh_cam,
+        }
+        if "PIL" not in sys.modules:
+            try:
+                import PIL.Image  # noqa: F401
+            except ImportError:
+                fake_pil = types.ModuleType("PIL")
+                fake_image_mod = types.ModuleType("PIL.Image")
+
+                class _FakeImg:
+                    def __init__(self, rgb_obj) -> None:
+                        self._color = rgb_obj.color
+
+                    def save(self, buf, format="PNG", compress_level=1) -> None:  # noqa: A002
+                        buf.write(base64.b64decode(_png_b64(self._color)))
+
+                fake_image_mod.fromarray = lambda rgb_obj: _FakeImg(rgb_obj)
+                fake_pil.Image = fake_image_mod
+                extra_mods["PIL"] = fake_pil
+                extra_mods["PIL.Image"] = fake_image_mod
+        with (
+            patch.dict(sys.modules, extra_mods),
+            patch("simulator.environment.isaac_env._reset", fake_reset),
+        ):
+            env_off = _make_stub_env(render_tpv=False)
+            obs_off = env_off.observe()
+            self.assertNotIn("tpv_frames", obs_off)
+            self.assertNotIn("tpv_frame", obs_off)
+            self.assertEqual(drive_tpv_calls, [])
+            ser_off = serialize_observation(obs_off, profile="agent")
+            self.assertNotIn("tpv_frames", ser_off)
+            self.assertNotIn("tpv_frame", ser_off)
+
+            advance_calls["count"] = 0
+            env_on = _make_stub_env(render_tpv=True)
+            obs_on = env_on.observe()
+            self.assertIn("tpv_frames", obs_on)
+            self.assertIn("tpv_frame", obs_on)
+            self.assertEqual(len(obs_on["tpv_frames"]), 1)
+            self.assertEqual(len(drive_tpv_calls), 1)
+            # advance_once must NOT be called twice for TPV (0 here because advance_simulation=False on start frame)
+            self.assertLessEqual(advance_calls["count"], 1)
+            # Verify FPV & visibility state untouched
+            self.assertEqual(len(env_on._eye_poses), 1)
+            self.assertEqual(env_on._eye_poses[0], ("EYE_FPV", (1.0, 2.0, 3.0)))
+            self.assertEqual(env_on._frame_segs, ["walk"])
+            self.assertEqual(env_on._last_eye, ("EYE_FPV", (1.0, 2.0, 3.0)))
+            self.assertEqual(env_on._last_delivered_pose, "POSE_FPV")
+            self.assertEqual(env_on._vis_full, {"fridge_1"})
+            # Verify single advance_once on real motion frame
+            advance_calls["count"] = 0
+            env_on._render_one(
+                types.SimpleNamespace(xy=(1.0, 2.0), fpv_mode="walk", seg="walk"),
+                frame_index=None,
+                advance_simulation=True,
+            )
+            self.assertEqual(advance_calls["count"], 1)
+            ser_on = serialize_observation(obs_on, profile="agent")
+            self.assertEqual(ser_on["tpv_frames"], obs_on["tpv_frames"])
+            self.assertEqual(ser_on["tpv_frame"], obs_on["tpv_frame"])
+
+    def test_mode2_end_to_end_preemption_isolation_and_error_absorption(self) -> None:
+        fpv_b64 = _png_b64((255, 0, 0))
+        tpv_b64 = _png_b64((0, 0, 255))
+        fake_env = _FakeMode2Env(
+            fpv_b64=fpv_b64,
+            tpv_b64=tpv_b64,
+            walk_chunks=3,
+            error_on_cmd="[Walk] <bad> (9)",
+        )
+        asst = _FakeAssistantBackend(
+            [
+                "<reasoning>go to fridge</reasoning><action>[Walk] <fridge_1> (1); [Walk] <bad> (9)</action><speak>Heading to fridge.</speak>",
+                "<reasoning>supervisor redirected me</reasoning><action>[Walk] <sink_2> (2)</action><speak>Going to sink.</speak>",
+                "<reasoning>all set</reasoning><action></action><speak>$done$</speak>",
+            ]
+        )
+        sup_replies = [
+            "$silent$",
+            "$error$ Stop, go to the sink instead!",
+            "$silent$",
+            "$silent$",
+        ]
+        with (
+            _MockSupervisorServer(sup_replies) as srv,
+            tempfile.TemporaryDirectory() as tmpdir,
+            _frame_image_patch(),
+        ):
+            proto = _make_proto(srv.url, max_ticks=8)
+            dlog = DialogueLog(
+                str(Path(tmpdir) / "dialogue.jsonl"),
+                task_id="WATCH-103004",
+                scene="bt_clean_kitchen",
+                seed=0,
+                arm="embodied",
+            )
+            args = _make_args(
+                role_mode="embodied_assistant",
+                supervisor_view="tpv",
+                latency_mode="off",
+                action_chunk_s=1.0,
+                human_persona="speed_demon",
+            )
+            bel.run_episode(
+                fake_env,
+                proto,
+                asst,
+                dlog,
+                args,
+                fake_env._obs(walk_in_progress=False),
+                task_id="WATCH-103004",
+            )
+            dlog.close(stop_reason=proto._stop_reason)
+
+            counters = bel.eval_counters(proto, asst)
+            self.assertEqual(counters["role_mode"], "embodied_assistant")
+            self.assertEqual(counters["supervisor_view"], "tpv")
+            self.assertEqual(counters["walk_preempted"], 1)
+            self.assertEqual(counters["supervisor_interrupts"], 1)
+            self.assertEqual(fake_env.cancels, 1)
+            self.assertEqual(proto._stop_reason, "assistant_done")
+
+            # Verify supervisor ONLY got TPV frames + persona card, never raw handles
+            self.assertGreaterEqual(len(srv.requests), 2)
+            for req in srv.requests:
+                self.assertIn(_COMMON_SUPERVISOR_NOTE, req["system"])
+                self.assertNotIn("<fridge_1>", req["messages"][0]["text"])
+                self.assertNotIn("_visible_object_keys_full", req["messages"][0]["text"])
+                self.assertEqual(req["messages"][0]["images_b64"], [tpv_b64])
+
+            # Verify Assistant got preempted walk notice + supervisor correction
+            second_turn_text = " ".join(
+                part["text"]
+                for part in asst.calls[1][0]["content"]
+                if part.get("type") == "text"
+            )
+            self.assertIn("interrupted mid-trajectory", second_turn_text)
+            self.assertIn("Stop, go to the sink instead!", second_turn_text)
+            self.assertIn("[Walk] <sink_2> (2)", fake_env.steps)
+
+            # Verify recoverable CommandParseError absorption
+            bad_env = _FakeMode2Env(
+                fpv_b64=fpv_b64,
+                tpv_b64=tpv_b64,
+                walk_chunks=1,
+                error_on_cmd="[Walk] <fridge_1> (1)",
+            )
+            bad_asst = _FakeAssistantBackend(
+                [
+                    "<reasoning>try fridge</reasoning><action>[Walk] <fridge_1> (1)</action><speak></speak>",
+                    "<reasoning>retry sink</reasoning><action>[Walk] <sink_2> (2)</action><speak></speak>",
+                    "<reasoning>done</reasoning><action></action><speak>$done$</speak>",
+                ]
+            )
+            proto2 = _make_proto(srv.url, max_ticks=6)
+            dlog2 = DialogueLog(
+                str(Path(tmpdir) / "dialogue2.jsonl"),
+                task_id="WATCH-103004",
+                scene="bt_clean_kitchen",
+                seed=0,
+                arm="embodied",
+            )
+            bel.run_episode(
+                bad_env,
+                proto2,
+                bad_asst,
+                dlog2,
+                _make_args(latency_mode="off", action_chunk_s=0.0),
+                bad_env._obs(walk_in_progress=False),
+                task_id="WATCH-103004",
+            )
+            dlog2.close(stop_reason=proto2._stop_reason)
+            self.assertEqual(proto2._n.get("step_refused", 0), 1)
+            self.assertEqual(proto2._stop_reason, "assistant_done")
+
+    def test_mode2_realtime_latency_and_estimated_tts_chunks_before_preemption(
+        self,
+    ) -> None:
+        fpv_b64 = _png_b64((255, 0, 0))
+        tpv_b64 = _png_b64((0, 0, 255))
+        fake_env = _FakeMode2Env(
+            fpv_b64=fpv_b64,
+            tpv_b64=tpv_b64,
+            walk_chunks=5,
+            frames_per_chunk=12,
+        )
+        asst = _FakeAssistantBackend(
+            [
+                "<reasoning>walk</reasoning><action>[Walk] <fridge_1> (1)</action><speak>Walking.</speak>",
+                "<reasoning>redirect</reasoning><action>[Walk] <sink_2> (2)</action><speak></speak>",
+                "<reasoning>done</reasoning><action></action><speak>$done$</speak>",
+            ]
+        )
+        sup_replies = [
+            "$silent$",
+            "$error$ Stop, go to sink now!",
+            "$silent$",
+            "$silent$",
+        ]
+        with (
+            _MockSupervisorServer(sup_replies) as srv,
+            tempfile.TemporaryDirectory() as tmpdir,
+            _frame_image_patch(),
+        ):
+            proto = _make_proto(srv.url, max_ticks=10)
+            dlog = DialogueLog(
+                str(Path(tmpdir) / "dialogue_rt.jsonl"),
+                task_id="WATCH-103004",
+                scene="bt_clean_kitchen",
+                seed=0,
+                arm="embodied_rt",
+            )
+            args = _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=0.1,
+                tts_mode="estimated",
+                human_tts=True,
+                action_chunk_s=1.0,
+                human_persona="speed_demon",
+            )
+            bel.run_episode(
+                fake_env,
+                proto,
+                asst,
+                dlog,
+                args,
+                fake_env._obs(walk_in_progress=False),
+                task_id="WATCH-103004",
+            )
+            dlog.close(stop_reason=proto._stop_reason)
+            # While the supervisor utterance was in flight, Assistant resumed walk chunks
+            self.assertGreaterEqual(fake_env.resumes, 1)
+            self.assertEqual(fake_env.cancels, 1)
+            self.assertEqual(proto._n.get("walk_preempted", 0), 1)
+            self.assertGreater(proto._sim_clock.sim_time_s, 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

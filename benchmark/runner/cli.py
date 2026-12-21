@@ -180,6 +180,16 @@ def _add_runtime_arguments(parser: argparse.ArgumentParser) -> None:
         choices=("strict", "persona_audit"),
         help="strict benchmark Human guards or opt-in persona_audit mode",
     )
+    runtime.add_argument(
+        "--role-mode",
+        choices=("wearable_assistant", "embodied_assistant"),
+        help="Mode 1 wearable assistant (default) or Mode 2 embodied interruptible assistant",
+    )
+    runtime.add_argument(
+        "--supervisor-view",
+        choices=("tpv", "fpv", "both"),
+        help="camera view delivered to the Mode 2 human supervisor (default: tpv)",
+    )
     _add_boolean(
         parser,
         "barge-in",

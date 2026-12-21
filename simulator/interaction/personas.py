@@ -21,7 +21,7 @@ speaking rate so personas differ acoustically on ``SimulationClock`` and ASR.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 LEVELS: tuple[str, ...] = ("low", "medium", "high")
 ROLES: tuple[str, ...] = ("human_actor", "human_supervisor")
@@ -280,7 +280,9 @@ PERSONAS: dict[str, PersonaSpec] = {p.name: p for p in ROSTER}
 BENCH_PERSONAS: tuple[str, ...] = ("classic_novice", "classic_expert", "baseline")
 
 
-def resolve_persona(name: str | None) -> PersonaSpec | None:
+def resolve_persona(
+    name: str | None, *, role: str = "human_actor"
+) -> PersonaSpec | None:
     """Resolve a persona name to a PersonaSpec, or return None if empty."""
     key = (name or "").strip().lower()
     if not key:
@@ -289,4 +291,7 @@ def resolve_persona(name: str | None) -> PersonaSpec | None:
         raise ValueError(
             f"unknown persona {name!r}; expected one of {tuple(PERSONAS.keys())}"
         )
-    return PERSONAS[key]
+    spec = PERSONAS[key]
+    if role != spec.role:
+        return replace(spec, role=role)
+    return spec

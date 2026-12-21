@@ -638,6 +638,9 @@ def _worker_command(
         command.append(f"--human-persona={config.human_persona}")
     if config.human_policy_mode != "strict":
         command.append(f"--human-policy-mode={config.human_policy_mode}")
+    if config.role_mode != "wearable_assistant":
+        command.append(f"--role-mode={config.role_mode}")
+        command.append(f"--supervisor-view={config.supervisor_view}")
     if config.tts_mode != "off":
         command.append(f"--tts-mode={config.tts_mode}")
         command.append(f"--audio-tokenizer-mode={config.audio_tokenizer_mode}")

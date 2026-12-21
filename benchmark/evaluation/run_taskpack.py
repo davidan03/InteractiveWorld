@@ -1138,8 +1138,13 @@ def _write_artifacts(
     }
     counters["assistant_backend_stats"] = dict(backend_stats)
     human_policy_mode = str(getattr(args, "human_policy_mode", "strict") or "strict")
+    role_mode = str(getattr(args, "role_mode", "wearable_assistant") or "wearable_assistant")
+    supervisor_view = str(getattr(args, "supervisor_view", "tpv") or "tpv")
     if human_policy_mode != "strict":
         counters["human_policy_mode"] = human_policy_mode
+    if role_mode != "wearable_assistant":
+        counters["role_mode"] = role_mode
+        counters["supervisor_view"] = supervisor_view
     counters["eval_valid"] = _eval_valid(
         counters, backend_stats, human_policy_mode=human_policy_mode
     )
@@ -1208,6 +1213,14 @@ def _write_artifacts(
         "ask_human_control": args.ask_human_control,
         "watch_human_turn_guard": args.watch_human_turn_guard,
         "human_policy_mode": human_policy_mode,
+        **(
+            {
+                "role_mode": role_mode,
+                "supervisor_view": supervisor_view,
+            }
+            if role_mode != "wearable_assistant"
+            else {}
+        ),
         **(
             {
                 "persona_guard_audit": {
@@ -2324,6 +2337,18 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="strict benchmark Human guards or opt-in persona_audit mode",
     )
     parser.add_argument(
+        "--role-mode",
+        default="wearable_assistant",
+        choices=("wearable_assistant", "embodied_assistant"),
+        help="Mode 1 wearable assistant (default) or Mode 2 embodied interruptible assistant",
+    )
+    parser.add_argument(
+        "--supervisor-view",
+        default="tpv",
+        choices=("tpv", "fpv", "both"),
+        help="camera view delivered to the Mode 2 human supervisor (default: tpv)",
+    )
+    parser.add_argument(
         "--tts-mode",
         default="off",
         choices=("off", "estimated", "kokoro", "piper", "espeak"),
@@ -2395,6 +2420,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         hard_exit=True,
     )
     args = parser.parse_args(argv)
+    if args.role_mode == "embodied_assistant" and args.human_policy_mode == "strict":
+        args.human_policy_mode = "persona_audit"
     if args.human_policy_mode == "persona_audit":
         args.ask_human_control = "prompt-only"
         args.guide_human_turn_guard = "off"
@@ -2640,6 +2667,14 @@ def _run_one_task(
         "ask_human_control": args.ask_human_control,
         "watch_human_turn_guard": args.watch_human_turn_guard,
         "human_policy_mode": str(getattr(args, "human_policy_mode", "strict") or "strict"),
+        **(
+            {
+                "role_mode": str(getattr(args, "role_mode", "wearable_assistant")),
+                "supervisor_view": str(getattr(args, "supervisor_view", "tpv")),
+            }
+            if str(getattr(args, "role_mode", "wearable_assistant")) != "wearable_assistant"
+            else {}
+        ),
         "seed": int(args.seed),
         "tag": tag,
     }

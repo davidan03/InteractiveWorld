@@ -120,6 +120,10 @@ def serialize_observation(obs: dict, *, profile: str = "debug") -> dict:
         out["walk_in_progress"] = bool(obs["walk_in_progress"])
     if "walk_progress" in obs:
         out["walk_progress"] = obs["walk_progress"]
+    if "tpv_frames" in obs:
+        out["tpv_frames"] = list(obs["tpv_frames"] or [])
+    if "tpv_frame" in obs:
+        out["tpv_frame"] = obs["tpv_frame"]
     return out
 
 

@@ -2348,6 +2348,24 @@ def run_episode(  # noqa: C901
     interaction: Any | None = None,
 ) -> dict:
     """The tick loop of ``IsaacAgentLoop._run_episode``, synchronous and against a local ``IsaacEnv``."""
+    role_mode = (
+        str(getattr(args, "role_mode", "wearable_assistant") or "wearable_assistant")
+        .strip()
+        .lower()
+    )
+    if role_mode == "embodied_assistant":
+        return _run_embodied_assistant_episode(
+            env,
+            proto,
+            backend,
+            dlog,
+            args,
+            obs,
+            goal_text=goal_text,
+            activity=activity,
+            task_id=task_id,
+            interaction=interaction,
+        )
     import task_world_builder
     from ego_frames import EgoFrameBuffer
     from simulator.interaction.io_capture import FrameLedger
@@ -4143,6 +4161,17 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
         "walk_chunks_emitted": int(n.get("walk_chunks_emitted", 0)),
         "walk_preempted": int(n.get("walk_preempted", 0)),
         **(
+            {
+                "role_mode": str(getattr(proto, "_role_mode", "wearable_assistant")),
+                "supervisor_view": str(getattr(proto, "_supervisor_view", "tpv")),
+                "supervisor_interrupts": int(n.get("supervisor_interrupts", 0)),
+                "supervisor_calls": int(n.get("supervisor_calls", 0)),
+            }
+            if str(getattr(proto, "_role_mode", "wearable_assistant"))
+            != "wearable_assistant"
+            else {}
+        ),
+        **(
             {"latency": proto._sim_clock.summary()}
             if getattr(proto, "_sim_clock", None) is not None
             and proto._sim_clock.enabled
@@ -4210,6 +4239,14 @@ def _open_or_switch(env: Any, scene: str, args: argparse.Namespace) -> tuple[Any
     from simulator.environment.isaac_env import IsaacEnv
 
     if env is None:
+        role_mode = (
+            str(getattr(args, "role_mode", "wearable_assistant") or "wearable_assistant")
+            .strip()
+            .lower()
+        )
+        supervisor_view = (
+            str(getattr(args, "supervisor_view", "tpv") or "tpv").strip().lower()
+        )
         env = IsaacEnv(
             scene,
             seed=int(args.seed),
@@ -4217,9 +4254,440 @@ def _open_or_switch(env: Any, scene: str, args: argparse.Namespace) -> tuple[Any
             active_gpu=int(args.active_gpu),
             action_chunk_s=float(getattr(args, "action_chunk_s", 0.0) or 0.0),
             render_fps=float(getattr(args, "render_fps", 12.0) or 12.0),
+            render_tpv=(
+                role_mode == "embodied_assistant"
+                and supervisor_view in {"tpv", "both"}
+            ),
         )
         return env, env.open()
     return env, env.switch_scene(scene, int(args.seed))
+
+
+def _select_mode2_supervisor_frames(
+    proto: IsaacAgentLoop,
+    obs: Mapping[str, object],
+    supervisor_view: str,
+) -> list:
+    tpv = list(obs.get("tpv_frames") or [])
+    fpv = proto._obs_frames(dict(obs))
+    if supervisor_view == "fpv":
+        return fpv
+    if supervisor_view == "both":
+        combined: list = []
+        for idx in range(max(len(tpv), len(fpv))):
+            if idx < len(tpv):
+                combined.append(tpv[idx])
+            if idx < len(fpv):
+                combined.append(fpv[idx])
+        return combined
+    return tpv if tpv else fpv
+
+
+def _run_embodied_assistant_episode(
+    env: Any,
+    proto: IsaacAgentLoop,
+    backend: Any,
+    dlog: Any,
+    args: argparse.Namespace,
+    obs: dict,
+    goal_text: str = "",
+    activity: str = "",
+    task_id: str = "",
+    interaction: Any | None = None,
+) -> dict:
+    """Mode 2 episode loop: Embodied Assistant acts (FPV); Human supervises (TPV/dual) and interrupts."""
+    del goal_text, activity
+    from ego_frames import EgoFrameBuffer
+
+    supervisor_view = (
+        str(getattr(args, "supervisor_view", "tpv") or "tpv").strip().lower()
+    )
+    proto._role_mode = "embodied_assistant"
+    proto._supervisor_view = supervisor_view
+    proto._human_policy_mode = str(
+        getattr(args, "human_policy_mode", "persona_audit") or "persona_audit"
+    )
+    proto._stop_reason = ""
+    proto._pending_cmds = []
+    proto._last_cmd_error = ""
+    if interaction is not None:
+        proto._assistant_turn_trace = []
+        proto._human_action_trace = []
+
+    sim_clock = SimulationClock(LatencyConfig.from_namespace(args))
+    proto._sim_clock = sim_clock
+    human_persona = resolve_persona(
+        getattr(args, "human_persona", ""), role="human_supervisor"
+    )
+    proto._human_persona = human_persona
+    audio_cfg = AudioConfig.from_namespace(args)
+    if (
+        human_persona is not None
+        and audio_cfg.enabled
+        and not audio_cfg.human_kokoro_voice
+    ):
+        audio_cfg = _dc_replace(
+            audio_cfg,
+            human_kokoro_voice=human_persona.kokoro_voice,
+            human_kokoro_speed=human_persona.kokoro_speed,
+        )
+    audio_channel = AudioChannel(audio_cfg, task_id=task_id)
+    proto._audio_channel = audio_channel
+    proto._last_assistant_audio = None
+    proto._last_human_audio = None
+
+    fpv_fb = EgoFrameBuffer(per_interval=proto.per_interval, max_frames=proto.max_frames)
+    supervisor_fb = EgoFrameBuffer(
+        per_interval=proto.per_interval, max_frames=proto.max_frames
+    )
+
+    if interaction is not None:
+        assert_unscored_state(obs, "TaskPack episode start")
+    fpv_fb.add_interval(proto._obs_frames(obs), _obs_frame_segs(obs))
+    supervisor_fb.add_interval(
+        _select_mode2_supervisor_frames(proto, obs, supervisor_view), []
+    )
+
+    # Prologue (chunking disabled so setup stays atomic)
+    continuous_watch = bool(
+        interaction is not None and interaction.opening.continuous_watch
+    )
+    cmds = (
+        list(interaction.opening.actions)
+        if interaction is not None and not continuous_watch
+        else []
+    )
+    _saved_chunk_s = getattr(env, "action_chunk_s", None)
+    if _saved_chunk_s is not None:
+        env.action_chunk_s = 0.0
+    try:
+        for pc in cmds:
+            obs = env.step(pc)
+            fpv_fb.add_interval(proto._obs_frames(obs), _obs_frame_segs(obs))
+            supervisor_fb.add_interval(
+                _select_mode2_supervisor_frames(proto, obs, supervisor_view), []
+            )
+            proto._n["prologue_steps"] = proto._n.get("prologue_steps", 0) + 1
+            dlog.marker("prologue_step", text=pc)
+    finally:
+        if _saved_chunk_s is not None:
+            env.action_chunk_s = _saved_chunk_s
+
+    score_baseline_captured = interaction is None
+    if interaction is not None and not continuous_watch:
+        obs = {**obs, "score": env.capture_score_baseline()}
+        assert_unscored_state(obs, "TaskPack setup handoff")
+        score_baseline_captured = True
+    if interaction is not None:
+        proto._n["score_baseline_captured"] = int(score_baseline_captured)
+
+    max_loop_ticks = (
+        proto.max_ticks
+        + (proto.max_ticks * 2 if sim_clock.enabled else 0)
+        + (proto.max_ticks * 12 if sim_clock.config.action_chunk_s > 0.0 else 0)
+    )
+    semantic_ticks = 0
+    fresh_frames = True
+    first_assistant_turn = True
+    active_walk_cmd: str | None = None
+    preempted_walk_cmd = ""
+    pending_sup_say = ""
+    pending_sup_audio_b64 = ""
+    last_assistant_say = ""
+    assistant_spoke_this_turn = False
+    assistant_partial_prefix = ""
+
+    def _deliver_supervisor_interrupt(
+        sup_out: Mapping[str, object], sup_utt: Any, cur_tick: int
+    ) -> bool:
+        nonlocal active_walk_cmd, preempted_walk_cmd, pending_sup_say, pending_sup_audio_b64
+        delivered_text = (
+            sup_utt.delivered_text()
+            if sup_utt is not None
+            else str(sup_out.get("say") or "").strip()
+        )
+        pending_sup_say = delivered_text
+        if (
+            sup_utt is not None
+            and audio_cfg.tokenizer_mode == "passthrough"
+            and hasattr(sup_utt, "to_wav_b64")
+        ):
+            pending_sup_audio_b64 = sup_utt.to_wav_b64()
+        else:
+            pending_sup_audio_b64 = ""
+        proto._last_human_audio = sup_utt
+        proto._n["supervisor_interrupts"] = (
+            proto._n.get("supervisor_interrupts", 0) + 1
+        )
+        preempted = False
+        if active_walk_cmd is not None:
+            env.cancel_walk()
+            preempted_walk_cmd = active_walk_cmd
+            active_walk_cmd = None
+            proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
+            dlog.marker(
+                "walk_preempted",
+                text=f"tick={cur_tick}",
+                ref=preempted_walk_cmd,
+            )
+            preempted = True
+        if proto._pending_cmds:
+            proto._n["queue_interrupted"] = proto._n.get("queue_interrupted", 0) + 1
+            proto._pending_cmds = []
+        dlog.utterance(
+            "human",
+            delivered_text,
+            channel="supervisor",
+            mode=str(sup_out.get("mode") or "interrupt"),
+        )
+        return preempted
+
+    for tick in range(max_loop_ticks):
+        dlog.set_tick(tick)
+        if sim_clock.enabled and sim_clock.budget_exceeded():
+            proto._stop_reason = "max_sim_time"
+            dlog.marker("max_sim_time", text=f"tick={tick}")
+            break
+        if semantic_ticks >= proto.max_ticks:
+            proto._stop_reason = "max_ticks"
+            break
+
+        just_interrupted = False
+        # 1. Deliver any in-flight supervisor utterance whose latency+TTS elapsed
+        if sim_clock.enabled and sim_clock.is_delivery_ready():
+            popped = sim_clock.pop_ready_response(tick)
+            if popped is not None:
+                in_flight_item, _rec = popped
+                if str(in_flight_item.a_out.get("mode") or "silence") in (
+                    "interrupt",
+                    "error",
+                ):
+                    _deliver_supervisor_interrupt(
+                        in_flight_item.a_out, in_flight_item.audio_utterance, tick
+                    )
+                    just_interrupted = True
+
+        # 2. Query Human Supervisor if idle and fresh frames (or speech) arrived
+        if not sim_clock.has_in_flight and (
+            fresh_frames or tick == 0 or assistant_spoke_this_turn
+        ):
+            sup_frames = supervisor_fb.delta() if tick > 0 else supervisor_fb.fed_frames()
+            if not sup_frames:
+                sup_frames = _select_mode2_supervisor_frames(
+                    proto, obs, supervisor_view
+                )
+            sup_t0 = time.time()
+            sup_out = proto._supervisor_turn(
+                obs,
+                last_assistant_say,
+                sup_frames,
+                partial_prefix=assistant_partial_prefix,
+                active_action=active_walk_cmd or "",
+                supervisor_view=supervisor_view,
+            )
+            sup_gen_s = max(0.0, time.time() - sup_t0)
+            assistant_partial_prefix = ""
+            assistant_spoke_this_turn = False
+            if sup_out.get("done"):
+                proto._stop_reason = "supervisor_done"
+                proto._transcript.append(
+                    {
+                        "tick": tick,
+                        "role_mode": "embodied_assistant",
+                        "supervisor_mode": "done",
+                        "supervisor_say": "",
+                        "assistant_action": "",
+                        "assistant_say": "",
+                    }
+                )
+                dlog.marker("supervisor_done", text=f"tick={tick}")
+                break
+            sup_mode = str(sup_out.get("mode") or "silence")
+            if sup_mode in ("interrupt", "error") and str(sup_out.get("say") or "").strip():
+                sup_utt = audio_channel.process_utterance(
+                    str(sup_out["say"]), speaker="human", tick=tick
+                )
+                if sim_clock.enabled:
+                    sim_clock.schedule_response(
+                        tick=tick,
+                        a_out=sup_out,
+                        measured_gen_s=sup_gen_s,
+                        speech_duration_s=(sup_utt.duration_s if sup_utt else 0.0),
+                        raw=str(sup_out.get("raw") or ""),
+                        heard_at_dispatch=last_assistant_say,
+                        n_frames_at_dispatch=len(sup_frames),
+                        audio_utterance=sup_utt,
+                    )
+                    if sim_clock.is_delivery_ready():
+                        popped = sim_clock.pop_ready_response(tick)
+                        if popped is not None:
+                            item, _rec = popped
+                            _deliver_supervisor_interrupt(
+                                item.a_out, item.audio_utterance, tick
+                            )
+                            just_interrupted = True
+                else:
+                    _deliver_supervisor_interrupt(sup_out, sup_utt, tick)
+                    just_interrupted = True
+            else:
+                dlog.silence("human", channel="supervisor")
+
+        # 3. Embodied Assistant step: resume chunked walk OR query VLM + execute
+        executed_cmd = ""
+        is_chunk_step = False
+        a_say = ""
+        a_done = False
+        new_obs: dict | None = None
+        if active_walk_cmd is not None:
+            try:
+                new_obs = env.resume_walk()
+            except Exception as exc:
+                if not is_recoverable_step_error(exc):
+                    raise
+                proto._last_cmd_error = f"{type(exc).__name__}: {exc}"
+                proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
+                active_walk_cmd = None
+            else:
+                executed_cmd = active_walk_cmd
+                is_chunk_step = True
+                proto._n["walk_chunks_emitted"] = (
+                    proto._n.get("walk_chunks_emitted", 0) + 1
+                )
+                if not new_obs.get("walk_in_progress"):
+                    active_walk_cmd = None
+        else:
+            if not proto._pending_cmds or just_interrupted:
+                a_frames = (
+                    fpv_fb.delta() if not first_assistant_turn else fpv_fb.fed_frames()
+                )
+                if not a_frames:
+                    a_frames = proto._obs_frames(obs)
+                msgs = proto._embodied_assistant_messages(
+                    obs,
+                    first=first_assistant_turn,
+                    frames=a_frames,
+                    heard=pending_sup_say,
+                    audio_wav_b64=pending_sup_audio_b64,
+                    preempted_walk=preempted_walk_cmd,
+                    last_cmd_error=proto._last_cmd_error,
+                )
+                first_assistant_turn = False
+                pending_sup_say = ""
+                pending_sup_audio_b64 = ""
+                preempted_walk_cmd = ""
+                proto._last_cmd_error = ""
+                t0 = time.time()
+                raw = backend.generate(msgs)
+                gen_s = proto._tadd("t_gen_s", t0)
+                proto._tk["t_gen_s"].append(round(gen_s, 3))
+                decision_fn = getattr(backend, "decision_text", None)
+                decision_raw = decision_fn(raw) if decision_fn is not None else raw
+                cmds, a_say, a_done = proto._parse_embodied_assistant(
+                    decision_raw, obs
+                )
+                if a_say:
+                    a_utt = audio_channel.process_utterance(
+                        a_say, speaker="assistant", tick=tick
+                    )
+                    proto._last_assistant_audio = a_utt
+                    last_assistant_say = (
+                        a_utt.delivered_text() if a_utt is not None else a_say
+                    )
+                    assistant_spoke_this_turn = True
+                    if sim_clock.config.barge_in and len(a_say.split()) > 1:
+                        words = a_say.split()
+                        assistant_partial_prefix = " ".join(
+                            words[: max(1, len(words) // 2)]
+                        )
+                    dlog.utterance("assistant", last_assistant_say, channel="embodied")
+                if a_done:
+                    proto._n["mode_done"] = proto._n.get("mode_done", 0) + 1
+                    proto._n["declared_at_tick"] = semantic_ticks
+                    proto._stop_reason = "assistant_done"
+                    proto._transcript.append(
+                        {
+                            "tick": tick,
+                            "role_mode": "embodied_assistant",
+                            "assistant_action": "",
+                            "assistant_say": a_say,
+                            "assistant_done": True,
+                        }
+                    )
+                    break
+                proto._pending_cmds = list(cmds)
+
+            if proto._pending_cmds:
+                cmd = proto._pending_cmds.pop(0)
+                try:
+                    new_obs = env.step(cmd)
+                except Exception as exc:
+                    if not is_recoverable_step_error(exc):
+                        raise
+                    proto._last_cmd_error = f"{type(exc).__name__}: {exc}"
+                    proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
+                    dlog.command(
+                        "assistant", cmd, cmd, ok=False, error=proto._last_cmd_error
+                    )
+                else:
+                    executed_cmd = cmd
+                    proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
+                    dlog.command("assistant", cmd, cmd, ok=True)
+                    if new_obs.get("walk_in_progress"):
+                        active_walk_cmd = cmd
+                        is_chunk_step = True
+                        proto._n["walk_chunks_emitted"] = (
+                            proto._n.get("walk_chunks_emitted", 0) + 1
+                        )
+            elif sim_clock.enabled and sim_clock.has_in_flight:
+                sim_clock.advance_for_idle_wait()
+                proto._n["latency_idle_wait_ticks"] = (
+                    proto._n.get("latency_idle_wait_ticks", 0) + 1
+                )
+
+        if new_obs is not None:
+            obs = new_obs
+            n_frames = len(proto._obs_frames(obs))
+            if sim_clock.enabled:
+                sim_clock.advance_for_action(
+                    n_frames, command=executed_cmd, is_chunk=is_chunk_step
+                )
+            fpv_fb.add_interval(proto._obs_frames(obs), _obs_frame_segs(obs))
+            supervisor_fb.add_interval(
+                _select_mode2_supervisor_frames(proto, obs, supervisor_view), []
+            )
+            fresh_frames = True
+            if (obs.get("score") or {}).get("success") and proto._n.get(
+                "first_goal_tick"
+            ) is None:
+                proto._n["first_goal_tick"] = semantic_ticks
+        else:
+            fresh_frames = False
+
+        proto._n["ticks"] = proto._n.get("ticks", 0) + 1
+        proto._n["n_raw_ticks"] = proto._n["ticks"]
+        if not (is_chunk_step and active_walk_cmd is not None):
+            semantic_ticks += 1
+        proto._n["n_semantic_ticks"] = semantic_ticks
+        proto._transcript.append(
+            {
+                "tick": tick,
+                "semantic_tick": semantic_ticks,
+                "role_mode": "embodied_assistant",
+                "assistant_action": executed_cmd,
+                "assistant_say": a_say,
+                "is_chunk": is_chunk_step,
+                "walk_in_progress": active_walk_cmd is not None,
+                "sim_time_s": round(sim_clock.sim_time_s, 3),
+            }
+        )
+
+    if not proto._stop_reason:
+        proto._stop_reason = "max_ticks"
+    if proto._stop_reason not in ("assistant_done", "supervisor_done"):
+        proto._n["never_declared"] = 1
+    else:
+        proto._n["never_declared"] = 0
+    return obs
 
 
 # ---------------------------------------------------------------------------------------------------

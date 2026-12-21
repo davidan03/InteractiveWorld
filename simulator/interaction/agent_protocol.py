@@ -28,6 +28,7 @@ from .interaction_profiles import (
     human_system as interaction_human_system,
 )
 from .prompts import assistant_goal, assistant_system, human_system
+from .supervisor_profiles import embodied_assistant_system, human_supervisor_system
 from .taskpack_interaction import enforce_human_turn_policy
 
 _INTERACTION_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -2355,3 +2356,193 @@ class IsaacAgentLoop:
         """The base64 FPV frames in an observation: the multi-frame segment (``frames``) if present, else the
         single final frame, else empty (an idle tick with no render)."""
         return observation_frames(obs)
+
+    def _embodied_assistant_messages(
+        self,
+        obs: dict,
+        first: bool,
+        frames: list | None = None,
+        heard: str = "",
+        audio_wav_b64: str = "",
+        preempted_walk: str = "",
+        last_cmd_error: str = "",
+    ) -> list[dict]:
+        """Build one Mode 2 embodied-Assistant turn (egocentric FPV + supervisor speech/audio)."""
+        content: list[dict] = []
+        used_frames = frames if frames is not None else self._obs_frames(obs)
+        for fb in used_frames:
+            content.append({"type": "image", "image": self._frame_image(fb)})
+        if audio_wav_b64:
+            content.append({"type": "audio_wav_b64", "data": audio_wav_b64})
+        objs = obs.get("objects") or []
+        held = sorted(obs.get("held", []))
+        put_verb = str(obs.get("put_verb") or "PutInside")
+        vis_only = bool(obs.get("objects_are_visible_only"))
+        desc = obs.get("object_desc") or {}
+        lines = [
+            self._objlist_block(objs, desc, vis_only).rstrip("\n"),
+            f"You are holding: {(', '.join(held) if held else 'nothing')}.",
+        ]
+        if preempted_walk:
+            lines.append(
+                f'NOTE: Your previous walk "{preempted_walk}" was interrupted mid-trajectory '
+                "by the human supervisor. Do not assume you reached that destination; "
+                "plan from your current position."
+            )
+        if heard:
+            lines.append(f'The human supervisor says: "{heard}"')
+        else:
+            lines.append("The human supervisor has not spoken since your last action.")
+        if last_cmd_error:
+            lines.append(f"RESULT of your last action: {last_cmd_error}")
+        lines.append(self._grammar_generic(put_verb))
+        lines.append("Reply with <reasoning>, <action>, and <speak>.")
+        content.append({"type": "text", "text": "\n".join(lines)})
+        if first:
+            task = self._humanize_task(obs.get("task", ""))
+            goal_phrase = assistant_goal(task, obs.get("goal") or [])
+            human_persona = getattr(self, "_human_persona", None)
+            persona_block = (
+                human_persona.assistant_block() if human_persona is not None else ""
+            )
+            system = embodied_assistant_system(
+                goal_phrase, persona_assistant_block=persona_block
+            )
+            return [
+                {"role": "system", "content": system},
+                {"role": "user", "content": content},
+            ]
+        return [{"role": "user", "content": content}]
+
+    def _parse_embodied_assistant(
+        self, text: str, obs: dict
+    ) -> tuple[list[str], str, bool]:
+        """Parse <reasoning><action><speak> from the embodied Assistant."""
+        raw = (text or "").strip()
+        a_match = re.search(r"<action>(.*?)</action>", raw, re.I | re.S)
+        s_match = re.search(r"<speak>(.*?)</speak>", raw, re.I | re.S)
+        r_match = re.search(r"<reasoning>(.*?)</reasoning>", raw, re.I | re.S)
+        self._last_assistant_raw = raw[:200]
+        self._last_assistant_reasoning = r_match.group(1).strip() if r_match else ""
+        scope = a_match.group(1) if a_match else ""
+        say = s_match.group(1).strip() if s_match else ""
+        done = "$done$" in say.lower() or (
+            a_match is None and "$done$" in raw.lower()
+        )
+        if done:
+            say = re.sub(r"\$done\$", "", say, flags=re.I).strip()
+        objs = obs.get("objects") or []
+        cmds = self._extract_commands(scope, objs) if scope.strip() else []
+        if cmds:
+            guard_reason = human_action_mechanical_guard(
+                scope,
+                cmds,
+                held_object_keys=sorted(obs.get("held", [])),
+            )
+            if guard_reason:
+                cmds = []
+        return cmds, say, done
+
+    def _supervisor_prompt(
+        self,
+        obs: dict,
+        assistant_say: str,
+        *,
+        partial_prefix: str = "",
+        active_action: str = "",
+        supervisor_view: str = "tpv",
+    ) -> tuple[str, str]:
+        """Build Mode 2 Human Supervisor prompt without leaking internal handle IDs."""
+        task = self._humanize_task(obs.get("task", ""))
+        goal_text = assistant_goal(task, obs.get("goal") or [])
+        human_persona = getattr(self, "_human_persona", None)
+        persona_card = (
+            human_persona.human_card() if human_persona is not None else ""
+        )
+        system = human_supervisor_system(
+            goal_text,
+            persona_human_card=persona_card,
+            supervisor_view=supervisor_view,
+        )
+        lines: list[str] = []
+        if active_action:
+            lines.append("The assistant is currently moving in the room.")
+        if partial_prefix:
+            lines.append(
+                f'ASSISTANT CURRENTLY SPEAKING (partial so far): "{partial_prefix}..."'
+            )
+            lines.append(
+                "You may interrupt right now with $interrupt$ or $error$ if what "
+                "you hear is wrong, outdated, or unnecessary."
+            )
+        elif assistant_say:
+            lines.append(f'The assistant just said: "{assistant_say}"')
+        else:
+            lines.append("The assistant has not spoken since the previous update.")
+        lines.append(
+            "Respond with $silent$, $interrupt$ <text>, $error$ <text>, or $done$."
+        )
+        return system, "\n".join(lines)
+
+    def _supervisor_turn(
+        self,
+        obs: dict,
+        assistant_say: str,
+        supervisor_frames: list | None = None,
+        *,
+        partial_prefix: str = "",
+        active_action: str = "",
+        supervisor_view: str = "tpv",
+    ) -> dict:
+        """Query the Human Supervisor HTTP endpoint and parse control directive."""
+        system, user_text = self._supervisor_prompt(
+            obs,
+            assistant_say,
+            partial_prefix=partial_prefix,
+            active_action=active_action,
+            supervisor_view=supervisor_view,
+        )
+        msg: dict[str, Any] = {"role": "user", "text": user_text}
+        frames = (
+            list(supervisor_frames)
+            if supervisor_frames is not None
+            else (
+                list(obs.get("tpv_frames") or [])
+                or self._obs_frames(obs)
+            )
+        )
+        if frames:
+            msg["images_b64"] = frames
+        req = {
+            "system": system,
+            "messages": [msg],
+            "max_new_tokens": int(os.getenv("ISAAC_HUMAN_MAX_TOK", "320")),
+            "temperature": 0.0,
+            "do_sample": False,
+        }
+        self._n["supervisor_calls"] = self._n.get("supervisor_calls", 0) + 1
+        out = self._request_human_completion(req, assistant_say, len(frames))
+        if out is None:
+            return {"mode": "silence", "say": "", "done": False, "raw": ""}
+        raw = str(out.get("text") or "").strip()
+        cleaned = re.sub(
+            r"<reasoning>.*?</reasoning>", "", raw, flags=re.I | re.S
+        ).strip()
+        low = cleaned.lower()
+        self._last_human_raw = raw[:400]
+        if "$done$" in low:
+            self._n["mode_done"] = self._n.get("mode_done", 0) + 1
+            return {"mode": "done", "say": "", "done": True, "raw": raw}
+        for tok, mode in (("$error$", "error"), ("$interrupt$", "interrupt")):
+            idx = low.find(tok)
+            if idx >= 0:
+                say = cleaned[idx + len(tok) :].strip()
+                self._n[f"supervisor_{mode}"] = self._n.get(f"supervisor_{mode}", 0) + 1
+                return {"mode": mode, "say": say, "done": False, "raw": raw}
+        if "$silent$" in low:
+            self._n["mode_silence"] = self._n.get("mode_silence", 0) + 1
+            return {"mode": "silence", "say": "", "done": False, "raw": raw}
+        if len(cleaned) < 2:
+            return {"mode": "silence", "say": "", "done": False, "raw": raw}
+        self._n["supervisor_interrupt"] = self._n.get("supervisor_interrupt", 0) + 1
+        return {"mode": "interrupt", "say": cleaned, "done": False, "raw": raw}

@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 LATENCY_MODES: tuple[str, ...] = ("off", "fixed", "measured")
+ROLE_MODES: tuple[str, ...] = ("wearable_assistant", "embodied_assistant")
+SUPERVISOR_VIEWS: tuple[str, ...] = ("tpv", "fpv", "both")
 DEFAULT_RENDER_FPS: float = 12.0
 DEFAULT_MIN_ACTION_DURATION_S: float = 0.5
 DEFAULT_FIXED_DELAY_S: float = 2.0
@@ -70,6 +72,8 @@ class LatencyConfig:
     max_sim_time_s: float = 0.0
     barge_in: bool = False
     action_chunk_s: float = 0.0
+    role_mode: str = "wearable_assistant"
+    supervisor_view: str = "tpv"
     reply_window_s: tuple[float, float] = DEFAULT_REPLY_WINDOW_S
     urgent_window_s: tuple[float, float] = DEFAULT_URGENT_WINDOW_S
 
@@ -77,6 +81,14 @@ class LatencyConfig:
         if self.mode not in LATENCY_MODES:
             raise ValueError(
                 f"invalid latency mode {self.mode!r}; expected one of {LATENCY_MODES}"
+            )
+        if self.role_mode not in ROLE_MODES:
+            raise ValueError(
+                f"invalid role_mode {self.role_mode!r}; expected one of {ROLE_MODES}"
+            )
+        if self.supervisor_view not in SUPERVISOR_VIEWS:
+            raise ValueError(
+                f"invalid supervisor_view {self.supervisor_view!r}; expected one of {SUPERVISOR_VIEWS}"
             )
         for name in (
             "fixed_delay_s",
@@ -142,6 +154,14 @@ class LatencyConfig:
             max_sim_time_s=float(getattr(args, "max_sim_time_s", 0.0) or 0.0),
             barge_in=bool(getattr(args, "barge_in", False)),
             action_chunk_s=float(getattr(args, "action_chunk_s", 0.0) or 0.0),
+            role_mode=str(
+                getattr(args, "role_mode", "wearable_assistant") or "wearable_assistant"
+            )
+            .strip()
+            .lower(),
+            supervisor_view=str(getattr(args, "supervisor_view", "tpv") or "tpv")
+            .strip()
+            .lower(),
         )
 
 
@@ -482,5 +502,13 @@ class SimulationClock:
                 )
                 if self.barge_ins
                 else 0.0
+            ),
+            **(
+                {
+                    "role_mode": self.config.role_mode,
+                    "supervisor_view": self.config.supervisor_view,
+                }
+                if self.config.role_mode != "wearable_assistant"
+                else {}
             ),
         }

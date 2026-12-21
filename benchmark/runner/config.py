@@ -87,6 +87,8 @@ class BenchmarkConfig:
     action_chunk_s: float = 0.0
     human_persona: str = ""
     human_policy_mode: str = "strict"
+    role_mode: str = "wearable_assistant"
+    supervisor_view: str = "tpv"
     tts_mode: str = "off"
     audio_tokenizer_mode: str = "off"
     human_tts: bool = False
@@ -171,6 +173,14 @@ class BenchmarkConfig:
                 if self.human_policy_mode != "strict"
                 else {}
             ),
+            **(
+                {
+                    "role_mode": self.role_mode,
+                    "supervisor_view": self.supervisor_view,
+                }
+                if self.role_mode != "wearable_assistant"
+                else {}
+            ),
         }
 
 
@@ -220,6 +230,8 @@ _RUNTIME_KEYS = {
     "action_chunk_s",
     "human_persona",
     "human_policy_mode",
+    "role_mode",
+    "supervisor_view",
     "tts_mode",
     "audio_tokenizer_mode",
     "human_tts",
@@ -652,6 +664,12 @@ def _runtime_fields(
         "human_policy_mode": _text(
             value("human_policy_mode", "strict"), "human_policy_mode"
         ),
+        "role_mode": _text(
+            value("role_mode", "wearable_assistant"), "role_mode"
+        ),
+        "supervisor_view": _text(
+            value("supervisor_view", "tpv"), "supervisor_view"
+        ),
         "tts_mode": _text(value("tts_mode", "off"), "tts_mode"),
         "audio_tokenizer_mode": _text(
             value("audio_tokenizer_mode", "off"), "audio_tokenizer_mode"
@@ -989,6 +1007,12 @@ def _validate_runtime_types(config: BenchmarkConfig) -> None:
         raise ConfigError(
             "human_policy_mode must be 'strict' or 'persona_audit'"
         )
+    if config.role_mode not in {"wearable_assistant", "embodied_assistant"}:
+        raise ConfigError(
+            "role_mode must be 'wearable_assistant' or 'embodied_assistant'"
+        )
+    if config.supervisor_view not in {"tpv", "fpv", "both"}:
+        raise ConfigError("supervisor_view must be 'tpv', 'fpv', or 'both'")
 
 
 def _validate_selection_types(config: BenchmarkConfig) -> None:
