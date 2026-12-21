@@ -107,3 +107,36 @@ class HttpJsonBackendTest(unittest.TestCase):
             frame_cap=3,
         )
         self.assertEqual(selected, [["old-2"], ["recent-1"], ["recent-2"]])
+
+    def test_http_assistant_retries_transient_error_and_sends_reasoning_effort(self) -> None:
+        import os
+        from simulator.interaction.assistant_backend import _request_for_provider
+
+        backend = HttpJsonAssistant(url="http://127.0.0.1:8802/generate")
+        attempts = {"n": 0}
+
+        def _flaky(_req, timeout_s=0.0):
+            del timeout_s
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise urllib.error.URLError("RemoteDisconnected")
+            return _Response({"ok": True, "text": "$silent$"})
+
+        with patch(
+            "simulator.interaction.assistant_backend._open_http_request",
+            side_effect=_flaky,
+        ), patch("simulator.interaction.assistant_backend.time.sleep"):
+            reply = backend.generate([{"role": "user", "content": "hi"}])
+        self.assertEqual(reply, "$silent$")
+        self.assertEqual(attempts["n"], 2)
+        self.assertEqual(backend.stats()["http_fail"], 0)
+
+        with patch.dict(os.environ, {"INTERACTIVEWORLD_OPENAI_REASONING_EFFORT": "low"}):
+            payload = _request_for_provider(
+                "openai-compatible",
+                "gpt-6.3-astra",
+                {"messages": [{"role": "user", "text": "hi"}]},
+                official_api=True,
+            )
+        self.assertEqual(payload.get("reasoning_effort"), "low")
+        self.assertNotIn("temperature", payload)

@@ -255,6 +255,16 @@ def _get_requests_session() -> Any | None:
     return session
 
 
+def _reset_requests_session() -> None:
+    session = getattr(_HTTP_THREAD_LOCAL, "session", None)
+    if session is not None:
+        try:
+            session.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _HTTP_THREAD_LOCAL.session = None
+
+
 def _open_http_request(request: urllib.request.Request, timeout_s: float) -> Any:
     session = _get_requests_session()
     if session is None:
@@ -266,6 +276,7 @@ def _open_http_request(request: urllib.request.Request, timeout_s: float) -> Any
     method = request.get_method()
     headers = dict(request.header_items())
     data = request.data
+    retried_stale = False
     for _ in range(_MAX_HTTP_REDIRECTS + 1):
         try:
             resp = session.request(
@@ -279,6 +290,15 @@ def _open_http_request(request: urllib.request.Request, timeout_s: float) -> Any
             )
         except requests.Timeout as exc:
             raise TimeoutError(str(exc)) from exc
+        except requests.exceptions.ConnectionError as exc:
+            if not retried_stale:
+                retried_stale = True
+                _reset_requests_session()
+                fresh = _get_requests_session()
+                if fresh is not None:
+                    session = fresh
+                    continue
+            raise urllib.error.URLError(str(exc)) from exc
         except requests.RequestException as exc:
             raise urllib.error.URLError(str(exc)) from exc
         if resp.status_code in (301, 302, 303, 307, 308):
@@ -563,28 +583,48 @@ class HttpJsonAssistant(AssistantBackend):
             data=encoded,
             headers={"Content-Type": "application/json"},
         )
-        try:
-            with _open_http_request(
-                http_request,
-                _request_timeout(timeout_s, self.timeout_s, "assistant"),
-            ) as response:
-                payload = json.loads(
-                    _read_http_response(response, "assistant endpoint response").decode(
-                        "utf-8"
+        last_exc: Exception | None = None
+        payload: Any = None
+        timeout = _request_timeout(timeout_s, self.timeout_s, "assistant")
+        for attempt in range(3):
+            try:
+                with _open_http_request(http_request, timeout) as response:
+                    payload = json.loads(
+                        _read_http_response(
+                            response, "assistant endpoint response"
+                        ).decode("utf-8")
                     )
-                )
-        except urllib.error.HTTPError as exc:
-            raise AssistantBackendError(
-                f"assistant endpoint returned HTTP {exc.code}"
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise AssistantBackendError("assistant endpoint request failed") from exc
-        except TimeoutError as exc:
-            raise AssistantBackendError("assistant endpoint request timed out") from exc
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise AssistantBackendError(
-                "assistant endpoint response is not valid UTF-8 JSON"
-            ) from exc
+                break
+            except ApiBudgetExceededError:
+                raise
+            except urllib.error.HTTPError as exc:
+                if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
+                    last_exc = exc
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise AssistantBackendError(
+                    f"assistant endpoint returned HTTP {exc.code}"
+                ) from exc
+            except urllib.error.URLError as exc:
+                if attempt < 2:
+                    last_exc = exc
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise AssistantBackendError("assistant endpoint request failed") from exc
+            except TimeoutError as exc:
+                if attempt < 2:
+                    last_exc = exc
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise AssistantBackendError(
+                    "assistant endpoint request timed out"
+                ) from exc
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise AssistantBackendError(
+                    "assistant endpoint response is not valid UTF-8 JSON"
+                ) from exc
+        else:
+            raise AssistantBackendError("assistant endpoint request failed") from last_exc
         if not isinstance(payload, dict):
             raise AssistantBackendError("assistant endpoint response must be an object")
         return payload
@@ -961,6 +1001,12 @@ def _request_for_provider(
         }
         if not (official_api and _openai_omits_temperature(model)):
             payload["temperature"] = _temperature(request)
+        if official_api and _openai_omits_temperature(model):
+            reasoning_effort = os.environ.get(
+                "INTERACTIVEWORLD_OPENAI_REASONING_EFFORT", ""
+            ).strip().lower()
+            if reasoning_effort in ("none", "minimal", "low", "medium", "high"):
+                payload["reasoning_effort"] = reasoning_effort
         if token_limit is not None:
             token_field = "max_completion_tokens" if official_api else "max_tokens"
             payload[token_field] = token_limit
@@ -1393,6 +1439,12 @@ class HumanProviderGateway:
             provider_request = dict(request)
             if self.max_new_tokens is not None:
                 provider_request["max_new_tokens"] = self.max_new_tokens
+            elif (
+                self.client.provider == "openai-compatible"
+                and _openai_omits_temperature(self.client.model)
+                and int(provider_request.get("max_new_tokens") or 0) < 2048
+            ):
+                provider_request["max_new_tokens"] = 2048
             response = self.client.complete(provider_request)
         except ApiBudgetExceededError as exc:
             response = {

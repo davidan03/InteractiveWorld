@@ -685,7 +685,7 @@ class SpeedOptimizationsTest(unittest.TestCase):
                 "native_taskpack_outcome": {"strict_success": True},
                 "counters": {"eval_valid": True},
             }
-            vid_calls: list[tuple[int, str, str]] = []
+            vid_calls: list[tuple[int, str, str, str]] = []
 
             with patch.object(
                 rt, "load_frozen_tasks", return_value=[frozen]
@@ -699,14 +699,32 @@ class SpeedOptimizationsTest(unittest.TestCase):
                 rt, "_make_assistant", return_value=types.SimpleNamespace(close=lambda: None)
             ), patch(
                 "benchmark.runner.video.build_videos",
-                side_effect=lambda recs, out_d, cfg: vid_calls.append(
-                    (len(recs), str(out_d), cfg.mode)
+                side_effect=lambda recs, out_d, cfg: (
+                    vid_calls.append(
+                        (
+                            len(recs),
+                            str(out_d),
+                            cfg.mode,
+                            str(recs[0].get("artifact_dir") or ""),
+                        )
+                    )
+                    or [{"status": "CREATED"}]
                 ),
             ):
                 rc = ram.run_matrix(spec, hard_exit=False, dry_run=False)
 
             self.assertEqual(rc, 0)
-            self.assertEqual(vid_calls, [(1, str(out_root / "01_a" / "videos"), "all")])
+            self.assertEqual(
+                vid_calls,
+                [
+                    (
+                        1,
+                        str(out_root / "01_a" / "videos"),
+                        "all",
+                        str(out_root / "01_a" / "workers" / "gpu_0_0"),
+                    )
+                ],
+            )
 
 
 if __name__ == "__main__":

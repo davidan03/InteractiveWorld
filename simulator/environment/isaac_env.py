@@ -836,6 +836,9 @@ class IsaacEnv:
             self._reset_authored_trace()
             self.capture_score_baseline()
             self._reset_counters()
+            if hasattr(self, "_t") and isinstance(self._t, dict):
+                self._t.clear()
+            self._vis_gate_fallbacks = 0
             return self.observe()
 
     # ---- warm scene switch: rebuild a DIFFERENT scene in the SAME warm app (no re-boot) ----------
@@ -1481,6 +1484,10 @@ class IsaacEnv:
                         if reason is _PE.OK and len(nav_frames) > chunk_frames:
                             import humanoid_motion as _wpp
 
+                            st_snap_buf = buffered.get("st_snap")
+                            if st_snap_buf is not None:
+                                gait_start = float(st_snap_buf[5] or 0.0)
+                                crouch_before = st_snap_buf[6]
                             walk_step = float(_wpp.WALK_SPEED) / float(_wpp.FPS)
                             gait_dists: list[float] = []
                             dist = gait_start
@@ -1778,7 +1785,10 @@ class IsaacEnv:
                 else None
             )
             self._seg_start = len(self.env.motion.frames)
+            saved_step_out = list(getattr(self, "_step_out", None) or [])
             self._begin_command(self._active_walk.command_str)
+            if saved_step_out:
+                self._step_out = saved_step_out
             return self._emit_walk_chunk(command_grammar)
 
     def cancel_walk(self) -> None:
@@ -4377,7 +4387,11 @@ class IsaacEnv:
             cam_state = self._tpv_cam_state = {}
         if nav_grid is not None:
             prev = cam_state.get("tpv_off")
-            cands = ([prev] if prev is not None else []) + [
+            use_prev = (
+                prev is not None
+                and (float(prev[0]) ** 2 + float(prev[1]) ** 2) ** 0.5 >= 0.75 * radius
+            )
+            cands = ([prev] if use_prev else []) + [
                 (radius, radius),
                 (radius, -radius),
                 (-radius, radius),
@@ -4395,8 +4409,9 @@ class IsaacEnv:
                     ox, oy = dx, dy
                     break
             cam_state["tpv_off"] = (ox, oy)
-        base = np.array([hx, hy, 2.2])
-        eye = np.array([hx + ox, hy + oy, 2.2])
+        floor_z = float(getattr(self.scene_obj, "floor_z", 0.0) or 0.0)
+        base = np.array([hx, hy, floor_z + 2.2])
+        eye = np.array([hx + ox, hy + oy, floor_z + 2.2])
         if nav_grid is not None:
             import nav_planner
 
@@ -4418,9 +4433,9 @@ class IsaacEnv:
             ):
                 lift = float(mx[2]) if lift is None else max(lift, float(mx[2]))
         if lift is not None:
-            eye[2] = min(lift + 0.30, 2.9)
+            eye[2] = min(lift + 0.30, floor_z + 2.9)
         smplh_camera.drive_tpv(
-            tcop, (float(eye[0]), float(eye[1]), float(eye[2])), (hx, hy, 1.0)
+            tcop, (float(eye[0]), float(eye[1]), float(eye[2])), (hx, hy, floor_z + 1.0)
         )
 
     def _read_tpv_frame(self):

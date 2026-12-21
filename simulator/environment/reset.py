@@ -84,6 +84,8 @@ class _EntitySnap:
         ]
         | None
     )
+    swing_sign: object | None = None
+    leaf_signs: object | None = None
 
 
 @dataclass
@@ -145,6 +147,8 @@ def _snap_entity(stage, xc, e: "Entity") -> _EntitySnap:
         meta=copy.deepcopy(e.meta),
         affordances=copy.deepcopy(e.affordances),
         pose=pose,
+        swing_sign=copy.deepcopy(getattr(e, "swing_sign", None)),
+        leaf_signs=copy.deepcopy(getattr(e, "leaf_signs", None)),
     )
 
 
@@ -219,6 +223,14 @@ def restore(
         e.xy, e.z, e.joint_val = es.xy, es.z, es.joint_val
         e.meta = copy.deepcopy(es.meta)
         e.affordances = copy.deepcopy(es.affordances)
+        if es.swing_sign is not None:
+            e.swing_sign = copy.deepcopy(es.swing_sign)
+        elif hasattr(e, "swing_sign"):
+            delattr(e, "swing_sign")
+        if es.leaf_signs is not None:
+            e.leaf_signs = copy.deepcopy(es.leaf_signs)
+        elif hasattr(e, "leaf_signs"):
+            delattr(e, "leaf_signs")
         if stage is not None and es.pose is not None and e.prim_path:
             _write_prim_pose(stage, e.prim_path, es.pose)
     _restore_free_dynamic(stage, snap.free_dynamic)

@@ -367,7 +367,11 @@ def run_matrix(
                         break
                 with open(arm.results_path, "a", encoding="utf-8") as handle:
                     handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-                arm_records[arm.name].append(record)
+                arm_records[arm.name].append(
+                    record
+                    if record.get("artifact_dir")
+                    else {**record, "artifact_dir": arm.worker_out_dir}
+                )
                 print(
                     f"[arm_matrix][{arm.name}] "
                     + json.dumps(record, ensure_ascii=False),
@@ -384,7 +388,15 @@ def run_matrix(
                 recs = arm_records.get(name) or []
                 if recs:
                     out_dir = output_root / name / "videos"
-                    build_videos(recs, out_dir, vcfg)
+                    vresults = build_videos(recs, out_dir, vcfg)
+                    counts: dict[str, int] = {}
+                    for vr in vresults:
+                        st = str(vr.get("status") or "UNKNOWN")
+                        counts[st] = counts.get(st, 0) + 1
+                    print(
+                        f"[arm_matrix][{name}] videos={counts}",
+                        flush=True,
+                    )
     finally:
         for arm in runtimes:
             try:
