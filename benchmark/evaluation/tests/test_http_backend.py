@@ -208,3 +208,30 @@ class HttpJsonBackendTest(unittest.TestCase):
         streamed = _StreamedHTTPResponse(types.SimpleNamespace(raw=_BadRaw(), close=lambda: None))
         with self.assertRaises(TimeoutError):
             streamed.read()
+
+        # Verify ALL_PROXY is also bypassed for loopback URLs when requests is used
+        import os
+        from simulator.interaction.assistant_backend import _open_http_request
+
+        seen_proxies: list[object] = []
+
+        class _FakeResp:
+            status_code = 200
+            headers: dict[str, str] = {}
+            raw = io.BytesIO(b"{}")
+
+            def close(self) -> None:
+                pass
+
+        fake_session = types.SimpleNamespace(
+            request=lambda **kw: (seen_proxies.append(kw.get("proxies")), _FakeResp())[1]
+        )
+        with patch.dict(os.environ, {"ALL_PROXY": "http://proxy.invalid:3128"}), patch(
+            "simulator.interaction.assistant_backend._get_requests_session",
+            return_value=fake_session,
+        ):
+            _open_http_request(
+                urllib.request.Request("http://127.0.0.1:8802/generate", data=b"{}"),
+                5.0,
+            )
+        self.assertEqual(seen_proxies, [{"http": None, "https": None, "all": None}])

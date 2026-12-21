@@ -257,9 +257,7 @@ def collect_timed_clip_specs(
     used_utt_idx: set[int] = set()
     used_bi_idx: set[int] = set()
 
-    specs: list[ClipSpec] = []
-    fallback_t = 0.0
-    prev_end_s = -min_gap_s
+    matched: list[tuple[float | None, int, str, Path, float, float | None, bool, int]] = []
     wav_files = sorted(audio_dir.glob("tick*.wav"))
     parsed_wavs = [(wav, *_parse_wav_tick_speaker(wav)) for wav in wav_files]
     for idx_wav, (wav, wav_tick, speaker) in enumerate(parsed_wavs):
@@ -344,13 +342,31 @@ def collect_timed_clip_specs(
         if tick_to_video_t:
             ref_tick = delivered_tick if delivered_tick is not None else wav_tick
             mapped_t = _interpolate_video_time(ref_tick, tick_to_video_t)
-        if mapped_t is None:
-            if wav_tick in deliveries_by_tick:
-                mapped_t = deliveries_by_tick[wav_tick]
-            else:
-                mapped_t = fallback_t
+        if mapped_t is None and wav_tick in deliveries_by_tick:
+            mapped_t = deliveries_by_tick[wav_tick]
+        matched.append(
+            (mapped_t, wav_tick, speaker, wav, dur_s, trim_s, is_barged, idx_wav)
+        )
 
-        start_s = max(0.0, float(mapped_t))
+    # Sort timed clips chronologically before overlap clamping so async delayed
+    # assistant turns do not push earlier human utterances out of order.
+    timed = [m for m in matched if m[0] is not None]
+    untimed = [m for m in matched if m[0] is None]
+    timed.sort(
+        key=lambda m: (
+            float(m[0] or 0.0),
+            0 if m[2] == "assistant" else 1,
+            m[1],
+            m[7],
+        )
+    )
+    ordered = timed + untimed
+
+    specs: list[ClipSpec] = []
+    fallback_t = 0.0
+    prev_end_s = -min_gap_s
+    for mapped_t, _wav_tick, _speaker, wav, dur_s, trim_s, is_barged, _orig_i in ordered:
+        start_s = max(0.0, float(mapped_t if mapped_t is not None else fallback_t))
         if specs and start_s < prev_end_s + min_gap_s:
             start_s = prev_end_s + min_gap_s
         effective_dur = trim_s if trim_s is not None else dur_s

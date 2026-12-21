@@ -313,7 +313,7 @@ def _open_http_request(request: urllib.request.Request, timeout_s: float) -> Any
     method = request.get_method()
     headers = dict(request.header_items())
     data = request.data
-    proxies = {"http": None, "https": None} if is_loopback else None
+    proxies = {"http": None, "https": None, "all": None} if is_loopback else None
     retried_stale = False
     for _ in range(_MAX_HTTP_REDIRECTS + 1):
         try:

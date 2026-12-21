@@ -1612,6 +1612,69 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
             # No overlap with prior 4.0s human clip
             self.assertGreaterEqual(specs[1].start_s, 4.25)
 
+    def test_mux_sorts_async_delayed_clips_chronologically_before_clamping(self) -> None:
+        import json
+        from scripts import mux_episode_av
+
+        def _write_wav(path: Path, dur_s: float) -> None:
+            import wave
+
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00" * int(16000 * dur_s))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            io_dir = root / "T1_io"
+            io_dir.mkdir(parents=True)
+            turns = []
+            for t in range(6):
+                imgs = []
+                for k in range(8):
+                    img_name = f"t{t}_{k}.png"
+                    (io_dir / img_name).write_bytes(b"\x89PNG\r\n\x1a\n")
+                    imgs.append({"file": img_name, "global_index": t * 8 + k})
+                req_name = f"turn{t}_req.json"
+                # 8 frames per tick at 4 fps -> 2.0s per tick
+                (io_dir / req_name).write_text(
+                    json.dumps({"images": imgs}),
+                    encoding="utf-8",
+                )
+                turns.append({"turn": t, "requests": [{"file": req_name, "n_images": 8}]})
+            io_index = io_dir / "index.json"
+            io_index.write_text(json.dumps({"turns": turns}), encoding="utf-8")
+
+            audio_dir = root / "audio" / "T1"
+            # Dispatched at tick 2, delivered at tick 5 (10.0s)
+            _write_wav(audio_dir / "tick0002_assistant.wav", 3.0)
+            # Human speaks at tick 3, delivered at tick 3 (6.0s)
+            _write_wav(audio_dir / "tick0003_human.wav", 2.0)
+
+            dlg_path = root / "T1_dialogue.json"
+            dlg_path.write_text(
+                json.dumps(
+                    {
+                        "events": [
+                            {"tick": 3, "speaker": "human", "kind": "utterance", "text": "Hello?", "meta": {}},
+                            {"tick": 5, "speaker": "assistant", "kind": "utterance", "text": "Turn left.", "meta": {}},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            specs = mux_episode_av.collect_timed_clip_specs(
+                audio_dir, io_index=io_index, dialogue_json=dlg_path, video_fps=4.0
+            )
+            self.assertEqual(
+                [s.path.name for s in specs],
+                ["tick0003_human.wav", "tick0002_assistant.wav"],
+            )
+            self.assertAlmostEqual(specs[0].start_s, 6.0, places=2)
+            self.assertAlmostEqual(specs[1].start_s, 10.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
