@@ -2885,6 +2885,7 @@ def run_episode(  # noqa: C901
             backend.on_tick(obs, proto, tick)
         # (a) ASSISTANT -- pixels + the person's speech, nothing symbolic.
         assistant_in_flight_wait = False
+        popped_ready_silence = False
         delivery_record: dict[str, Any] | None = None
         delivered_n_frames = 0
         dispatched_at_tick: int | None = None
@@ -2902,6 +2903,7 @@ def run_episode(  # noqa: C901
                 # while still recording the completed silent turn.
                 popped_silence = sim_clock.pop_ready_response(tick)
                 if popped_silence is not None:
+                    popped_ready_silence = True
                     sil_deliv, sil_rec = popped_silence
                     proto._last_assistant_mode = "silence"
                     if interaction is not None:
@@ -3339,9 +3341,10 @@ def run_episode(  # noqa: C901
             and not a_out.get("partial_say")
         ):
             wait_s = sim_clock.advance_for_idle_wait()
-            recovery_budget.semantic_ticks = max(
-                0, recovery_budget.semantic_ticks - 1
-            )
+            if not popped_ready_silence:
+                recovery_budget.semantic_ticks = max(
+                    0, recovery_budget.semantic_ticks - 1
+                )
             proto._n["semantic_ticks"] = recovery_budget.semantic_ticks
             proto._n["latency_idle_wait_ticks"] = (
                 proto._n.get("latency_idle_wait_ticks", 0) + 1
@@ -3632,9 +3635,10 @@ def run_episode(  # noqa: C901
             pending_human_speech_dt_s = 0.0
             if sim_clock.enabled and sim_clock.has_in_flight:
                 wait_s = sim_clock.advance_for_idle_wait()
-                recovery_budget.semantic_ticks = max(
-                    0, recovery_budget.semantic_ticks - 1
-                )
+                if not popped_ready_silence:
+                    recovery_budget.semantic_ticks = max(
+                        0, recovery_budget.semantic_ticks - 1
+                    )
                 proto._n["semantic_ticks"] = recovery_budget.semantic_ticks
                 proto._n["latency_idle_wait_ticks"] = (
                     proto._n.get("latency_idle_wait_ticks", 0) + 1

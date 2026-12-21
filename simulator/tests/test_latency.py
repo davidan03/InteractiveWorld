@@ -1770,6 +1770,34 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertLessEqual(backend.calls, 10)
         self.assertGreaterEqual(proto.calls, 2)
 
+    def test_idle_human_repeated_silence_respects_max_ticks(self) -> None:
+        class _IdleProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=4)
+
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                self._last_human_say = ""
+                return None
+
+        proto = _IdleProto()
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=2.0,
+            action_chunk_s=1.0,
+        )
+        backend = _MockBackend(["$silent$"] * 100)
+        run_episode(
+            _MockEnv(frames_per_step=12),
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        # Must stop at max_ticks (~5 calls), NOT spin to max_loop_ticks (60+ calls)
+        self.assertLessEqual(backend.calls, 6)
+
     def test_completed_chunked_walk_does_not_double_count_env_steps(self) -> None:
         class _OneWalkProto(_MockProto):
             def __init__(self) -> None:
