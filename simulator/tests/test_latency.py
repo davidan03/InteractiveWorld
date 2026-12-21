@@ -1543,9 +1543,11 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             )
         finally:
             audio_mod.build_tts_adapter = orig_tts
-        # 1 partial_say preemption + at most 1 full-delivery preemption (NOT once per chunk!)
+        # 1 partial_say preemption + at most 1 full-delivery preemption (NOT once per chunk!),
+        # plus at most 1 loop-exit cleanup cancel if the episode ends mid-walk.
         self.assertLessEqual(proto._n.get("walk_preempted", 0), 2)
-        self.assertLessEqual(len(env.cancelled), 2)
+        self.assertLessEqual(len(env.cancelled), 3)
+        self.assertEqual(env._remaining, 0)
 
     def test_thinking_phase_question_repeat_does_not_barge_in_deadlock(self) -> None:
         class _AskLoopProto(_MockProto):
@@ -1707,6 +1709,134 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(proto._sim_clock.total_actions, 0)
         self.assertEqual(proto._sim_clock.sim_time_s, 0.0)
+
+    def test_done_not_counted_as_spoken_delivery(self) -> None:
+        clk = SimulationClock(LatencyConfig(mode="fixed", fixed_delay_s=0.0))
+        clk.schedule_response(
+            tick=0,
+            a_out={"mode": "done", "say": "", "done": True},
+            measured_gen_s=0.0,
+        )
+        clk.pop_ready_response(0)
+        summary = clk.summary()
+        self.assertEqual(summary["deliveries_count"], 1)
+        self.assertEqual(summary["spoken_deliveries_count"], 0)
+
+    def test_awaiting_reply_silence_does_not_deadlock(self) -> None:
+        class _QuestionProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=4)
+                self.calls = 0
+
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                self.calls += 1
+                self._last_human_say = "Where is the cup?"
+                return ""
+
+        proto = _QuestionProto()
+        args = _make_args(latency_mode="fixed", fixed_latency_s=1.0)
+        backend = _MockBackend(["$silent$"] * 100)
+        run_episode(
+            _MockEnv(frames_per_step=12),
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        # Must terminate near max_ticks, not spin to max_loop_ticks (up to 12+ calls)
+        self.assertLessEqual(backend.calls, 10)
+        self.assertGreaterEqual(proto.calls, 2)
+
+    def test_completed_chunked_walk_does_not_double_count_env_steps(self) -> None:
+        class _OneWalkProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=6)
+                self._sent = False
+
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                if not self._sent:
+                    self._sent = True
+                    return "[Walk] <kitchen> (1)"
+                return None
+
+        env = self._ChunkingMockEnv({"[Walk] <kitchen> (1)": 24}, chunk_frames=12)
+        proto = _OneWalkProto()
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            render_fps=12.0,
+            action_chunk_s=1.0,
+        )
+        run_episode(
+            env,
+            proto,
+            _MockBackend(["$silent$", "$silent$", "$done$"]),
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(proto._n.get("env_steps", 0), 1)
+        self.assertEqual(env._remaining, 0)
+
+    def test_barge_in_with_cmd_evaluates_before_action_duration(self) -> None:
+        class _SpeakAndWalkProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=4)
+                self._step = 0
+
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                self._step += 1
+                if self._step == 1:
+                    self._last_human_say = "Wait, hold on!"
+                    return "[Walk] <kitchen> (1)"
+                self._last_human_say = ""
+                return None
+
+        # Assistant fixed delay is 0.5s, action duration is 2.0s (24 frames @ 12fps).
+        # Barge-in must fire BEFORE advance_for_action pushes sim_time_s past 0.5s.
+        proto = _SpeakAndWalkProto()
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.5,
+            barge_in=True,
+            render_fps=12.0,
+        )
+        run_episode(
+            _MockEnv(frames_per_step=24),
+            proto,
+            _MockBackend(["$interrupt$Long advice here.", "$done$"]),
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertGreaterEqual(proto._n.get("barge_in_count", 0), 1)
+
+    def test_reset_protocol_clears_mode1_state(self) -> None:
+        from simulator.interaction.episode_loop import reset_protocol
+
+        proto = _MockProto()
+        proto._timing_reset = lambda: None
+        proto._sim_clock = SimulationClock()
+        proto._audio_channel = object()
+        proto._human_persona = object()
+        proto._last_assistant_audio = object()
+        proto._last_human_audio = object()
+        proto._assistant_turn_trace = [{"tick": 0}]
+        proto._human_action_trace = [{"tick": 0}]
+        proto._human_policy_mode = "persona_audit"
+        reset_protocol(proto)
+        self.assertIsNone(proto._sim_clock)
+        self.assertIsNone(proto._audio_channel)
+        self.assertIsNone(proto._human_persona)
+        self.assertIsNone(proto._last_assistant_audio)
+        self.assertIsNone(proto._last_human_audio)
+        self.assertEqual(proto._assistant_turn_trace, [])
+        self.assertEqual(proto._human_action_trace, [])
+        self.assertEqual(proto._human_policy_mode, "strict")
 
 
 if __name__ == "__main__":

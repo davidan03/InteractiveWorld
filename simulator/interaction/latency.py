@@ -181,6 +181,7 @@ class InFlightResponse:
     heard_at_dispatch: str = ""
     n_frames_at_dispatch: int = 0
     audio_utterance: Any = None
+    dispatched_msgs: list[dict[str, Any]] | None = None
     actions_elapsed_while_inflight: int = 0
     commands_while_inflight: list[str] = field(default_factory=list)
 
@@ -261,6 +262,7 @@ class SimulationClock:
         heard_at_dispatch: str = "",
         n_frames_at_dispatch: int = 0,
         audio_utterance: Any = None,
+        dispatched_msgs: list[dict[str, Any]] | None = None,
     ) -> InFlightResponse:
         """Buffer an assistant response to arrive at ``sim_time_s + total_delay``."""
         if self.in_flight is not None:
@@ -283,6 +285,7 @@ class SimulationClock:
             heard_at_dispatch=heard_at_dispatch,
             n_frames_at_dispatch=int(n_frames_at_dispatch),
             audio_utterance=audio_utterance,
+            dispatched_msgs=list(dispatched_msgs) if dispatched_msgs is not None else None,
         )
         self.in_flight = item
         return item
@@ -466,7 +469,7 @@ class SimulationClock:
     def summary(self) -> dict[str, Any]:
         """Return aggregate latency and simulation-time metrics for reporting."""
         n = len(self.deliveries)
-        spoken = [d for d in self.deliveries if d["mode"] != "silence"]
+        spoken = [d for d in self.deliveries if d["mode"] not in {"silence", "done"}]
         n_spoken = len(spoken)
         return {
             "latency_mode": self.config.mode,

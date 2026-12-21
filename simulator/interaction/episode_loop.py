@@ -980,6 +980,11 @@ def build_protocol(args: argparse.Namespace) -> IsaacAgentLoop:
     proto._last_assistant_raw = ""
     proto._last_assistant_mode = ""
     proto._last_human_say = ""
+    proto._last_human_say_unredacted = ""
+    proto._last_human_provider = {}
+    proto._last_human_translated_actions = []
+    proto._last_human_policy_audit = "pass"
+    proto._last_human_policy_audit_reasons = []
     proto._pending_human_say = ""
     proto._last_human_mode = "normal"
     proto._last_human_reasoning = ""
@@ -989,6 +994,15 @@ def build_protocol(args: argparse.Namespace) -> IsaacAgentLoop:
     proto._error_mode = "normal"
     proto._role_mode = "wearable_assistant"
     proto._supervisor_history = []
+    proto._sim_clock = None
+    proto._audio_channel = None
+    proto._human_persona = None
+    proto._last_assistant_audio = None
+    proto._last_human_audio = None
+    proto._human_policy_mode = "strict"
+    proto._assistant_turn_trace = []
+    proto._human_action_trace = []
+    proto._supervisor_view = "tpv"
     return proto
 
 
@@ -1001,6 +1015,11 @@ def reset_protocol(proto: IsaacAgentLoop) -> None:
     proto._last_assistant_raw = ""
     proto._last_assistant_mode = ""
     proto._last_human_say = ""
+    proto._last_human_say_unredacted = ""
+    proto._last_human_provider = {}
+    proto._last_human_translated_actions = []
+    proto._last_human_policy_audit = "pass"
+    proto._last_human_policy_audit_reasons = []
     proto._pending_human_say = ""
     proto._last_human_mode = "normal"
     proto._last_human_reasoning = ""
@@ -1010,6 +1029,15 @@ def reset_protocol(proto: IsaacAgentLoop) -> None:
     proto._error_mode = "normal"
     proto._role_mode = "wearable_assistant"
     proto._supervisor_history = []
+    proto._sim_clock = None
+    proto._audio_channel = None
+    proto._human_persona = None
+    proto._last_assistant_audio = None
+    proto._last_human_audio = None
+    proto._human_policy_mode = "strict"
+    proto._assistant_turn_trace = []
+    proto._human_action_trace = []
+    proto._supervisor_view = "tpv"
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -1556,9 +1584,14 @@ def _should_defer_assistant_done(
     assistant: Mapping[str, object],
     interaction: object | None,
     pending_commands: Sequence[str],
+    active_walk_cmd: str | None = None,
 ) -> bool:
     """Keep an accepted TaskPack action sequence atomic across per-action polling."""
-    return bool(assistant.get("done") and interaction is not None and pending_commands)
+    return bool(
+        assistant.get("done")
+        and interaction is not None
+        and (pending_commands or active_walk_cmd)
+    )
 
 
 def _assert_interaction_termination(proto: Any, interaction: Any) -> None:
@@ -2740,7 +2773,9 @@ def run_episode(  # noqa: C901
         + (proto.max_ticks * 2 if sim_clock.enabled else 0)
         + (proto.max_ticks * 12 if sim_clock.config.action_chunk_s > 0.0 else 0)
     )
-    def _apply_barge_in(cur_tick: int, raw_say: str) -> bool:
+    def _apply_barge_in(
+        cur_tick: int, raw_say: str, *, prior_buffered: str = ""
+    ) -> bool:
         nonlocal last_barge_in_human_say
         if sim_clock.in_flight is not None:
             played_now = sim_clock.in_flight.played_fraction(sim_clock.sim_time_s)
@@ -2770,6 +2805,10 @@ def run_episode(  # noqa: C901
         else:
             proto._last_human_say = (
                 f"[User spoke while you were thinking] {raw_say}"
+            )
+        if prior_buffered and prior_buffered not in proto._last_human_say:
+            proto._last_human_say = (
+                f"{prior_buffered} {proto._last_human_say}".strip()
             )
         return True
 
@@ -2839,13 +2878,62 @@ def run_episode(  # noqa: C901
         delivery_record: dict[str, Any] | None = None
         delivered_n_frames = 0
         dispatched_at_tick: int | None = None
-        if sim_clock.enabled and sim_clock.has_in_flight and sim_clock.is_delivery_ready():
+        if (
+            sim_clock.enabled
+            and sim_clock.has_in_flight
+            and sim_clock.is_delivery_ready()
+            and not awaiting_reply_after_question
+        ):
             if (
                 str(sim_clock.in_flight.a_out.get("mode") or "silence") == "silence"
                 and not sim_clock.in_flight.a_out.get("done")
             ):
-                # Pop ready silence without burning an entire tick before re-querying.
-                sim_clock.pop_ready_response(tick)
+                # Pop ready silence without burning an entire tick before re-querying,
+                # while still recording the completed silent turn.
+                popped_silence = sim_clock.pop_ready_response(tick)
+                if popped_silence is not None:
+                    sil_deliv, sil_rec = popped_silence
+                    proto._last_assistant_mode = "silence"
+                    if interaction is not None:
+                        sil_state = interaction.assistant_state(obs)
+                        interaction.note_assistant_turn(
+                            mode="silence",
+                            say="",
+                            done=False,
+                            goal_success=bool(sil_state.get("goal_success")),
+                        )
+                        sil_msgs = list(sil_deliv.dispatched_msgs or [])
+                        proto._assistant_turn_trace.append(
+                            {
+                                "tick": tick,
+                                "mode": "silence",
+                                "say": "",
+                                "raw": sil_deliv.raw,
+                                "decision_raw": sil_deliv.decision_raw,
+                                "heard": sil_deliv.heard_at_dispatch,
+                                "n_frames": int(sil_deliv.n_frames_at_dispatch),
+                                "dispatched_at_tick": int(sil_deliv.dispatched_at_tick),
+                                "prompt": _prompt_for_audit(
+                                    backend.audit_messages(sil_msgs)
+                                    if hasattr(backend, "audit_messages")
+                                    else sil_msgs
+                                ),
+                                "interaction_state": sil_state,
+                                "assistant_done_deferred": False,
+                                **sil_deliv.turn_metadata,
+                                "latency": sil_rec,
+                            }
+                        )
+                    dlog.silence(
+                        "assistant",
+                        prompted=True,
+                        reason=(
+                            "empty_generation"
+                            if not (sil_deliv.raw or "").strip()
+                            else "chose_silence"
+                        ),
+                        mode="silence",
+                    )
         if sim_clock.enabled and sim_clock.has_in_flight:
             if sim_clock.is_delivery_ready():
                 popped = sim_clock.pop_ready_response(tick)
@@ -2859,7 +2947,7 @@ def run_episode(  # noqa: C901
                 delivered_n_frames = int(delivered.n_frames_at_dispatch)
                 dispatched_at_tick = int(delivered.dispatched_at_tick)
                 handed = []
-                msgs = []
+                msgs = list(delivered.dispatched_msgs or [])
                 human_handed, _ = _assistant_frame_batch(
                     fb,
                     tick,
@@ -3037,6 +3125,7 @@ def run_episode(  # noqa: C901
                     heard_at_dispatch=heard_this_tick,
                     n_frames_at_dispatch=len(handed),
                     audio_utterance=audio_utt,
+                    dispatched_msgs=list(msgs),
                 )
                 if sim_clock.is_delivery_ready():
                     popped = sim_clock.pop_ready_response(tick)
@@ -3070,7 +3159,10 @@ def run_episode(  # noqa: C901
             )
             update_recovery_observation_context("assistant_turn")
             deferred_done = _should_defer_assistant_done(
-                a_out, interaction, proto._pending_cmds
+                a_out,
+                interaction,
+                proto._pending_cmds,
+                active_walk_cmd=active_walk_cmd,
             )
             if deferred_done:
                 proto._n["assistant_done_deferred"] = (
@@ -3180,8 +3272,9 @@ def run_episode(  # noqa: C901
         assistant_delivered_speech = bool(
             a_out.get("mode") != "silence" and a_out.get("say")
         )
-        if assistant_delivered_speech:
+        if assistant_delivered_speech or delivery_record is not None:
             awaiting_reply_after_question = False
+        if assistant_delivered_speech:
             last_barge_in_human_say = ""
         partial_dispatch_tick: int | None = None
         if (
@@ -3202,6 +3295,15 @@ def run_episode(  # noqa: C901
                     active_walk_trace["result"] = "preempted"
                 dlog.marker("walk_preempted", text=active_walk_cmd, ref=f"tick={tick}")
                 proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
+                if proto._pending_cmds:
+                    proto._n["queue_interrupted"] = (
+                        proto._n.get("queue_interrupted", 0) + 1
+                    )
+                    proto._n["queue_preempted_actions"] = proto._n.get(
+                        "queue_preempted_actions", 0
+                    ) + len(proto._pending_cmds)
+                    proto._pending_cmds = []
+                proto._pending_human_say = ""
                 preempted_walk_cmd = active_walk_cmd
                 if not assistant_delivered_speech and partial_dispatch_tick is not None:
                     last_preempt_dispatch_tick = partial_dispatch_tick
@@ -3499,9 +3601,19 @@ def run_episode(  # noqa: C901
                 and sim_clock.has_in_flight
                 and current_turn_human_say
             ):
-                if _apply_barge_in(tick, current_turn_human_say):
+                if _apply_barge_in(
+                    tick,
+                    current_turn_human_say,
+                    prior_buffered=prior_buffered_human_say,
+                ):
                     _advance_human_speech(pending_human_speech_dt_s)
                     pending_human_speech_dt_s = 0.0
+                    tick_accounting = recovery_budget.note_no_action()
+                    update_recovery_observation_context(tick_accounting)
+                    if interaction is not None and proto._assistant_turn_trace:
+                        proto._assistant_turn_trace[-1]["watch_tick_accounting"] = (
+                            tick_accounting
+                        )
                     continue
             _advance_human_speech(pending_human_speech_dt_s)
             pending_human_speech_dt_s = 0.0
@@ -3540,6 +3652,21 @@ def run_episode(  # noqa: C901
             continue
 
         # (c) STEP.
+        # Apply barge-in and human speech time BEFORE executing the action so sim_clock
+        # reflects the speech timestamp rather than post-action time.
+        if (
+            sim_clock.enabled
+            and sim_clock.config.barge_in
+            and sim_clock.has_in_flight
+            and current_turn_human_say
+        ):
+            _apply_barge_in(
+                tick,
+                current_turn_human_say,
+                prior_buffered=prior_buffered_human_say,
+            )
+        _advance_human_speech(pending_human_speech_dt_s)
+        pending_human_speech_dt_s = 0.0
         watch_motor_recovery = bool(
             interaction is not None
             and getattr(interaction_turn, "source", "")
@@ -3707,19 +3834,9 @@ def run_episode(  # noqa: C901
             action_dt_s = 0.0
         if resuming_walk and not walk_in_progress and step_exc is None:
             sim_clock.total_actions += 1
-            proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
             if sim_clock.in_flight is not None:
                 sim_clock.in_flight.actions_elapsed_while_inflight += 1
         raw_human_say_for_interaction = current_turn_human_say
-        if (
-            sim_clock.enabled
-            and sim_clock.config.barge_in
-            and sim_clock.has_in_flight
-            and current_turn_human_say
-        ):
-            _apply_barge_in(tick, current_turn_human_say)
-        _advance_human_speech(pending_human_speech_dt_s)
-        pending_human_speech_dt_s = 0.0
         if interaction is not None:
             proto._human_action_trace[-1]["attempts"] = public_attempts
             proto._human_action_trace[-1]["attempt_count"] = len(public_attempts)
@@ -3957,6 +4074,15 @@ def run_episode(  # noqa: C901
         # The tick is recorded because "when did it first become true" is still worth knowing; it is
         # not a stop condition and it is not the score.
         _ = heard_this_tick
+    if active_walk_cmd is not None:
+        if hasattr(env, "cancel_walk"):
+            env.cancel_walk()
+        if (
+            active_walk_trace is not None
+            and active_walk_trace.get("result") == "walk_in_progress"
+        ):
+            active_walk_trace["result"] = "cancelled_on_exit"
+        active_walk_cmd = None
     recovery_budget.finish_episode()
     recovery_budget.publish(proto._n)
     hard_invalid_human_abort = proto._stop_reason == _HUMAN_INVALID_ATTEMPT_STOP_REASON
