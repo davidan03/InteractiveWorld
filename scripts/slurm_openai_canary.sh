@@ -136,6 +136,7 @@ fixed, extra = argv[:sep], argv[sep + 1:]
 matrix_json, out_root, task_ids_s, arms_s, stamp, a_model, h_model, persona, fd_policy_mode, video_mode, seed = fixed
 arm_defs = {
     "01_vanilla": ["--latency-mode", "off", "--tts-mode", "off"],
+    "02_latency": ["--latency-mode", "measured", "--tts-mode", "off"],
     "02_full_duplex": [
         "--latency-mode", "measured",
         "--tts-mode", "kokoro",
@@ -146,6 +147,17 @@ arm_defs = {
         "--human-persona", persona,
         "--human-policy-mode", fd_policy_mode,
         "--save-audio-dir", f"{out_root}/02_full_duplex/audio",
+    ],
+    "03_full_duplex": [
+        "--latency-mode", "measured",
+        "--tts-mode", "kokoro",
+        "--audio-tokenizer-mode", "whisper",
+        "--human-tts",
+        "--barge-in",
+        "--action-chunk-s", "1.0",
+        *(["--human-persona", persona] if persona and persona.lower() not in ("none", "off") else []),
+        *(["--human-policy-mode", fd_policy_mode] if fd_policy_mode else []),
+        "--save-audio-dir", f"{out_root}/03_full_duplex/audio",
     ],
 }
 arms = []
@@ -196,6 +208,9 @@ else
       01_vanilla)
         run_arm "01_vanilla" --latency-mode off --tts-mode off
         ;;
+      02_latency)
+        run_arm "02_latency" --latency-mode measured --tts-mode off
+        ;;
       02_full_duplex)
         run_arm "02_full_duplex" \
           --latency-mode measured \
@@ -207,6 +222,24 @@ else
           --human-persona "${PERSONA}" \
           --human-policy-mode "${FULL_DUPLEX_POLICY_MODE}" \
           --save-audio-dir "${OUT_ROOT}/02_full_duplex/audio"
+        ;;
+      03_full_duplex)
+        _fd_args=(
+          --latency-mode measured
+          --tts-mode kokoro
+          --audio-tokenizer-mode whisper
+          --human-tts
+          --barge-in
+          --action-chunk-s 1.0
+          --save-audio-dir "${OUT_ROOT}/03_full_duplex/audio"
+        )
+        if [[ -n "${PERSONA}" && "${PERSONA,,}" != "none" && "${PERSONA,,}" != "off" ]]; then
+          _fd_args+=(--human-persona "${PERSONA}")
+        fi
+        if [[ -n "${FULL_DUPLEX_POLICY_MODE}" ]]; then
+          _fd_args+=(--human-policy-mode "${FULL_DUPLEX_POLICY_MODE}")
+        fi
+        run_arm "03_full_duplex" "${_fd_args[@]}"
         ;;
       *)
         echo "ERROR: unknown arm '${_arm}'" >&2

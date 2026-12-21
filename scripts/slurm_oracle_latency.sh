@@ -102,13 +102,13 @@ if [[ "${WARM_MATRIX}" == "1" ]]; then
   done
   MATRIX_JSON="${OUT_ROOT}/arm_matrix.json"
   /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 - \
-    "${MATRIX_JSON}" "${OUT_ROOT}" "${TASK_IDS}" "${ARMS}" "${STAMP}" "${SEED}" \
+    "${MATRIX_JSON}" "${OUT_ROOT}" "${TASK_IDS}" "${ARMS}" "${STAMP}" "${SEED}" "${VIDEO_MODE}" \
     -- "${MATRIX_EXTRA[@]}" <<'PY'
 import json, sys
 argv = sys.argv[1:]
 sep = argv.index("--")
 fixed, extra = argv[:sep], argv[sep + 1:]
-matrix_json, out_root, task_ids_s, arms_s, stamp, seed = fixed
+matrix_json, out_root, task_ids_s, arms_s, stamp, seed, video_mode = fixed
 arm_defs = {
     "01_oracle_vanilla": ["--latency-mode", "off", "--tts-mode", "off"],
     "02_oracle_fixed2s": ["--latency-mode", "fixed", "--fixed-latency-s", "2.0", "--tts-mode", "off"],
@@ -122,6 +122,12 @@ arm_defs = {
     "06_oracle_chunk1s": [
         "--latency-mode", "fixed", "--fixed-latency-s", "0.5",
         "--action-chunk-s", "1.0", "--tts-mode", "off",
+    ],
+    "07_oracle_full_duplex": [
+        "--latency-mode", "fixed", "--fixed-latency-s", "1.0",
+        "--tts-mode", "kokoro", "--audio-tokenizer-mode", "whisper", "--human-tts",
+        "--barge-in", "--action-chunk-s", "1.0",
+        "--save-audio-dir", f"{out_root}/07_oracle_full_duplex/audio",
     ],
 }
 arms = []
@@ -138,6 +144,7 @@ for name in [a for a in arms_s.split(",") if a]:
 spec = {
     "output_root": out_root,
     "task_ids": [t for t in task_ids_s.split(",") if t],
+    "video_mode": video_mode,
     "common_argv": [
         "--assistant", "oracle-verbal",
         "--active-gpu", "0",
@@ -184,6 +191,13 @@ else
         run_arm "06_oracle_chunk1s" \
           --latency-mode fixed --fixed-latency-s 0.5 \
           --action-chunk-s 1.0 --tts-mode off
+        ;;
+      07_oracle_full_duplex)
+        run_arm "07_oracle_full_duplex" \
+          --latency-mode fixed --fixed-latency-s 1.0 \
+          --tts-mode kokoro --audio-tokenizer-mode whisper --human-tts \
+          --barge-in --action-chunk-s 1.0 \
+          --save-audio-dir "${OUT_ROOT}/07_oracle_full_duplex/audio"
         ;;
       *)
         echo "ERROR: unknown arm '${_arm}'" >&2
