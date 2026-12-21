@@ -1527,9 +1527,6 @@ class IsaacAgentLoop:
             if repeat_guard:
                 audit_key = f"human_policy_audit_{repeat_guard}"
                 self._n[audit_key] = self._n.get(audit_key, 0) + 1
-                self._n["watch_planned_speech_repeats"] = (
-                    self._n.get("watch_planned_speech_repeats", 0) + 1
-                )
             return commands, ""
         if interaction_family.strip().upper() == "ORCHESTRATE" and not bool(
             getattr(self, "_interaction_orchestrate_human_turn_guard", True)

@@ -2693,6 +2693,7 @@ def run_episode(  # noqa: C901
     proto._sim_clock = sim_clock
     human_persona = resolve_persona(getattr(args, "human_persona", ""))
     proto._human_persona = human_persona
+    proto._human_policy_mode = str(getattr(args, "human_policy_mode", "strict") or "strict")
     audio_cfg = AudioConfig.from_namespace(args)
     if (
         human_persona is not None
@@ -4152,12 +4153,16 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
             if getattr(proto, "_human_persona", None) is not None
             else {}
         ),
+        "human_policy_mode": str(getattr(proto, "_human_policy_mode", "strict") or "strict"),
         "eval_valid": (
             http_fail == 0
             and int(bstats.get("http_fail", 0)) == 0
-            and recovery_invalid == 0
-            and human_adherence_invalid == 0
             and int(n.get("action_retry_invalid", 0)) == 0
+            and (
+                str(getattr(proto, "_human_policy_mode", "strict") or "strict")
+                == "persona_audit"
+                or (recovery_invalid == 0 and human_adherence_invalid == 0)
+            )
         ),
     }
 

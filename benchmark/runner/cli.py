@@ -175,6 +175,11 @@ def _add_runtime_arguments(parser: argparse.ArgumentParser) -> None:
         "--human-persona",
         help="optional 5-axis IVG-style persona preset for the simulated Human",
     )
+    runtime.add_argument(
+        "--human-policy-mode",
+        choices=("strict", "persona_audit"),
+        help="strict benchmark Human guards or opt-in persona_audit mode",
+    )
     _add_boolean(
         parser,
         "barge-in",

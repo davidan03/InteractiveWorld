@@ -86,6 +86,7 @@ class BenchmarkConfig:
     barge_in: bool = False
     action_chunk_s: float = 0.0
     human_persona: str = ""
+    human_policy_mode: str = "strict"
     tts_mode: str = "off"
     audio_tokenizer_mode: str = "off"
     human_tts: bool = False
@@ -165,6 +166,11 @@ class BenchmarkConfig:
                 if self.human_persona
                 else {}
             ),
+            **(
+                {"human_policy_mode": self.human_policy_mode}
+                if self.human_policy_mode != "strict"
+                else {}
+            ),
         }
 
 
@@ -213,6 +219,7 @@ _RUNTIME_KEYS = {
     "barge_in",
     "action_chunk_s",
     "human_persona",
+    "human_policy_mode",
     "tts_mode",
     "audio_tokenizer_mode",
     "human_tts",
@@ -642,6 +649,9 @@ def _runtime_fields(
             value("action_chunk_s", 0.0), "action_chunk_s"
         ),
         "human_persona": _text(value("human_persona", ""), "human_persona"),
+        "human_policy_mode": _text(
+            value("human_policy_mode", "strict"), "human_policy_mode"
+        ),
         "tts_mode": _text(value("tts_mode", "off"), "tts_mode"),
         "audio_tokenizer_mode": _text(
             value("audio_tokenizer_mode", "off"), "audio_tokenizer_mode"
@@ -975,6 +985,10 @@ def _validate_runtime_types(config: BenchmarkConfig) -> None:
             raise ConfigError(
                 f"human_persona must be one of {sorted(PERSONAS)} (got {config.human_persona!r})"
             )
+    if config.human_policy_mode not in {"strict", "persona_audit"}:
+        raise ConfigError(
+            "human_policy_mode must be 'strict' or 'persona_audit'"
+        )
 
 
 def _validate_selection_types(config: BenchmarkConfig) -> None:

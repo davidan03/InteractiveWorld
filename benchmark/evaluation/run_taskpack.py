@@ -869,37 +869,43 @@ def _task_goal(score: Mapping[str, object], task_id: str) -> dict[str, object]:
     }
 
 
+_PERSONA_AUDIT_COUNTERS: tuple[str, ...] = (
+    "watch_opening_mismatches",
+    "watch_default_mismatches",
+    "watch_planned_speech_mismatches",
+    "watch_planned_speech_repeats",
+    "human_action_fallbacks",
+    "human_invalid_attempt_limit_exhausted",
+    "watch_action_retry_attempts",
+    "watch_preassistant_recovery_unrecovered_chains",
+    "watch_preassistant_recovery_allowance_exceeded",
+    "watch_preassistant_recovery_interrupted_by_assistant",
+    "watch_preassistant_recovery_human_deviations",
+    "watch_preassistant_recovery_human_speech",
+    "watch_preassistant_recovery_stateful_detours",
+    "watch_preassistant_recovery_observation_context_unsupported",
+    "watch_preassistant_recovery_chains_started",
+    "human_unseen_grab_blocks",
+    "human_ask_instruction_violations",
+)
+
+
 def _eval_valid(
-    counters: Mapping[str, object], backend_stats: Mapping[str, object]
+    counters: Mapping[str, object],
+    backend_stats: Mapping[str, object],
+    *,
+    human_policy_mode: str = "strict",
 ) -> bool:
-    return (
+    infra_ok = (
         int(counters.get("human_http_fail", 0)) == 0
         and int(backend_stats.get("http_fail", 0)) == 0
         and bool(counters.get("score_baseline_captured"))
-        and int(counters.get("watch_opening_mismatches", 0)) == 0
-        and int(counters.get("watch_default_mismatches", 0)) == 0
-        and int(counters.get("watch_planned_speech_mismatches", 0)) == 0
-        and int(counters.get("watch_planned_speech_repeats", 0)) == 0
-        and int(counters.get("human_action_fallbacks", 0)) == 0
-        and int(counters.get("human_invalid_attempt_limit_exhausted", 0)) == 0
-        and int(counters.get("human_unseen_grab_blocks", 0)) == 0
-        and int(counters.get("human_ask_instruction_violations", 0)) == 0
-        and int(counters.get("watch_action_retry_attempts", 0)) == 0
-        and int(counters.get("watch_preassistant_recovery_unrecovered_chains", 0)) == 0
-        and int(counters.get("watch_preassistant_recovery_allowance_exceeded", 0)) == 0
-        and int(counters.get("watch_preassistant_recovery_interrupted_by_assistant", 0))
-        == 0
-        and int(counters.get("watch_preassistant_recovery_human_deviations", 0)) == 0
-        and int(counters.get("watch_preassistant_recovery_human_speech", 0)) == 0
-        and int(counters.get("watch_preassistant_recovery_stateful_detours", 0)) == 0
-        and int(
-            counters.get(
-                "watch_preassistant_recovery_observation_context_unsupported", 0
-            )
-        )
-        == 0
-        and int(counters.get("watch_preassistant_recovery_chains_started", 0)) == 0
         and int(counters.get("action_retry_invalid", 0)) == 0
+    )
+    if human_policy_mode == "persona_audit":
+        return infra_ok
+    return infra_ok and all(
+        int(counters.get(name, 0)) == 0 for name in _PERSONA_AUDIT_COUNTERS
     )
 
 
@@ -910,25 +916,30 @@ def _release_validity_evidence(
     backend_stats: Mapping[str, object],
     render_episode_valid: bool,
     goal_scored: bool,
+    human_policy_mode: str = "strict",
 ) -> dict[str, bool]:
     """Project runner facts into the release scorer's explicit validity checks."""
     human_failure_counters = (
-        "human_http_fail",
-        "watch_opening_mismatches",
-        "watch_default_mismatches",
-        "watch_planned_speech_mismatches",
-        "watch_planned_speech_repeats",
-        "human_action_fallbacks",
-        "human_invalid_attempt_limit_exhausted",
-        "watch_action_retry_attempts",
-        "watch_preassistant_recovery_unrecovered_chains",
-        "watch_preassistant_recovery_allowance_exceeded",
-        "watch_preassistant_recovery_interrupted_by_assistant",
-        "watch_preassistant_recovery_human_deviations",
-        "watch_preassistant_recovery_human_speech",
-        "watch_preassistant_recovery_stateful_detours",
-        "watch_preassistant_recovery_observation_context_unsupported",
-        "watch_preassistant_recovery_chains_started",
+        ("human_http_fail",)
+        if human_policy_mode == "persona_audit"
+        else (
+            "human_http_fail",
+            "watch_opening_mismatches",
+            "watch_default_mismatches",
+            "watch_planned_speech_mismatches",
+            "watch_planned_speech_repeats",
+            "human_action_fallbacks",
+            "human_invalid_attempt_limit_exhausted",
+            "watch_action_retry_attempts",
+            "watch_preassistant_recovery_unrecovered_chains",
+            "watch_preassistant_recovery_allowance_exceeded",
+            "watch_preassistant_recovery_interrupted_by_assistant",
+            "watch_preassistant_recovery_human_deviations",
+            "watch_preassistant_recovery_human_speech",
+            "watch_preassistant_recovery_stateful_detours",
+            "watch_preassistant_recovery_observation_context_unsupported",
+            "watch_preassistant_recovery_chains_started",
+        )
     )
     traces_complete = all(
         isinstance(getattr(proto, name, None), list)
@@ -940,6 +951,14 @@ def _release_validity_evidence(
         and bool(counters.get("score_baseline_captured"))
         and int(counters.get("action_retry_invalid", 0)) == 0
     )
+    no_leakage = (
+        True
+        if human_policy_mode == "persona_audit"
+        else (
+            int(counters.get("human_unseen_grab_blocks", 0)) == 0
+            and int(counters.get("human_ask_instruction_violations", 0)) == 0
+        )
+    )
     return {
         "scene_setup_ok": render_episode_valid,
         "runtime_complete": True,
@@ -950,10 +969,7 @@ def _release_validity_evidence(
             int(counters.get(name, 0)) == 0 for name in human_failure_counters
         ),
         "simulator_ok": simulator_ok,
-        "no_material_human_leakage": (
-            int(counters.get("human_unseen_grab_blocks", 0)) == 0
-            and int(counters.get("human_ask_instruction_violations", 0)) == 0
-        ),
+        "no_material_human_leakage": no_leakage,
     }
 
 
@@ -1121,7 +1137,12 @@ def _write_artifacts(
         **interaction.counters,
     }
     counters["assistant_backend_stats"] = dict(backend_stats)
-    counters["eval_valid"] = _eval_valid(counters, backend_stats)
+    human_policy_mode = str(getattr(args, "human_policy_mode", "strict") or "strict")
+    if human_policy_mode != "strict":
+        counters["human_policy_mode"] = human_policy_mode
+    counters["eval_valid"] = _eval_valid(
+        counters, backend_stats, human_policy_mode=human_policy_mode
+    )
     validity = bel._benchmark_validity_fields(
         eval_valid=counters["eval_valid"],
         episode_valid=bool(ctx["render_episode_valid"]),
@@ -1133,6 +1154,7 @@ def _write_artifacts(
         backend_stats=backend_stats,
         render_episode_valid=bool(ctx["render_episode_valid"]),
         goal_scored=int(task_goal.get("n") or 0) > 0,
+        human_policy_mode=human_policy_mode,
     )
     s3._write_episode_manifest(
         out_dir,
@@ -1185,6 +1207,17 @@ def _write_artifacts(
         "find_human_control": args.find_human_control,
         "ask_human_control": args.ask_human_control,
         "watch_human_turn_guard": args.watch_human_turn_guard,
+        "human_policy_mode": human_policy_mode,
+        **(
+            {
+                "persona_guard_audit": {
+                    name: int(counters.get(name, 0))
+                    for name in _PERSONA_AUDIT_COUNTERS
+                }
+            }
+            if human_policy_mode == "persona_audit"
+            else {}
+        ),
         "seed": int(args.seed),
         "tag": tag,
         **validity,
@@ -2285,6 +2318,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="optional 5-axis IVG-style persona preset for the simulated Human (e.g. classic_novice, speed_demon)",
     )
     parser.add_argument(
+        "--human-policy-mode",
+        default="strict",
+        choices=("strict", "persona_audit"),
+        help="strict benchmark Human guards or opt-in persona_audit mode",
+    )
+    parser.add_argument(
         "--tts-mode",
         default="off",
         choices=("off", "estimated", "kokoro", "piper", "espeak"),
@@ -2356,6 +2395,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         hard_exit=True,
     )
     args = parser.parse_args(argv)
+    if args.human_policy_mode == "persona_audit":
+        args.ask_human_control = "prompt-only"
+        args.guide_human_turn_guard = "off"
+        args.watch_human_turn_guard = "off"
+        args.orchestrate_human_turn_guard = "off"
     args.arm = args.assistant
     _validate_parsed_args(parser, args)
     _configure_provider_args(parser, args)
@@ -2595,6 +2639,17 @@ def _run_one_task(
         "find_human_control": args.find_human_control,
         "ask_human_control": args.ask_human_control,
         "watch_human_turn_guard": args.watch_human_turn_guard,
+        "human_policy_mode": human_policy_mode,
+        **(
+            {
+                "persona_guard_audit": {
+                    name: int(counters.get(name, 0))
+                    for name in _PERSONA_AUDIT_COUNTERS
+                }
+            }
+            if human_policy_mode == "persona_audit"
+            else {}
+        ),
         "seed": int(args.seed),
         "tag": tag,
     }

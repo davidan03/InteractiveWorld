@@ -293,6 +293,131 @@ class SymmetricHumanSpeechAndPreemptionLoopTest(unittest.TestCase):
         )
         self.assertIn("--human-persona=classic_expert", cmd)
 
+    def test_human_policy_mode_cli_config_and_orchestrator(self) -> None:
+        from benchmark.runner import cli, config as runner_config, orchestrator
+
+        parser = cli.build_parser()
+        strict_ns = parser.parse_args(
+            [
+                "--task-id",
+                "WATCH-103004",
+                "--assistant-control",
+                "oracle-verbal",
+                "--output-dir",
+                "/tmp/iw_policy_strict",
+            ]
+        )
+        strict_cfg = runner_config.resolve_config(strict_ns, {}, "policy_strict")
+        self.assertEqual(strict_cfg.human_policy_mode, "strict")
+        self.assertNotIn("human_policy_mode", strict_cfg.public_dict())
+
+        audit_ns = parser.parse_args(
+            [
+                "--task-id",
+                "WATCH-103004",
+                "--assistant-control",
+                "oracle-verbal",
+                "--human-policy-mode",
+                "persona_audit",
+                "--output-dir",
+                "/tmp/iw_policy_audit",
+            ]
+        )
+        audit_cfg = runner_config.resolve_config(audit_ns, {}, "policy_audit")
+        self.assertEqual(audit_cfg.human_policy_mode, "persona_audit")
+        self.assertEqual(
+            audit_cfg.public_dict()["human_policy_mode"], "persona_audit"
+        )
+        cmd = orchestrator._worker_command(
+            Path(_REPO_ROOT),
+            audit_cfg,
+            Path("/tmp/manifest.json"),
+            Path("/tmp/batch.json"),
+            Path("/tmp/out"),
+            Path("/tmp/results.jsonl"),
+            0,
+            "0",
+        )
+        self.assertIn("--human-policy-mode=persona_audit", cmd)
+
+    def test_watch_guard_off_does_not_leak_watch_planned_speech_repeats(self) -> None:
+        from unittest.mock import patch
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+
+        proto = object.__new__(IsaacAgentLoop)
+        proto._interaction_watch_human_turn_guard = False
+        proto._n = {}
+        with (
+            patch.object(
+                IsaacAgentLoop,
+                "_interaction_human_policy_inputs",
+                return_value={"human_say": "repeat"},
+            ),
+            patch(
+                "simulator.interaction.agent_protocol.enforce_human_turn_policy",
+                return_value=([], "repeat", "watch_planned_speech_repeat"),
+            ),
+        ):
+            cmds, guard = proto._apply_interaction_human_policy(
+                {}, "WATCH", ["[Wait]"]
+            )
+        self.assertEqual(cmds, ["[Wait]"])
+        self.assertEqual(guard, "")
+        self.assertEqual(proto._n.get("human_policy_audit_watch_planned_speech_repeat"), 1)
+        self.assertEqual(proto._n.get("watch_planned_speech_repeats", 0), 0)
+
+    def test_persona_audit_validity_demotes_script_mismatches_but_keeps_infra_hard(
+        self,
+    ) -> None:
+        from benchmark.evaluation import run_taskpack
+
+        proto = types.SimpleNamespace(
+            _assistant_turn_trace=[], _human_action_trace=[], _transcript=[]
+        )
+        base_counters = {
+            "human_http_fail": 0,
+            "score_baseline_captured": True,
+            "action_retry_invalid": 0,
+            "watch_opening_mismatches": 1,
+        }
+        self.assertFalse(
+            run_taskpack._eval_valid(base_counters, {"http_fail": 0}, human_policy_mode="strict")
+        )
+        self.assertFalse(
+            run_taskpack._release_validity_evidence(
+                proto=proto,
+                counters=base_counters,
+                backend_stats={"http_fail": 0},
+                render_episode_valid=True,
+                goal_scored=True,
+                human_policy_mode="strict",
+            )["human_executor_ok"]
+        )
+        self.assertTrue(
+            run_taskpack._eval_valid(
+                base_counters, {"http_fail": 0}, human_policy_mode="persona_audit"
+            )
+        )
+        self.assertTrue(
+            run_taskpack._release_validity_evidence(
+                proto=proto,
+                counters=base_counters,
+                backend_stats={"http_fail": 0},
+                render_episode_valid=True,
+                goal_scored=True,
+                human_policy_mode="persona_audit",
+            )["human_executor_ok"]
+        )
+        for bad_key in ("human_http_fail", "action_retry_invalid"):
+            bad_counters = {**base_counters, bad_key: 1}
+            self.assertFalse(
+                run_taskpack._eval_valid(
+                    bad_counters,
+                    {"http_fail": 0},
+                    human_policy_mode="persona_audit",
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
