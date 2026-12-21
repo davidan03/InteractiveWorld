@@ -1013,6 +1013,20 @@ def _validate_runtime_types(config: BenchmarkConfig) -> None:
         )
     if config.supervisor_view not in {"tpv", "fpv", "both"}:
         raise ConfigError("supervisor_view must be 'tpv', 'fpv', or 'both'")
+    if config.tts_mode not in {"off", "estimated", "kokoro", "piper", "espeak"}:
+        raise ConfigError(
+            "tts_mode must be one of off, estimated, kokoro, piper, espeak"
+        )
+    if config.audio_tokenizer_mode not in {
+        "off",
+        "passthrough",
+        "mimi",
+        "encodec",
+        "whisper",
+    }:
+        raise ConfigError(
+            "audio_tokenizer_mode must be one of off, passthrough, mimi, encodec, whisper"
+        )
 
 
 def _validate_selection_types(config: BenchmarkConfig) -> None:

@@ -255,21 +255,32 @@ def _split_messages(messages: list[dict]) -> tuple[str, list[Any], str, list[str
 
 
 def _history_with_temporal_images(
-    history: list[dict[str, Any]], frame_cap: int
+    history: list[dict[str, Any]],
+    frame_cap: int,
+    *,
+    max_audio_turns: int = 4,
 ) -> list[dict[str, Any]]:
     wire_history = [dict(row) for row in history]
     user_positions: list[int] = []
     batches: list[list[str]] = []
+    audio_positions: list[int] = []
     for position, row in enumerate(history):
         if row.get("role") != "user":
             continue
         user_positions.append(position)
         batches.append(list(row.get("images_b64") or []))
+        if row.get("audio_wav_b64"):
+            audio_positions.append(position)
     selected = select_temporal_image_batches(batches, frame_cap)
     for position, images in zip(user_positions, selected):
         wire_history[position].pop("images_b64", None)
         if images:
             wire_history[position]["images_b64"] = images
+    if max_audio_turns >= 0 and len(audio_positions) > max_audio_turns:
+        keep = set(audio_positions[-max_audio_turns:]) if max_audio_turns > 0 else set()
+        for position in audio_positions:
+            if position not in keep:
+                wire_history[position].pop("audio_wav_b64", None)
     return wire_history
 
 

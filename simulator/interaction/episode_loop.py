@@ -2817,6 +2817,8 @@ def run_episode(  # noqa: C901
         # (a) ASSISTANT -- pixels + the person's speech, nothing symbolic.
         assistant_in_flight_wait = False
         delivery_record: dict[str, Any] | None = None
+        delivered_n_frames = 0
+        dispatched_at_tick: int | None = None
         if sim_clock.enabled and sim_clock.has_in_flight:
             if sim_clock.is_delivery_ready():
                 popped = sim_clock.pop_ready_response(tick)
@@ -2827,6 +2829,8 @@ def run_episode(  # noqa: C901
                 decision_raw = delivered.decision_raw
                 turn_metadata = {**delivered.turn_metadata, "latency": delivery_record}
                 heard_this_tick = delivered.heard_at_dispatch
+                delivered_n_frames = int(delivered.n_frames_at_dispatch)
+                dispatched_at_tick = int(delivered.dispatched_at_tick)
                 handed = []
                 msgs = []
                 human_handed, _ = _assistant_frame_batch(
@@ -2936,6 +2940,7 @@ def run_episode(  # noqa: C901
                 proto._n["idle_textonly_turns"] += 1
             fresh_frames = False
             heard_this_tick = heard
+            delivered_n_frames = len(handed)
             proto._last_human_say = ""
             proto._last_human_audio = None
             if cap is not None:
@@ -3062,7 +3067,12 @@ def run_episode(  # noqa: C901
                         "raw": raw,
                         "decision_raw": decision_raw,
                         "heard": heard_this_tick,
-                        "n_frames": len(handed),
+                        "n_frames": delivered_n_frames,
+                        **(
+                            {"dispatched_at_tick": dispatched_at_tick}
+                            if dispatched_at_tick is not None
+                            else {}
+                        ),
                         "prompt": _prompt_for_audit(
                             backend.audit_messages(msgs)
                             if hasattr(backend, "audit_messages")
@@ -3120,6 +3130,11 @@ def run_episode(  # noqa: C901
         interaction_turn = None
         proto._last_human_scripted = False
         resuming_walk = False
+        prior_buffered_human_say = (
+            proto._last_human_say
+            if (assistant_in_flight_wait or delivery_record is not None)
+            else ""
+        )
         assistant_spoke_this_tick = bool(
             (a_out.get("mode") != "silence" and a_out.get("say"))
             or a_out.get("partial_say")
@@ -3287,6 +3302,13 @@ def run_episode(  # noqa: C901
             dlog.utterance(
                 "human", proto._last_human_say, channel="speech", acted=bool(cmd)
             )
+        if prior_buffered_human_say:
+            if not proto._last_human_say:
+                proto._last_human_say = prior_buffered_human_say
+            elif prior_buffered_human_say not in proto._last_human_say:
+                proto._last_human_say = (
+                    f"{prior_buffered_human_say} {proto._last_human_say}"
+                )
         if cap is not None:
             cap.record(
                 human_source=(
@@ -3741,6 +3763,13 @@ def run_episode(  # noqa: C901
                     and (released_human_say or deferred_dt_s > 0.0)
                 ):
                     _apply_barge_in(tick, released_human_say)
+                if (
+                    prior_buffered_human_say
+                    and prior_buffered_human_say not in proto._last_human_say
+                ):
+                    proto._last_human_say = (
+                        f"{prior_buffered_human_say} {proto._last_human_say}".strip()
+                    )
                 _advance_human_speech(deferred_dt_s)
                 dlog.utterance(
                     "human",

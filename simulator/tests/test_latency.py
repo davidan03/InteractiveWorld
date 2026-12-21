@@ -1267,6 +1267,188 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertTrue(out_walk["walk_in_progress"])
         self.assertEqual(out_walk["walk_progress"], {"emitted": 12, "total": 36})
 
+    def test_delayed_delivery_records_dispatch_metadata_and_buffers_multiple_human_says(
+        self,
+    ) -> None:
+        class _CountingSession:
+            answer_key = ()
+
+            def __init__(self) -> None:
+                self.spec = types.SimpleNamespace(family="WATCH")
+                self.opening = types.SimpleNamespace(
+                    continuous_watch=False,
+                    actions=(),
+                    frame_policy="all",
+                    prelude_say="",
+                    handoff_say="",
+                    utterances=(),
+                )
+                self.successful_commands: list[str] = []
+                self.assistant_receives_opening_history = True
+                self.counters = {
+                    "watch_opening_matches": 0,
+                    "watch_opening_mismatches": 0,
+                    "watch_default_matches": 0,
+                    "watch_default_mismatches": 0,
+                    "watch_motor_recovery_actions": 0,
+                    "watch_overrides": 0,
+                    "watch_interventions": 0,
+                    "watch_planned_speech_emitted": 0,
+                }
+                self._calls = 0
+
+            def pin_opening_intervals(self) -> bool:
+                return False
+
+            def keep_opening_start_frame(self) -> bool:
+                return True
+
+            def keep_opening_frame(self, idx: int) -> bool:
+                return True
+
+            def opening_utterances_before(self, idx: int) -> tuple:
+                return ()
+
+            def assert_tick_budget(self, max_ticks: int) -> None:
+                return None
+
+            def first_handoff_say(self) -> str:
+                return ""
+
+            def score_baseline_ready(self) -> bool:
+                return False
+
+            def assistant_observation(self, obs: dict, *, first: bool) -> dict:
+                return obs
+
+            def assistant_state(self, obs: dict) -> dict:
+                return {"goal_success": False, "waiting_for_assistant": False}
+
+            def note_assistant_turn(self, **kwargs) -> None:
+                return None
+
+            def note_opening_history(self, obs: dict) -> None:
+                return None
+
+            def progress_line(self) -> str:
+                return ""
+
+            def prepare_human_turn(self, assistant_say: str, pending_commands) -> object:
+                self._calls += 1
+                return types.SimpleNamespace(
+                    source="watch_opening",
+                    preempt_queue=False,
+                    new_assistant_speech=assistant_say,
+                    receives_frames=False,
+                    expected_watch_command="",
+                    private_plan="",
+                    planned_speech="",
+                )
+
+            def human_observation(self, obs: dict, turn) -> dict:
+                return obs
+
+            def scripted_oracle_chunk(self):
+                if self._calls == 1:
+                    return ("[Walk] <a_1> (1)",), "First remark."
+                if self._calls == 2:
+                    return ("[Walk] <b_2> (1)",), "Second remark."
+                return ("[Wait]",), ""
+
+            def qualify_human_command(self, cmd: str):
+                return cmd, None
+
+            def note_step(self, turn, cmd: str, *, succeeded: bool, **kwargs) -> None:
+                return None
+
+            def note_model_idle(self, turn, human_say: str) -> None:
+                return None
+
+        class _SimpleEnv:
+            def __init__(self) -> None:
+                self._counters = {"motion_frames_last": 12}
+
+            def capture_score_baseline(self) -> dict:
+                return {"success": False}
+
+            def step(self, cmd: str) -> dict:
+                return {
+                    "frames": ["f1", "f2"],
+                    "held": [],
+                    "score": {"success": False},
+                    "outcomes": [{"ok": True}],
+                }
+
+        class _SpeechyProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=6)
+                self._interaction_human_policy = "scripted"
+                self._pending_human_say = ""
+                self._scripted_human_started = False
+                self._step_i = 0
+
+            def _human_command(self, obs: dict, assistant_say: str, frames: list):
+                return None
+
+        session = _CountingSession()
+        orig_prepare = session.prepare_human_turn
+
+        def _prep(assistant_say: str, pending_commands):
+            session._calls += 1
+            if session._calls == 1:
+                return types.SimpleNamespace(
+                    source="watch_opening",
+                    preempt_queue=False,
+                    new_assistant_speech=assistant_say,
+                    receives_frames=False,
+                    expected_watch_command="",
+                    private_plan="[Walk] <a_1> (1)",
+                    planned_speech="",
+                )
+            return types.SimpleNamespace(
+                source="watch_speech",
+                preempt_queue=False,
+                new_assistant_speech=assistant_say,
+                receives_frames=False,
+                expected_watch_command="",
+                private_plan="",
+                planned_speech=f"Remark {session._calls}.",
+            )
+
+        session.prepare_human_turn = _prep
+        # Patch _scripted_interaction_human_command's first call to emit action+speech via _pending_human_say
+        proto = _SpeechyProto()
+        backend = _MockBackend(["$interrupt$Check left.", "$done$"])
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=2.0,
+            render_fps=12.0,
+            min_action_duration_s=1.0,
+        )
+        run_episode(
+            _SimpleEnv(),
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0", "init_1"], "held": [], "score": {"success": False}},
+            interaction=session,
+        )
+        delivered_traces = [
+            t for t in proto._assistant_turn_trace if "dispatched_at_tick" in t
+        ]
+        self.assertTrue(delivered_traces)
+        self.assertEqual(delivered_traces[0]["dispatched_at_tick"], 0)
+        self.assertEqual(delivered_traces[0]["n_frames"], 2)
+        # Wait tick 1 ("Remark 2.") and delivery tick 2 ("Remark 3.") must BOTH survive
+        # into the next fresh assistant dispatch on tick 3.
+        combined = " ".join(
+            [str(t.get("heard") or "") for t in proto._assistant_turn_trace]
+            + [str(proto._last_human_say or "")]
+        )
+        self.assertIn("Remark 2.", combined)
+        self.assertIn("Remark 3.", combined)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1333,6 +1333,48 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         audio_mod._KOKORO_PIPELINE_CACHE.clear()
         audio_mod._WHISPER_MODEL_CACHE.clear()
 
+    def test_history_caps_audio_wav_b64_and_config_validates_audio_modes(self) -> None:
+        from benchmark.runner import cli as runner_cli, config as runner_config
+        from simulator.interaction.assistant_backend import (
+            _history_with_temporal_images,
+        )
+
+        history = [
+            {"role": "user", "text": f"t{i}", "audio_wav_b64": [f"WAV{i}"]}
+            for i in range(6)
+        ]
+        capped = _history_with_temporal_images(history, frame_cap=32)
+        kept = [
+            row.get("audio_wav_b64")
+            for row in capped
+        ]
+        self.assertEqual(
+            kept,
+            [None, None, ["WAV2"], ["WAV3"], ["WAV4"], ["WAV5"]],
+        )
+        # Original history remains intact
+        self.assertEqual(history[0]["audio_wav_b64"], ["WAV0"])
+
+        parser = runner_cli.build_parser()
+        for flag, bad_val in (
+            ("--tts-mode", "bad_tts"),
+            ("--audio-tokenizer-mode", "bad_tok"),
+        ):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["--task-id", "WATCH-103004", flag, bad_val])
+        with self.assertRaises(runner_config.ConfigError):
+            ns = parser.parse_args(["--task-id", "WATCH-103004"])
+            runner_config.resolve_config(
+                ns, {"runtime": {"tts_mode": "invalid_tts"}}, "bad_audio_1"
+            )
+        with self.assertRaises(runner_config.ConfigError):
+            ns = parser.parse_args(["--task-id", "WATCH-103004"])
+            runner_config.resolve_config(
+                ns,
+                {"runtime": {"audio_tokenizer_mode": "invalid_tok"}},
+                "bad_audio_2",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

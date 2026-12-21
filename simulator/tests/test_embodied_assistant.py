@@ -710,6 +710,49 @@ class EmbodiedAssistantTest(unittest.TestCase):
             self.assertEqual(proto._n.get("walk_preempted", 0), 1)
             self.assertGreater(proto._sim_clock.sim_time_s, 0.0)
 
+    def test_summarize_ablation_mode2_columns_optional(self) -> None:
+        from scripts import summarize_ablation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            arm1 = Path(tmp) / "01_mode1"
+            arm1.mkdir()
+            (arm1 / "WATCH-103004_taskpack_eval.json").write_text(
+                json.dumps(
+                    {
+                        "task_id": "WATCH-103004",
+                        "eval_valid": True,
+                        "task_goal": {"met": True, "progress": 1.0},
+                        "counters": {"latency": {"sim_time_s": 10.0}},
+                    }
+                )
+            )
+            row1 = summarize_ablation._load_arm(arm1, {"WATCH-103004": "WATCH"})
+            md1 = summarize_ablation.format_markdown_table([row1])
+            self.assertNotIn("| Role |", md1)
+            self.assertNotIn("| Sup Int |", md1)
+
+            arm2 = Path(tmp) / "02_mode2"
+            arm2.mkdir()
+            (arm2 / "WATCH-103004_taskpack_eval.json").write_text(
+                json.dumps(
+                    {
+                        "task_id": "WATCH-103004",
+                        "eval_valid": True,
+                        "task_goal": {"met": True, "progress": 1.0},
+                        "counters": {
+                            "role_mode": "embodied_assistant",
+                            "supervisor_interrupts": 3,
+                            "latency": {"sim_time_s": 12.0},
+                        },
+                    }
+                )
+            )
+            row2 = summarize_ablation._load_arm(arm2, {"WATCH-103004": "WATCH"})
+            md2 = summarize_ablation.format_markdown_table([row1, row2])
+            self.assertIn("| Role | Sup Int |", md2)
+            self.assertIn("embodied_assistant", md2)
+            self.assertIn("| 3 |", md2)
+
 
 if __name__ == "__main__":
     unittest.main()
