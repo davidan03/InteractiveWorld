@@ -1594,6 +1594,9 @@ def _prompt_for_audit(messages: list[dict]) -> list[dict[str, object]]:
             if part.get("type") == "image":
                 parts.append({"type": "image", "request_index": image_index})
                 image_index += 1
+            elif part.get("type") == "audio_wav_b64":
+                b64 = str(part.get("data") or part.get("audio_wav_b64") or "")
+                parts.append({"type": "audio_wav_b64", "b64_len": len(b64)})
             else:
                 parts.append(dict(part))
         audited.append({"role": message.get("role"), "content": parts})
@@ -2705,6 +2708,37 @@ def run_episode(  # noqa: C901
         + (proto.max_ticks * 2 if sim_clock.enabled else 0)
         + (proto.max_ticks * 12 if sim_clock.config.action_chunk_s > 0.0 else 0)
     )
+    def _apply_barge_in(cur_tick: int, raw_say: str) -> bool:
+        barge_rec = sim_clock.interrupt_in_flight(cur_tick, human_say=raw_say)
+        if barge_rec is None:
+            return False
+        proto._n["barge_in_count"] = proto._n.get("barge_in_count", 0) + 1
+        proto._last_assistant_audio = barge_rec["truncated_audio"]
+        dlog.marker(
+            "assistant_barge_in",
+            text=f"phase={barge_rec['phase']}, played={barge_rec['played_fraction']:.2f}",
+            ref=barge_rec["played_prefix"][:80],
+        )
+        if barge_rec["played_prefix"]:
+            proto._last_human_say = (
+                f'[Interrupted your speech after: "{barge_rec["played_prefix"]}..."] '
+                f"{raw_say}"
+            )
+        else:
+            proto._last_human_say = (
+                f"[User spoke while you were thinking] {raw_say}"
+            )
+        return True
+
+    def _advance_human_speech(dt_s: float) -> None:
+        if sim_clock.enabled and dt_s > 0.0:
+            sim_clock.advance_for_human_speech(dt_s)
+            dlog.marker(
+                "human_speech_time",
+                text=f"{dt_s:.2f}s",
+                ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+            )
+
     active_walk_cmd: str | None = None
     active_walk_turn: Any = None
     active_walk_cmd_before_qual: str | None = None
@@ -3198,7 +3232,10 @@ def run_episode(  # noqa: C901
                 human_frames,
                 tick,
             )
+        pending_human_speech_dt_s = 0.0
+        human_spoke_this_turn = False
         if proto._last_human_say:
+            human_spoke_this_turn = True
             proto._n["human_spoke"] = proto._n.get("human_spoke", 0) + 1
             if audio_channel.enabled and audio_channel.config.human_tts:
                 human_utt = audio_channel.process_utterance(
@@ -3209,17 +3246,8 @@ def run_episode(  # noqa: C901
                 proto._last_human_audio = human_utt
                 if human_utt is not None and human_utt.asr_text is not None:
                     proto._last_human_say = human_utt.delivered_text()
-                if (
-                    sim_clock.enabled
-                    and human_utt is not None
-                    and human_utt.duration_s > 0.0
-                ):
-                    sim_clock.advance_for_human_speech(human_utt.duration_s)
-                    dlog.marker(
-                        "human_speech_time",
-                        text=f"{human_utt.duration_s:.2f}s",
-                        ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
-                    )
+                if human_utt is not None and human_utt.duration_s > 0.0:
+                    pending_human_speech_dt_s = float(human_utt.duration_s)
             dlog.utterance(
                 "human", proto._last_human_say, channel="speech", acted=bool(cmd)
             )
@@ -3317,29 +3345,14 @@ def run_episode(  # noqa: C901
                 sim_clock.enabled
                 and sim_clock.config.barge_in
                 and sim_clock.has_in_flight
-                and proto._last_human_say
+                and (proto._last_human_say or human_spoke_this_turn)
             ):
-                barge_rec = sim_clock.interrupt_in_flight(
-                    tick, human_say=proto._last_human_say
-                )
-                if barge_rec is not None:
-                    proto._n["barge_in_count"] = proto._n.get("barge_in_count", 0) + 1
-                    proto._last_assistant_audio = barge_rec["truncated_audio"]
-                    dlog.marker(
-                        "assistant_barge_in",
-                        text=f"phase={barge_rec['phase']}, played={barge_rec['played_fraction']:.2f}",
-                        ref=barge_rec["played_prefix"][:80],
-                    )
-                    if barge_rec["played_prefix"]:
-                        proto._last_human_say = (
-                            f'[Interrupted your speech after: "{barge_rec["played_prefix"]}..."] '
-                            f"{proto._last_human_say}"
-                        )
-                    else:
-                        proto._last_human_say = (
-                            f"[User spoke while you were thinking] {proto._last_human_say}"
-                        )
+                if _apply_barge_in(tick, proto._last_human_say):
+                    _advance_human_speech(pending_human_speech_dt_s)
+                    pending_human_speech_dt_s = 0.0
                     continue
+            _advance_human_speech(pending_human_speech_dt_s)
+            pending_human_speech_dt_s = 0.0
             if sim_clock.enabled and sim_clock.has_in_flight:
                 wait_s = sim_clock.advance_for_idle_wait()
                 recovery_budget.semantic_ticks = max(
@@ -3537,32 +3550,16 @@ def run_episode(  # noqa: C901
             sim_clock.total_actions += 1
             if sim_clock.in_flight is not None:
                 sim_clock.in_flight.actions_elapsed_while_inflight += 1
+        raw_human_say_for_interaction = proto._last_human_say
         if (
             sim_clock.enabled
             and sim_clock.config.barge_in
             and sim_clock.has_in_flight
-            and proto._last_human_say
+            and (proto._last_human_say or human_spoke_this_turn)
         ):
-            barge_rec = sim_clock.interrupt_in_flight(
-                tick, human_say=proto._last_human_say
-            )
-            if barge_rec is not None:
-                proto._n["barge_in_count"] = proto._n.get("barge_in_count", 0) + 1
-                proto._last_assistant_audio = barge_rec["truncated_audio"]
-                dlog.marker(
-                    "assistant_barge_in",
-                    text=f"phase={barge_rec['phase']}, played={barge_rec['played_fraction']:.2f}",
-                    ref=barge_rec["played_prefix"][:80],
-                )
-                if barge_rec["played_prefix"]:
-                    proto._last_human_say = (
-                        f'[Interrupted your speech after: "{barge_rec["played_prefix"]}..."] '
-                        f"{proto._last_human_say}"
-                    )
-                else:
-                    proto._last_human_say = (
-                        f"[User spoke while you were thinking] {proto._last_human_say}"
-                    )
+            _apply_barge_in(tick, proto._last_human_say)
+        _advance_human_speech(pending_human_speech_dt_s)
+        pending_human_speech_dt_s = 0.0
         if interaction is not None:
             proto._human_action_trace[-1]["attempts"] = public_attempts
             proto._human_action_trace[-1]["attempt_count"] = len(public_attempts)
@@ -3591,7 +3588,7 @@ def run_episode(  # noqa: C901
                         interaction_turn,
                         cmd,
                         succeeded=False,
-                        human_say=proto._last_human_say,
+                        human_say=raw_human_say_for_interaction,
                         action_sequence_complete=not proto._pending_cmds,
                         motor_recovery=watch_motor_recovery,
                         human_command=command_before_qualification,
@@ -3618,7 +3615,7 @@ def run_episode(  # noqa: C901
                             getattr(interaction_turn, "expected_watch_command", "")
                             or ""
                         ),
-                        human_say=proto._last_human_say,
+                        human_say=raw_human_say_for_interaction,
                         **flags,
                     )
                     update_recovery_observation_context(tick_accounting)
@@ -3674,6 +3671,7 @@ def run_episode(  # noqa: C901
             )
             if released_human_say:
                 proto._n["human_spoke"] = proto._n.get("human_spoke", 0) + 1
+                deferred_dt_s = 0.0
                 if audio_channel.enabled and audio_channel.config.human_tts:
                     human_utt = audio_channel.process_utterance(
                         released_human_say,
@@ -3684,17 +3682,19 @@ def run_episode(  # noqa: C901
                     if human_utt is not None and human_utt.asr_text is not None:
                         released_human_say = human_utt.delivered_text()
                         proto._last_human_say = released_human_say
-                    if (
-                        sim_clock.enabled
-                        and human_utt is not None
-                        and human_utt.duration_s > 0.0
-                    ):
-                        sim_clock.advance_for_human_speech(human_utt.duration_s)
-                        dlog.marker(
-                            "human_speech_time",
-                            text=f"{human_utt.duration_s:.2f}s",
-                            ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
-                        )
+                        if proto._transcript:
+                            proto._transcript[-1]["human_say"] = released_human_say
+                    if human_utt is not None and human_utt.duration_s > 0.0:
+                        deferred_dt_s = float(human_utt.duration_s)
+                raw_human_say_for_interaction = released_human_say
+                if (
+                    sim_clock.enabled
+                    and sim_clock.config.barge_in
+                    and sim_clock.has_in_flight
+                    and (released_human_say or deferred_dt_s > 0.0)
+                ):
+                    _apply_barge_in(tick, released_human_say)
+                _advance_human_speech(deferred_dt_s)
                 dlog.utterance(
                     "human",
                     released_human_say,
@@ -3708,7 +3708,7 @@ def run_episode(  # noqa: C901
                 interaction_turn,
                 cmd,
                 succeeded=not bad,
-                human_say=proto._last_human_say,
+                human_say=raw_human_say_for_interaction,
                 action_sequence_complete=not proto._pending_cmds,
                 motor_recovery=watch_motor_recovery,
                 observation=obs,

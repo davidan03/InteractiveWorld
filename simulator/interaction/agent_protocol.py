@@ -519,7 +519,7 @@ class IsaacAgentLoop:
         # assistant -- it cannot see their action, only the video and this. Without it, an "ask when
         # stuck" question ("what should I do?") never reaches the assistant.
         if audio_wav_b64:
-            content.append({"type": "audio_wav_b64", "audio_wav_b64": audio_wav_b64})
+            content.append({"type": "audio_wav_b64", "data": audio_wav_b64})
         if heard:
             prefix = (
                 "After the setup actions, the person says"

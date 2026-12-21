@@ -991,6 +991,27 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             self.assertEqual(agg["watch_tlm"], "1/2/1")
             self.assertEqual(agg["persona"], "speed_demon")
 
+    def test_interrupt_in_flight_handles_extra_whitespace(self) -> None:
+        clock = SimulationClock(LatencyConfig(mode="fixed", fixed_delay_s=1.0, barge_in=True))
+        clock.schedule_response(
+            tick=0,
+            a_out={"mode": "interrupt", "say": "Put   the cup down"},
+            measured_gen_s=1.0,
+            speech_duration_s=3.0,
+        )
+        clock.advance_for_action(30)  # sim_time_s = 2.5 -> frac = (2.5-1.0)/3.0 = 0.5
+        rec = clock.interrupt_in_flight(1, human_say="Wait!")
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["played_prefix"], "Put the")
+        self.assertEqual(rec["cut_off_remainder"], "cup down")
+
+    def test_latency_config_rejects_non_finite_values(self) -> None:
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                LatencyConfig(mode="fixed", fixed_delay_s=bad)
+            with self.subTest(bad_chunk=bad), self.assertRaises(ValueError):
+                LatencyConfig(mode="fixed", action_chunk_s=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

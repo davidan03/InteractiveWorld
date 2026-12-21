@@ -75,6 +75,14 @@ class AudioConfig:
             )
         if self.sample_rate <= 0:
             raise ValueError("sample_rate must be > 0")
+        for name in (
+            "words_per_second",
+            "base_overhead_s",
+            "kokoro_speed",
+            "human_kokoro_speed",
+        ):
+            if not math.isfinite(getattr(self, name)):
+                raise ValueError(f"{name} must be finite")
         if self.words_per_second <= 0.0:
             raise ValueError("words_per_second must be > 0")
         if self.base_overhead_s < 0.0:
@@ -349,7 +357,11 @@ class KokoroTTSAdapter(TTSAdapter):
         ]
         if not chunks:
             return EstimatedTTSAdapter(self.config).synthesize(cleaned, speaker=speaker)
-        wav = np.concatenate(chunks).astype(np.float32)
+        np_chunks = [
+            chunk.detach().cpu().numpy() if hasattr(chunk, "detach") else np.asarray(chunk)
+            for chunk in chunks
+        ]
+        wav = np.concatenate(np_chunks).astype(np.float32)
         sr = 24000
         pcm16 = np.clip(wav * 32767.0, -32768, 32767).astype(np.int16).tobytes()
         duration_s = len(wav) / float(sr)
@@ -695,7 +707,11 @@ class AudioChannel:
         return {
             "tts_mode": self.config.tts_mode,
             "tokenizer_mode": self.config.tokenizer_mode,
-            "sample_rate": self.config.sample_rate,
+            "sample_rate": (
+                int(self.records[0]["sample_rate"])
+                if self.records and "sample_rate" in self.records[0]
+                else self.config.sample_rate
+            ),
             "assistant_utterances": len(asst),
             "total_assistant_speech_s": round(total_asst_s, 3),
             "mean_assistant_speech_s": (

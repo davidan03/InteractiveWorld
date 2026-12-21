@@ -248,7 +248,7 @@ def _split_messages(messages: list[dict]) -> tuple[str, list[Any], str, list[str
             elif block.get("type") == "text":
                 texts.append(str(block.get("text") or ""))
             elif block.get("type") == "audio_wav_b64":
-                b64 = str(block.get("data") or "")
+                b64 = str(block.get("data") or block.get("audio_wav_b64") or "")
                 if b64:
                     audios_b64.append(b64)
     return system, images, "\n".join(text for text in texts if text), audios_b64

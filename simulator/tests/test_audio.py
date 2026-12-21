@@ -362,7 +362,7 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         user_content = msgs[0]["content"]
         audio_blocks = [b for b in user_content if b.get("type") == "audio_wav_b64"]
         self.assertEqual(len(audio_blocks), 1)
-        self.assertEqual(audio_blocks[0]["audio_wav_b64"], wav_b64)
+        self.assertEqual(audio_blocks[0]["data"], wav_b64)
 
         from simulator.interaction.assistant_backend import _openai_content, _gemini_parts
 
@@ -963,6 +963,298 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
             self.assertEqual(
                 mux_episode_av.main(["--arm-dir", tmp, "--dry-run"]), 0
             )
+
+    def test_audio_wire_key_roundtrip_and_audit_redaction(self) -> None:
+        from simulator.interaction.assistant_backend import _split_messages
+        from simulator.interaction.episode_loop import _prompt_for_audit
+
+        proto = _MockProto(max_ticks=2)
+        msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "audio_wav_b64", "data": "QUJDRA=="},
+                    {"type": "text", "text": "Latest segment."},
+                ],
+            }
+        ]
+        # Verify real AgentProtocol._assistant_messages emits "data" key
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+
+        fake_proto = object.__new__(IsaacAgentLoop)
+        fake_proto._humanize_task = lambda t: str(t)
+        fake_proto._frame_image = lambda f: f
+        fake_proto._interaction_family = ""
+        fake_proto._human_persona = None
+        fake_proto.max_ticks = 2
+        real_msgs = fake_proto._assistant_messages(
+            {"task": "demo"},
+            first=False,
+            frames=[],
+            heard="hi",
+            audio_wav_b64="QUJDRA==",
+        )
+        _, _, _, audios = _split_messages(real_msgs)
+        self.assertEqual(audios, ["QUJDRA=="])
+        audited = _prompt_for_audit(real_msgs)
+        audio_parts = [
+            p
+            for m in audited
+            for p in (m.get("content") or [])
+            if isinstance(p, dict) and p.get("type") == "audio_wav_b64"
+        ]
+        self.assertEqual(audio_parts, [{"type": "audio_wav_b64", "b64_len": 8}])
+        del proto, msgs
+
+    def test_barge_in_evaluated_at_speech_onset_before_advancing_clock(self) -> None:
+        from simulator.interaction.audio import AudioUtterance
+
+        class _SlowHumanTTS:
+            def synthesize(self, text: str, *, speaker: str):
+                if speaker == "assistant":
+                    return AudioUtterance(
+                        speaker="assistant",
+                        text=text,
+                        sample_rate=16000,
+                        duration_s=4.0,
+                        pcm_bytes=b"\x00\x00" * 160,
+                    )
+                return AudioUtterance(
+                    speaker="human",
+                    text=text,
+                    sample_rate=16000,
+                    duration_s=2.5,
+                    pcm_bytes=b"\x00\x00" * 160,
+                )
+
+        class _OnsetProto(_MockProto):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self._tick_idx = 0
+
+            def _assistant_messages(
+                self,
+                view: dict,
+                *,
+                first: bool,
+                frames: list,
+                heard: str,
+                audio_wav_b64: str = "",
+            ) -> list[dict]:
+                return [{"role": "user", "content": f"heard={heard}"}]
+
+            def _human_command(self, *args, **kwargs):
+                i = self._tick_idx
+                self._tick_idx += 1
+                self._last_human_scripted = False
+                if i == 0:
+                    self._last_human_say = "Hold on, wait!"
+                    return None
+                self._last_human_say = ""
+                return None
+
+        env = _MockEnv(frames_per_step=12)
+        proto = _OnsetProto(max_ticks=4)
+        # Tick 0: assistant starts 1s think + 4s TTS -> deliver_at_s=5.0
+        # Tick 1: sim_time_s=0.0 < 5.0; human speaks 2.5s -> onset barge-in MUST fire!
+        backend = _MockBackend(["$interrupt$Long advice one two three four five six.", "$done$"])
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=1.0,
+            tts_mode="estimated",
+            human_tts=True,
+            barge_in=True,
+            render_fps=12.0,
+        )
+        from simulator.interaction import audio as audio_mod
+
+        orig_tts = audio_mod.build_tts_adapter
+        audio_mod.build_tts_adapter = lambda cfg: _SlowHumanTTS()
+        try:
+            run_episode(
+                env,
+                proto,
+                backend,
+                _DummyLogger(),
+                args,
+                {"frames": ["init_0"], "held": [], "score": {"success": False}},
+            )
+        finally:
+            audio_mod.build_tts_adapter = orig_tts
+
+        lat = proto._sim_clock.summary()
+        self.assertEqual(lat["barge_in_count"], 1)
+        self.assertLess(lat["mean_barge_in_played_fraction"], 1.0)
+        self.assertGreaterEqual(lat["total_human_speech_time_s"], 2.5)
+
+    def test_deferred_speech_barges_in_and_preserves_raw_say_for_interaction(self) -> None:
+        import types
+        from simulator.interaction.audio import AudioUtterance
+
+        class _FixedTTS:
+            def synthesize(self, text: str, *, speaker: str):
+                return AudioUtterance(
+                    speaker=speaker,
+                    text=text,
+                    sample_rate=16000,
+                    duration_s=3.0 if speaker == "assistant" else 2.5,
+                    pcm_bytes=b"\x00\x00" * 160,
+                )
+
+        class _DeferredBargeSession:
+            answer_key: list = []
+
+            def __init__(self) -> None:
+                self.step_human_says: list[str] = []
+                self._done = False
+                self.spec = types.SimpleNamespace(family="GUIDE")
+                self.opening = types.SimpleNamespace(
+                    continuous_watch=False,
+                    actions=(),
+                    frame_policy="all",
+                    prelude_say="",
+                    handoff_say="",
+                    utterances=(),
+                )
+                self.successful_commands: list[str] = []
+                self.assistant_receives_opening_history = True
+                self.counters = {
+                    "watch_opening_matches": 0,
+                    "watch_opening_mismatches": 0,
+                    "watch_default_matches": 0,
+                    "watch_default_mismatches": 0,
+                    "watch_motor_recovery_actions": 0,
+                    "watch_overrides": 0,
+                    "watch_interventions": 0,
+                    "watch_planned_speech_emitted": 0,
+                }
+
+            def pin_opening_intervals(self) -> bool:
+                return False
+
+            def keep_opening_start_frame(self) -> bool:
+                return True
+
+            def keep_opening_frame(self, idx: int) -> bool:
+                return True
+
+            def opening_utterances_before(self, idx: int) -> tuple:
+                return ()
+
+            def assert_tick_budget(self, max_ticks: int) -> None:
+                return None
+
+            def score_baseline_ready(self) -> bool:
+                return False
+
+            def note_opening_history(self, obs: dict) -> None:
+                return None
+
+            def progress_line(self) -> str:
+                return ""
+
+            def first_handoff_say(self) -> str:
+                return ""
+
+            def assistant_observation(self, obs: dict, *, first: bool) -> dict:
+                return obs
+
+            def assistant_state(self, obs: dict) -> dict:
+                return {"goal_success": self._done, "waiting_for_assistant": not self._done}
+
+            def note_assistant_turn(self, **kwargs) -> None:
+                return None
+
+            def prepare_human_turn(self, assistant_say: str, pending_commands) -> object:
+                if pending_commands:
+                    source = "queued"
+                elif assistant_say:
+                    source = "assistant_new"
+                else:
+                    source = "idle"
+                return types.SimpleNamespace(
+                    source=source,
+                    preempt_queue=False,
+                    new_assistant_speech=assistant_say,
+                    receives_frames=False,
+                    expected_watch_command="",
+                    planned_speech="",
+                )
+
+            def human_observation(self, obs: dict, turn) -> dict:
+                return obs
+
+            def scripted_oracle_chunk(self):
+                if not self._done:
+                    return ("[Grab] <mug> (1)",), "Finished step."
+                return (), ""
+
+            def qualify_human_command(self, cmd: str):
+                return cmd, None
+
+            def note_step(self, turn, cmd: str, *, succeeded: bool, human_say: str = "", **kwargs) -> None:
+                self.step_human_says.append(human_say)
+                self._done = True
+
+            def note_model_idle(self, turn, human_say: str) -> None:
+                return None
+
+        class _DeferredProto(_MockProto):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self._interaction_human_policy = "scripted"
+                self._pending_human_say = ""
+                self._scripted_human_started = True
+
+            def _assistant_messages(
+                self,
+                view: dict,
+                *,
+                first: bool,
+                frames: list,
+                heard: str,
+                audio_wav_b64: str = "",
+            ) -> list[dict]:
+                return [{"role": "user", "content": f"heard={heard}"}]
+
+        env = _MockEnv(frames_per_step=12)
+        env._counters = {"motion_frames_last": 12}
+        env.capture_score_baseline = lambda: {"success": False}
+        session = _DeferredBargeSession()
+        proto = _DeferredProto(max_ticks=4)
+        proto._pending_cmds = ["[Grab] <mug> (1)"]
+        proto._pending_human_say = "Finished step."
+        # Tick 0: assistant starts 1.0s think + 3.0s TTS (deliver_at_s=4.0)
+        # Human executes 1.0s [Grab] <mug> (1) -> sim_time_s=1.0 < 4.0
+        # Deferred speech "Finished step." (2.5s) MUST barge in and pass raw text to note_step
+        backend = _MockBackend(["$interrupt$Check the stove carefully.", "$done$"])
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=1.0,
+            tts_mode="estimated",
+            human_tts=True,
+            barge_in=True,
+            render_fps=12.0,
+        )
+        from simulator.interaction import audio as audio_mod
+
+        orig_tts = audio_mod.build_tts_adapter
+        audio_mod.build_tts_adapter = lambda cfg: _FixedTTS()
+        try:
+            run_episode(
+                env,
+                proto,
+                backend,
+                _DummyLogger(),
+                args,
+                {"frames": ["init_0"], "held": [], "score": {"success": False}},
+                interaction=session,
+            )
+        finally:
+            audio_mod.build_tts_adapter = orig_tts
+
+        self.assertEqual(proto._sim_clock.summary()["barge_in_count"], 1)
+        self.assertEqual(session.step_human_says, ["Finished step."])
 
 
 if __name__ == "__main__":

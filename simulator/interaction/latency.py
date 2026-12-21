@@ -22,6 +22,7 @@ TTS speaking duration). When enabled (``mode`` in ``{"fixed", "measured"}``):
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -77,6 +78,18 @@ class LatencyConfig:
             raise ValueError(
                 f"invalid latency mode {self.mode!r}; expected one of {LATENCY_MODES}"
             )
+        for name in (
+            "fixed_delay_s",
+            "latency_scale",
+            "min_delay_s",
+            "max_delay_s",
+            "render_fps",
+            "min_action_duration_s",
+            "max_sim_time_s",
+            "action_chunk_s",
+        ):
+            if not math.isfinite(getattr(self, name)):
+                raise ValueError(f"{name} must be finite")
         if self.fixed_delay_s < 0.0:
             raise ValueError("fixed_delay_s must be >= 0")
         if self.latency_scale < 0.0:
@@ -367,7 +380,11 @@ class SimulationClock:
             else:
                 keep = max(1, int(len(words) * frac))
                 played_prefix = " ".join(words[:keep])
-        remainder = full_text[len(played_prefix) :].strip() if played_prefix else full_text
+        played_words = played_prefix.split()
+        all_words = full_text.split()
+        remainder = (
+            " ".join(all_words[len(played_words) :]) if played_words else full_text
+        )
         phase = "thinking" if frac <= 0.0 else "speaking"
         record = {
             "dispatched_at_tick": item.dispatched_at_tick,
