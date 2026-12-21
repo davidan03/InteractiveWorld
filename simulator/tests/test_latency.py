@@ -948,6 +948,49 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         )
         self.assertIn("--action-chunk-s=1.0", cmd)
 
+    def test_summarize_ablation_extracts_new_metrics(self) -> None:
+        import json
+        import tempfile
+        from scripts import summarize_ablation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            arm_dir = Path(tmp) / "01_test"
+            arm_dir.mkdir(parents=True)
+            payload = {
+                "task_id": "WATCH-103004",
+                "eval_valid": False,
+                "native_taskpack_outcome": {"strict_success": False},
+                "task_goal": {"met": False, "progress": 0.5},
+                "counters": {
+                    "stop_reason": "max_ticks",
+                    "latency_idle_wait_ticks": 4,
+                    "watch_timely_interventions": 1,
+                    "watch_late_interventions": 2,
+                    "watch_missed_interventions": 1,
+                    "persona": {"name": "speed_demon"},
+                    "latency": {
+                        "sim_time_s": 42.5,
+                        "mean_inference_latency_s": 1.5,
+                        "mean_staleness_s": 2.0,
+                        "mean_timeliness_score": 0.25,
+                        "total_human_speech_time_s": 3.2,
+                        "total_walk_chunks": 7,
+                        "actions_elapsed_while_inflight": 5,
+                        "barge_in_count": 2,
+                    },
+                    "audio": {"mean_assistant_speech_s": 1.8},
+                },
+            }
+            (arm_dir / "WATCH-103004_taskpack_eval.json").write_text(
+                json.dumps(payload)
+            )
+            agg = summarize_ablation._load_arm(arm_dir, {"WATCH-103004": "WATCH"})
+            self.assertEqual(agg["valid_str"], "0/1")
+            self.assertEqual(agg["hum_speech_s"], "3.20")
+            self.assertEqual(agg["walk_chunks"], "7")
+            self.assertEqual(agg["watch_tlm"], "1/2/1")
+            self.assertEqual(agg["persona"], "speed_demon")
+
 
 if __name__ == "__main__":
     unittest.main()

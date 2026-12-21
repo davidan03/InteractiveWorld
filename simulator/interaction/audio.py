@@ -26,6 +26,7 @@ import base64
 import io
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -630,12 +631,23 @@ class AudioChannel:
         *,
         tts: TTSAdapter | None = None,
         tokenizer: AudioTokenizerAdapter | None = None,
+        task_id: str = "",
     ) -> None:
         self.config: AudioConfig = config or AudioConfig()
         self.tts: TTSAdapter = tts or build_tts_adapter(self.config)
         self.tokenizer: AudioTokenizerAdapter = tokenizer or build_audio_tokenizer(
             self.config
         )
+        self.task_id: str = str(task_id or "")
+        self._written_counts: dict[tuple[int, str], int] = {}
+        self._save_dir: Path | None = None
+        if self.config.save_audio_dir:
+            base = Path(self.config.save_audio_dir)
+            safe_task_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.task_id).strip("_.")
+            if safe_task_id and base.name != safe_task_id:
+                self._save_dir = base / safe_task_id
+            else:
+                self._save_dir = base
         self.records: list[dict[str, Any]] = []
 
     @property
@@ -656,13 +668,23 @@ class AudioChannel:
             return None
         utt = self.tts.synthesize(text, speaker=speaker)
         utt = self.tokenizer.encode(utt)
-        if self.config.save_audio_dir and utt.pcm_bytes:
-            out_file = (
-                Path(self.config.save_audio_dir)
-                / f"tick{int(tick):04d}_{speaker}.wav"
+        wav_path_str = ""
+        if self._save_dir is not None and utt.pcm_bytes:
+            key = (int(tick), speaker)
+            n = self._written_counts.get(key, 0) + 1
+            self._written_counts[key] = n
+            filename = (
+                f"tick{int(tick):04d}_{speaker}.wav"
+                if n == 1
+                else f"tick{int(tick):04d}_{speaker}_{n}.wav"
             )
+            out_file = self._save_dir / filename
             utt.write_wav(out_file)
-        self.records.append({"tick": int(tick), **utt.summary_dict()})
+            wav_path_str = str(out_file)
+        record = {"tick": int(tick), **utt.summary_dict()}
+        if wav_path_str:
+            record["wav_path"] = wav_path_str
+        self.records.append(record)
         return utt
 
     def summary(self) -> dict[str, Any]:

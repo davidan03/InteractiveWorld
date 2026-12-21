@@ -119,16 +119,88 @@ def build_ffmpeg_command(
     return cmd
 
 
+def _find_eval_json(arm_dir: Path, task_id: str) -> Path | None:
+    for p in sorted(arm_dir.rglob("*_taskpack_eval.json")):
+        if task_id in p.name:
+            return p
+    for p in sorted(arm_dir.rglob("*_eval.json")):
+        if not p.name.endswith("_taskpack_eval.json") and task_id in p.name:
+            return p
+    return None
+
+
+def _discover_arm_jobs(arm_dir: Path) -> list[tuple[Path, Path, Path | None, Path]]:
+    videos_dir = arm_dir / "videos"
+    audio_root = arm_dir / "audio"
+    out_dir = arm_dir / "videos_av"
+    if not videos_dir.is_dir():
+        return []
+    mp4s = sorted(videos_dir.glob("*.mp4"))
+    jobs: list[tuple[Path, Path, Path | None, Path]] = []
+    for mp4 in mp4s:
+        stem = mp4.stem
+        task_audio_dir: Path | None = None
+        eval_json: Path | None = None
+        task_id = stem
+        if audio_root.is_dir():
+            exact = audio_root / stem
+            if exact.is_dir() and any(exact.glob("tick*.wav")):
+                task_audio_dir = exact
+            else:
+                for sub in sorted(p for p in audio_root.iterdir() if p.is_dir()):
+                    if sub.name in stem and any(sub.glob("tick*.wav")):
+                        task_audio_dir = sub
+                        task_id = sub.name
+                        break
+                if (
+                    task_audio_dir is None
+                    and len(mp4s) == 1
+                    and any(audio_root.glob("tick*.wav"))
+                ):
+                    task_audio_dir = audio_root
+        eval_json = _find_eval_json(arm_dir, task_id)
+        if task_audio_dir is None:
+            continue
+        jobs.append((mp4, task_audio_dir, eval_json, out_dir / f"{stem}_av.mp4"))
+    return jobs
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Overlay episode WAV clips onto an FPV MP4 video."
     )
-    parser.add_argument("--video", type=Path, required=True)
-    parser.add_argument("--audio-dir", type=Path, required=True)
+    parser.add_argument("--arm-dir", type=Path, default=None)
+    parser.add_argument("--video", type=Path, default=None)
+    parser.add_argument("--audio-dir", type=Path, default=None)
     parser.add_argument("--eval-json", type=Path, default=None)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+
+    if args.arm_dir is not None:
+        if any(x is not None for x in (args.video, args.audio_dir, args.output)):
+            parser.error("--arm-dir cannot be combined with --video/--audio-dir/--output")
+        jobs = _discover_arm_jobs(args.arm_dir)
+        if not jobs:
+            print(f"No muxable video+audio pairs found under {args.arm_dir}")
+            return 0
+        ffmpeg_bin = "ffmpeg" if args.dry_run else find_ffmpeg()
+        for video_in, audio_dir, eval_json, video_out in jobs:
+            clips = collect_timed_clips(audio_dir, eval_json)
+            if not clips:
+                print(f"Skipping {video_in.name}: no WAV clips in {audio_dir}")
+                continue
+            cmd = build_ffmpeg_command(video_in, clips, video_out, ffmpeg_bin=ffmpeg_bin)
+            if args.dry_run:
+                print(" ".join(cmd))
+            else:
+                video_out.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(cmd, check=True)
+                print(f"Muxed {len(clips)} clip(s) -> {video_out}")
+        return 0
+
+    if args.video is None or args.audio_dir is None or args.output is None:
+        parser.error("either --arm-dir or all of --video, --audio-dir, --output are required")
 
     clips = collect_timed_clips(args.audio_dir, args.eval_json)
     ffmpeg_bin = "ffmpeg" if args.dry_run else find_ffmpeg()

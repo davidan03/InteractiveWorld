@@ -2694,7 +2694,7 @@ def run_episode(  # noqa: C901
             human_kokoro_voice=human_persona.kokoro_voice,
             human_kokoro_speed=human_persona.kokoro_speed,
         )
-    audio_channel = AudioChannel(audio_cfg)
+    audio_channel = AudioChannel(audio_cfg, task_id=task_id)
     proto._audio_channel = audio_channel
     proto._last_assistant_audio = None
     proto._last_human_audio = None

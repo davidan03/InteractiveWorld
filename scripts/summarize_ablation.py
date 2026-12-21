@@ -77,19 +77,48 @@ def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] 
             )
     else:
         inflight_act = None
+    has_watch = any(
+        k in counters
+        for k in (
+            "watch_timely_interventions",
+            "watch_late_interventions",
+            "watch_missed_interventions",
+        )
+    )
+    raw_persona = counters.get("persona")
+    if isinstance(raw_persona, dict):
+        persona_name = str(raw_persona.get("name") or "")
+    elif raw_persona:
+        persona_name = str(raw_persona)
+    else:
+        persona_name = ""
+    hum_speech_s: float | None
+    if "total_human_speech_time_s" in lat:
+        hum_speech_s = float(lat["total_human_speech_time_s"])
+    elif "total_human_speech_s" in aud:
+        hum_speech_s = float(aud["total_human_speech_s"])
+    else:
+        hum_speech_s = None
     return {
         "task_id": task_id,
         "family": family_map.get(task_id, "Unknown"),
+        "eval_valid": bool(data.get("eval_valid", True)),
         "passed": passed,
         "mcr": mcr,
         "sim_s": float(lat["sim_time_s"]) if lat else None,
         "infer_s": float(lat.get("mean_inference_latency_s", 0.0)) if lat else None,
         "speech_s": float(aud.get("mean_assistant_speech_s", 0.0)) if aud else None,
+        "hum_speech_s": hum_speech_s,
         "stale_s": float(lat.get("mean_staleness_s", 0.0)) if lat else None,
         "timeliness": float(lat.get("mean_timeliness_score", 0.0)) if lat else None,
         "inflight_act": inflight_act,
+        "walk_chunks": int(lat.get("total_walk_chunks", 0)) if lat else None,
         "barge_ins": int(lat.get("barge_in_count", 0)) if lat else None,
         "idle_waits": int(counters.get("latency_idle_wait_ticks", 0)) if lat else None,
+        "watch_timely": int(counters.get("watch_timely_interventions", 0)) if has_watch else None,
+        "watch_late": int(counters.get("watch_late_interventions", 0)) if has_watch else None,
+        "watch_missed": int(counters.get("watch_missed_interventions", 0)) if has_watch else None,
+        "persona": persona_name,
         "stop_reason": str(counters.get("stop_reason") or ""),
     }
 
@@ -97,26 +126,41 @@ def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] 
 def _aggregate(label: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(tasks)
     passes = sum(1 for t in tasks if t["passed"])
+    valids = sum(1 for t in tasks if t["eval_valid"])
     mcr_vals = [t["mcr"] for t in tasks if t["mcr"] is not None]
     sim_vals = [t["sim_s"] for t in tasks if t["sim_s"] is not None]
     infer_vals = [t["infer_s"] for t in tasks if t["infer_s"] is not None]
     speech_vals = [t["speech_s"] for t in tasks if t["speech_s"] is not None]
+    hum_speech_vals = [t["hum_speech_s"] for t in tasks if t["hum_speech_s"] is not None]
     stale_vals = [t["stale_s"] for t in tasks if t["stale_s"] is not None]
     timely_vals = [t["timeliness"] for t in tasks if t["timeliness"] is not None]
+    watch_rows = [t for t in tasks if t["watch_timely"] is not None]
+    personas = sorted({t["persona"] for t in tasks if t["persona"]})
     has_lat = bool(infer_vals)
     return {
         "arm": label,
         "n": n,
+        "valid_str": f"{valids}/{n}" if n else "—",
         "pass_pct": f"{100.0 * passes / n:.1f}% ({passes}/{n})" if n else "—",
         "mcr_pct": _fmt_mean_std(mcr_vals, pct=True),
         "sim_s": _fmt_mean_std(sim_vals),
         "infer_s": _fmt_mean_std(infer_vals),
         "speech_s": _fmt_mean_std(speech_vals),
+        "hum_speech_s": _fmt_mean_std(hum_speech_vals),
         "stale_s": _fmt_mean_std(stale_vals),
         "timeliness": _fmt_mean_std(timely_vals),
         "inflight_act": str(sum(t["inflight_act"] or 0 for t in tasks)) if has_lat else "—",
+        "walk_chunks": str(sum(t["walk_chunks"] or 0 for t in tasks)) if has_lat else "—",
         "barge_ins": str(sum(t["barge_ins"] or 0 for t in tasks)) if has_lat else "—",
         "idle_waits": str(sum(t["idle_waits"] or 0 for t in tasks)) if has_lat else "—",
+        "watch_tlm": (
+            f"{sum(t['watch_timely'] or 0 for t in watch_rows)}/"
+            f"{sum(t['watch_late'] or 0 for t in watch_rows)}/"
+            f"{sum(t['watch_missed'] or 0 for t in watch_rows)}"
+            if watch_rows
+            else "—"
+        ),
+        "persona": ",".join(personas) if personas else "—",
     }
 
 
@@ -141,15 +185,16 @@ def _load_arm(arm_dir: Path, family_map: dict[str, str] | None = None) -> dict[s
 
 def format_markdown_table(rows: list[dict[str, Any]]) -> str:
     header = (
-        "| Arm | n | Pass | MCR | Sim (s) | Infer (s) | Speech (s) | Stale (s) | Timeliness | In-Flight Act | Barge-Ins | Idle Waits |\n"
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| Arm | n | Valid | Pass | MCR | Sim (s) | Infer (s) | Speech (s) | HumSp (s) | Stale (s) | Timeliness | In-Flight Act | Chunks | Barge-Ins | Idle Waits | WATCH T/L/M | Persona |\n"
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
     )
     lines = [header]
     for r in rows:
         lines.append(
-            f"| {r['arm']} | {r['n']} | {r['pass_pct']} | {r['mcr_pct']} | "
-            f"{r['sim_s']} | {r['infer_s']} | {r['speech_s']} | {r['stale_s']} | "
-            f"{r['timeliness']} | {r['inflight_act']} | {r['barge_ins']} | {r['idle_waits']} |"
+            f"| {r['arm']} | {r['n']} | {r['valid_str']} | {r['pass_pct']} | {r['mcr_pct']} | "
+            f"{r['sim_s']} | {r['infer_s']} | {r['speech_s']} | {r['hum_speech_s']} | {r['stale_s']} | "
+            f"{r['timeliness']} | {r['inflight_act']} | {r['walk_chunks']} | {r['barge_ins']} | "
+            f"{r['idle_waits']} | {r['watch_tlm']} | {r['persona']} |"
         )
     return "\n".join(lines)
 
@@ -194,12 +239,15 @@ def main(argv: list[str] | None = None) -> int:
                     if not t:
                         cells.append("—")
                     else:
-                        mark = "PASS" if t["passed"] else "FAIL"
-                        extra = (
-                            f" ({t['inflight_act']} act, {t['barge_ins']} bi)"
-                            if t["inflight_act"] is not None
-                            else ""
-                        )
+                        mark = "VOID" if not t["eval_valid"] else ("PASS" if t["passed"] else "FAIL")
+                        details: list[str] = []
+                        if t["inflight_act"] is not None:
+                            details.append(f"{t['inflight_act']} act, {t['barge_ins']} bi")
+                        if t["watch_timely"] is not None:
+                            details.append(
+                                f"T/L/M={t['watch_timely']}/{t['watch_late']}/{t['watch_missed']}"
+                            )
+                        extra = f" ({'; '.join(details)})" if details else ""
                         cells.append(f"{mark}{extra}")
                 print(f"| {tid} | {family_map.get(tid, 'Unknown')} | " + " | ".join(cells) + " |")
     return 0

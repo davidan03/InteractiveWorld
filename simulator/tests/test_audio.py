@@ -899,6 +899,71 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         self.assertTrue(proto.seen_audio_b64[1])
         self.assertEqual(proto._assistant_turn_trace[-1]["heard"], "ASR:All done here.")
 
+    def test_audio_channel_namespaces_task_id_and_avoids_same_tick_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AudioConfig(
+                tts_mode="estimated",
+                tokenizer_mode="passthrough",
+                human_tts=True,
+                save_audio_dir=tmp,
+            )
+            ch_a = AudioChannel(cfg, task_id="WATCH-103004")
+            ch_b = AudioChannel(cfg, task_id="WATCH-106002")
+            u1 = ch_a.process_utterance("First line.", speaker="assistant", tick=1)
+            u2 = ch_a.process_utterance("Second line.", speaker="assistant", tick=1)
+            u3 = ch_b.process_utterance("Other task.", speaker="assistant", tick=1)
+            self.assertIsNotNone(u1)
+            self.assertIsNotNone(u2)
+            self.assertIsNotNone(u3)
+            # Estimated TTS emits empty pcm_bytes; verify with real PCM via stub TTS
+            class _PcmTTS:
+                def synthesize(self, text: str, *, speaker: str):
+                    return AudioUtterance(
+                        text=text,
+                        speaker=speaker,
+                        pcm_bytes=b"\x00\x00" * 160,
+                        sample_rate=16000,
+                        duration_s=0.01,
+                    )
+            ch_pcm_a = AudioChannel(cfg, tts=_PcmTTS(), task_id="WATCH-103004")
+            ch_pcm_b = AudioChannel(cfg, tts=_PcmTTS(), task_id="WATCH-106002")
+            ch_pcm_a.process_utterance("One.", speaker="assistant", tick=3)
+            ch_pcm_a.process_utterance("Two.", speaker="assistant", tick=3)
+            ch_pcm_b.process_utterance("Three.", speaker="assistant", tick=3)
+            p1 = Path(tmp) / "WATCH-103004" / "tick0003_assistant.wav"
+            p2 = Path(tmp) / "WATCH-103004" / "tick0003_assistant_2.wav"
+            p3 = Path(tmp) / "WATCH-106002" / "tick0003_assistant.wav"
+            self.assertTrue(p1.is_file())
+            self.assertTrue(p2.is_file())
+            self.assertTrue(p3.is_file())
+            self.assertEqual(ch_pcm_a.records[1]["wav_path"], str(p2))
+
+            from scripts import mux_episode_av
+            import json
+
+            clips = mux_episode_av.collect_timed_clips(Path(tmp) / "WATCH-103004")
+            self.assertEqual(len(clips), 4)
+            self.assertEqual(
+                sorted(p.name for _, p in clips),
+                [
+                    "tick0001_assistant.wav",
+                    "tick0001_assistant_2.wav",
+                    "tick0003_assistant.wav",
+                    "tick0003_assistant_2.wav",
+                ],
+            )
+            videos = Path(tmp) / "videos"
+            audio = Path(tmp) / "audio" / "WATCH-103004"
+            videos.mkdir(parents=True)
+            audio.mkdir(parents=True)
+            (videos / "WATCH-103004.mp4").write_bytes(b"")
+            (audio / "tick0003_assistant.wav").write_bytes(b"")
+            eval_p = Path(tmp) / "WATCH-103004_taskpack_eval.json"
+            eval_p.write_text(json.dumps({"counters": {"latency_deliveries": []}}))
+            self.assertEqual(
+                mux_episode_av.main(["--arm-dir", tmp, "--dry-run"]), 0
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
