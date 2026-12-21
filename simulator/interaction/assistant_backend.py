@@ -59,7 +59,7 @@ _MAX_PROVIDER_RESPONSE_BYTES = 4 * 1024 * 1024
 _MAX_API_KEY_BYTES = 8 * 1024
 _MAX_URL_CHARS = 8 * 1024
 _PROVIDERS = ("http-json", "openai-compatible", "anthropic", "gemini")
-_OPENAI_FIXED_TEMP_RE = re.compile(r"^(?:o[134]|gpt-[56])(?:$|[.-])", re.IGNORECASE)
+_OPENAI_FIXED_TEMP_RE = re.compile(r"^(?:o\d+|gpt-[56])(?:$|[.-])", re.IGNORECASE)
 _T = TypeVar("_T")
 _LOG: logging.Logger = logging.getLogger(__name__)
 

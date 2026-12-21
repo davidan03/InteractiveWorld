@@ -2765,6 +2765,7 @@ def run_episode(  # noqa: C901
             break
         recovery_budget.begin_turn()
         proto._n["ticks"] = tick + 1
+        proto._n["semantic_ticks"] = recovery_budget.semantic_ticks
         dlog.set_tick(tick)
         if (
             interaction is not None
@@ -3112,6 +3113,7 @@ def run_episode(  # noqa: C901
                 if active_walk_trace is not None:
                     active_walk_trace["result"] = "preempted"
                 dlog.marker("walk_preempted", text=active_walk_cmd, ref=f"tick={tick}")
+                proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
                 preempted_walk_cmd = active_walk_cmd
                 active_walk_cmd = None
                 active_walk_turn = None
@@ -3374,6 +3376,7 @@ def run_episode(  # noqa: C901
                 recovery_budget.semantic_ticks = max(
                     0, recovery_budget.semantic_ticks - 1
                 )
+                proto._n["semantic_ticks"] = recovery_budget.semantic_ticks
                 proto._n["latency_idle_wait_ticks"] = (
                     proto._n.get("latency_idle_wait_ticks", 0) + 1
                 )
@@ -3676,6 +3679,7 @@ def run_episode(  # noqa: C901
             recovery_budget.semantic_ticks = max(
                 0, recovery_budget.semantic_ticks - 1
             )
+            proto._n["semantic_ticks"] = recovery_budget.semantic_ticks
             proto._n["walk_chunks_emitted"] = (
                 proto._n.get("walk_chunks_emitted", 0) + 1
             )
@@ -4136,6 +4140,8 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
         "assistant_backend_stats": bstats,
         "stop_reason": proto._stop_reason,
         "latency_idle_wait_ticks": int(n.get("latency_idle_wait_ticks", 0)),
+        "walk_chunks_emitted": int(n.get("walk_chunks_emitted", 0)),
+        "walk_preempted": int(n.get("walk_preempted", 0)),
         **(
             {"latency": proto._sim_clock.summary()}
             if getattr(proto, "_sim_clock", None) is not None
@@ -4210,6 +4216,7 @@ def _open_or_switch(env: Any, scene: str, args: argparse.Namespace) -> tuple[Any
             render_obs=True,
             active_gpu=int(args.active_gpu),
             action_chunk_s=float(getattr(args, "action_chunk_s", 0.0) or 0.0),
+            render_fps=float(getattr(args, "render_fps", 12.0) or 12.0),
         )
         return env, env.open()
     return env, env.switch_scene(scene, int(args.seed))

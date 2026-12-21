@@ -116,6 +116,10 @@ def serialize_observation(obs: dict, *, profile: str = "debug") -> dict:
     if obs.get("vischeck") is not None:
         # OBSERVE-ONLY visibility measurement (IsaacEnv.observe documents the shape). Already JSON-safe.
         out["vischeck"] = obs["vischeck"]
+    if "walk_in_progress" in obs:
+        out["walk_in_progress"] = bool(obs["walk_in_progress"])
+    if "walk_progress" in obs:
+        out["walk_progress"] = obs["walk_progress"]
     return out
 
 

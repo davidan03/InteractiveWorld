@@ -109,10 +109,12 @@ def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] 
         "infer_s": float(lat.get("mean_inference_latency_s", 0.0)) if lat else None,
         "speech_s": float(aud.get("mean_assistant_speech_s", 0.0)) if aud else None,
         "hum_speech_s": hum_speech_s,
+        "asr_wer": float(aud["mean_asr_wer"]) if "mean_asr_wer" in aud else None,
         "stale_s": float(lat.get("mean_staleness_s", 0.0)) if lat else None,
         "timeliness": float(lat.get("mean_timeliness_score", 0.0)) if lat else None,
         "inflight_act": inflight_act,
-        "walk_chunks": int(lat.get("total_walk_chunks", 0)) if lat else None,
+        "walk_chunks": int(counters.get("walk_chunks_emitted", lat.get("total_walk_chunks", 0))) if (lat or "walk_chunks_emitted" in counters) else None,
+        "walk_preempted": int(counters.get("walk_preempted", 0)) if (lat or "walk_preempted" in counters) else None,
         "barge_ins": int(lat.get("barge_in_count", 0)) if lat else None,
         "idle_waits": int(counters.get("latency_idle_wait_ticks", 0)) if lat else None,
         "watch_timely": int(counters.get("watch_timely_interventions", 0)) if has_watch else None,
@@ -132,11 +134,14 @@ def _aggregate(label: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
     infer_vals = [t["infer_s"] for t in tasks if t["infer_s"] is not None]
     speech_vals = [t["speech_s"] for t in tasks if t["speech_s"] is not None]
     hum_speech_vals = [t["hum_speech_s"] for t in tasks if t["hum_speech_s"] is not None]
+    wer_vals = [t["asr_wer"] for t in tasks if t["asr_wer"] is not None]
     stale_vals = [t["stale_s"] for t in tasks if t["stale_s"] is not None]
     timely_vals = [t["timeliness"] for t in tasks if t["timeliness"] is not None]
     watch_rows = [t for t in tasks if t["watch_timely"] is not None]
     personas = sorted({t["persona"] for t in tasks if t["persona"]})
     has_lat = bool(infer_vals)
+    has_chunks = any(t["walk_chunks"] is not None for t in tasks)
+    has_preempt = any(t["walk_preempted"] is not None for t in tasks)
     return {
         "arm": label,
         "n": n,
@@ -147,10 +152,12 @@ def _aggregate(label: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
         "infer_s": _fmt_mean_std(infer_vals),
         "speech_s": _fmt_mean_std(speech_vals),
         "hum_speech_s": _fmt_mean_std(hum_speech_vals),
+        "asr_wer": _fmt_mean_std(wer_vals, pct=True),
         "stale_s": _fmt_mean_std(stale_vals),
         "timeliness": _fmt_mean_std(timely_vals),
         "inflight_act": str(sum(t["inflight_act"] or 0 for t in tasks)) if has_lat else "—",
-        "walk_chunks": str(sum(t["walk_chunks"] or 0 for t in tasks)) if has_lat else "—",
+        "walk_chunks": str(sum(t["walk_chunks"] or 0 for t in tasks)) if has_chunks else "—",
+        "walk_preempted": str(sum(t["walk_preempted"] or 0 for t in tasks)) if has_preempt else "—",
         "barge_ins": str(sum(t["barge_ins"] or 0 for t in tasks)) if has_lat else "—",
         "idle_waits": str(sum(t["idle_waits"] or 0 for t in tasks)) if has_lat else "—",
         "watch_tlm": (
@@ -185,15 +192,15 @@ def _load_arm(arm_dir: Path, family_map: dict[str, str] | None = None) -> dict[s
 
 def format_markdown_table(rows: list[dict[str, Any]]) -> str:
     header = (
-        "| Arm | n | Valid | Pass | MCR | Sim (s) | Infer (s) | Speech (s) | HumSp (s) | Stale (s) | Timeliness | In-Flight Act | Chunks | Barge-Ins | Idle Waits | WATCH T/L/M | Persona |\n"
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
+        "| Arm | n | Valid | Pass | MCR | Sim (s) | Infer (s) | Speech (s) | HumSp (s) | ASR WER | Stale (s) | Timeliness | In-Flight Act | Chunks | Preempt | Barge-Ins | Idle Waits | WATCH T/L/M | Persona |\n"
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
     )
     lines = [header]
     for r in rows:
         lines.append(
             f"| {r['arm']} | {r['n']} | {r['valid_str']} | {r['pass_pct']} | {r['mcr_pct']} | "
-            f"{r['sim_s']} | {r['infer_s']} | {r['speech_s']} | {r['hum_speech_s']} | {r['stale_s']} | "
-            f"{r['timeliness']} | {r['inflight_act']} | {r['walk_chunks']} | {r['barge_ins']} | "
+            f"{r['sim_s']} | {r['infer_s']} | {r['speech_s']} | {r['hum_speech_s']} | {r['asr_wer']} | {r['stale_s']} | "
+            f"{r['timeliness']} | {r['inflight_act']} | {r['walk_chunks']} | {r['walk_preempted']} | {r['barge_ins']} | "
             f"{r['idle_waits']} | {r['watch_tlm']} | {r['persona']} |"
         )
     return "\n".join(lines)

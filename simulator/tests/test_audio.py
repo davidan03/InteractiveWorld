@@ -1256,6 +1256,83 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         self.assertEqual(proto._sim_clock.summary()["barge_in_count"], 1)
         self.assertEqual(session.step_human_says, ["Finished step."])
 
+    def test_wer_asr_slice_and_model_cache_reuse(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import sys
+        import types
+        from simulator.interaction import audio as audio_mod
+
+        self.assertEqual(
+            audio_mod.compute_word_error_rate("Put the mug down.", "put the mug down"),
+            0.0,
+        )
+        self.assertAlmostEqual(
+            audio_mod.compute_word_error_rate("Put the mug down", "Put the cup down"),
+            0.25,
+            places=4,
+        )
+        self.assertEqual(audio_mod.compute_word_error_rate("", "hello"), 1.0)
+        self.assertEqual(audio_mod.compute_word_error_rate("", ""), 0.0)
+
+        utt = AudioUtterance(
+            speaker="assistant",
+            text="Put the mug down now",
+            asr_text="Put the cup down now",
+            sample_rate=16000,
+            duration_s=2.0,
+            pcm_bytes=b"\x00\x00" * 160,
+        )
+        sliced = utt.slice_by_fraction(0.5)
+        self.assertEqual(sliced.asr_text, "Put the")
+
+        cfg = AudioConfig(tts_mode="estimated", tokenizer_mode="passthrough")
+        ch = AudioChannel(cfg)
+        ch.records.append(
+            {
+                "tick": 0,
+                "speaker": "assistant",
+                "text": "Stop the stove",
+                "asr_text": "Stop the stove",
+                "duration_s": 1.0,
+                "sample_rate": 24000,
+                "n_samples": 24000,
+                "n_tokens": 0,
+                "wav_path": "",
+            }
+        )
+        summary = ch.summary()
+        self.assertEqual(summary["sample_rate"], 24000)
+        self.assertEqual(summary["mean_asr_wer"], 0.0)
+
+        audio_mod._KOKORO_PIPELINE_CACHE.clear()
+        audio_mod._WHISPER_MODEL_CACHE.clear()
+        fake_kokoro = types.ModuleType("kokoro")
+        k_ctor = MagicMock(return_value="PIPE")
+        fake_kokoro.KPipeline = k_ctor
+        fake_fw = types.ModuleType("faster_whisper")
+        w_ctor = MagicMock(return_value="WHISP")
+        fake_fw.WhisperModel = w_ctor
+        with patch.dict(
+            sys.modules, {"kokoro": fake_kokoro, "faster_whisper": fake_fw}
+        ):
+            a1 = audio_mod.KokoroTTSAdapter(AudioConfig(tts_mode="kokoro"))
+            a2 = audio_mod.KokoroTTSAdapter(AudioConfig(tts_mode="kokoro"))
+            self.assertEqual(a1._ensure_pipeline(), "PIPE")
+            self.assertEqual(a2._ensure_pipeline(), "PIPE")
+            self.assertEqual(k_ctor.call_count, 1)
+
+            w1 = audio_mod.WhisperTokenizerAdapter(
+                AudioConfig(tts_mode="estimated", tokenizer_mode="whisper")
+            )
+            w2 = audio_mod.WhisperTokenizerAdapter(
+                AudioConfig(tts_mode="estimated", tokenizer_mode="whisper")
+            )
+            self.assertEqual(w1._ensure_model(), "WHISP")
+            self.assertEqual(w2._ensure_model(), "WHISP")
+            self.assertEqual(w_ctor.call_count, 1)
+        audio_mod._KOKORO_PIPELINE_CACHE.clear()
+        audio_mod._WHISPER_MODEL_CACHE.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

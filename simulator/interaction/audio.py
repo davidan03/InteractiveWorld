@@ -184,6 +184,14 @@ class AudioUtterance:
             sliced_tokens = [
                 cb[: int(round(len(cb) * frac))] for cb in self.audio_tokens
             ]
+        sliced_asr = None
+        if self.asr_text is not None:
+            asr_words = self.asr_text.split()
+            if frac <= 0.0 or not asr_words:
+                sliced_asr = ""
+            else:
+                keep_asr = max(1, int(math.floor(len(asr_words) * frac)))
+                sliced_asr = " ".join(asr_words[:keep_asr])
         return AudioUtterance(
             speaker=self.speaker,
             text=prefix_text,
@@ -192,7 +200,7 @@ class AudioUtterance:
             pcm_bytes=sliced_pcm,
             wav_path="",
             audio_tokens=sliced_tokens,
-            asr_text=None,
+            asr_text=sliced_asr,
             metadata={
                 **self.metadata,
                 "truncated_fraction": round(frac, 4),
@@ -257,6 +265,28 @@ def _read_wav_pcm(path: Path) -> tuple[bytes, int, float]:
             raw = struct.pack(f"<{len(mono)}h", *mono)
     duration_s = n_frames / float(sr) if sr > 0 else 0.0
     return raw, sr, duration_s
+
+
+_KOKORO_PIPELINE_CACHE: dict[tuple[str, str], Any] = {}
+_WHISPER_MODEL_CACHE: dict[tuple[str, str, bool], Any] = {}
+
+
+def compute_word_error_rate(reference: str, hypothesis: str) -> float:
+    """Compute token-level word error rate (WER) on lowercased alphanumeric words."""
+    ref_words = re.findall(r"[a-z0-9']+", (reference or "").lower())
+    hyp_words = re.findall(r"[a-z0-9']+", (hypothesis or "").lower())
+    if not ref_words:
+        return 0.0 if not hyp_words else 1.0
+    m, n = len(ref_words), len(hyp_words)
+    prev = list(range(n + 1))
+    for i in range(1, m + 1):
+        curr = [i] + [0] * n
+        rw = ref_words[i - 1]
+        for j in range(1, n + 1):
+            cost = 0 if rw == hyp_words[j - 1] else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev = curr
+    return prev[n] / float(m)
 
 
 class TTSAdapter:
@@ -328,9 +358,14 @@ class KokoroTTSAdapter(TTSAdapter):
                     "Kokoro TTS requires the 'kokoro' package (pip install kokoro soundfile)"
                 ) from exc
             kwargs: dict[str, Any] = {"lang_code": "a"}
+            device = ""
             if "device" in inspect.signature(KPipeline.__init__).parameters:
                 kwargs["device"] = "cpu"
-            self._pipeline = KPipeline(**kwargs)
+                device = "cpu"
+            cache_key = ("a", device)
+            if cache_key not in _KOKORO_PIPELINE_CACHE:
+                _KOKORO_PIPELINE_CACHE[cache_key] = KPipeline(**kwargs)
+            self._pipeline = _KOKORO_PIPELINE_CACHE[cache_key]
         return self._pipeline
 
     def synthesize(self, text: str, speaker: str = "assistant") -> AudioUtterance:
@@ -584,14 +619,20 @@ class WhisperTokenizerAdapter(AudioTokenizerAdapter):
                 os.environ.get("HF_HOME", "/mmfs1/gscratch/krishna/dan29/hf"),
                 "faster-whisper",
             )
+            local_only = os.environ.get("HF_HUB_OFFLINE") == "1"
             kwargs: dict[str, Any] = {
                 "device": "cpu",
                 "compute_type": "int8",
                 "download_root": download_root,
             }
             if "local_files_only" in inspect.signature(WhisperModel.__init__).parameters:
-                kwargs["local_files_only"] = os.environ.get("HF_HUB_OFFLINE") == "1"
-            self._model = WhisperModel(self.config.whisper_model, **kwargs)
+                kwargs["local_files_only"] = local_only
+            cache_key = (self.config.whisper_model, download_root, local_only)
+            if cache_key not in _WHISPER_MODEL_CACHE:
+                _WHISPER_MODEL_CACHE[cache_key] = WhisperModel(
+                    self.config.whisper_model, **kwargs
+                )
+            self._model = _WHISPER_MODEL_CACHE[cache_key]
         return self._model
 
     def encode(self, utterance: AudioUtterance) -> AudioUtterance:
@@ -704,7 +745,12 @@ class AudioChannel:
         hum = [r for r in self.records if r["speaker"] == "human"]
         total_asst_s = sum(r["duration_s"] for r in asst)
         total_hum_s = sum(r["duration_s"] for r in hum)
-        return {
+        wer_vals = [
+            compute_word_error_rate(str(r.get("text") or ""), str(r["asr_text"]))
+            for r in self.records
+            if r.get("asr_text") is not None
+        ]
+        out: dict[str, Any] = {
             "tts_mode": self.config.tts_mode,
             "tokenizer_mode": self.config.tokenizer_mode,
             "sample_rate": (
@@ -720,3 +766,6 @@ class AudioChannel:
             "human_utterances": len(hum),
             "total_human_speech_s": round(total_hum_s, 3),
         }
+        if wer_vals:
+            out["mean_asr_wer"] = round(sum(wer_vals) / len(wer_vals), 4)
+        return out

@@ -901,7 +901,12 @@ class IsaacAgentLoop:
                 )
                 or 0
             )
-            ticks_used = int(getattr(self, "_n", {}).get("ticks", 0) or 0)
+            ticks_used = int(
+                getattr(self, "_n", {}).get(
+                    "semantic_ticks", getattr(self, "_n", {}).get("ticks", 0)
+                )
+                or 0
+            )
             if tick_budget > 0:
                 remaining_opportunities = max(0, tick_budget - ticks_used + 1)
                 watch_response_budget = self._watch_response_budget_block(
@@ -1714,13 +1719,13 @@ class IsaacAgentLoop:
                         self._n["human_http_retries"] = (
                             self._n.get("human_http_retries", 0) + provider_attempts - 1
                         )
-                    if output.get("ok"):
-                        return output
-                    nonretryable = bool(output.get("provider_truncated"))
-                    if nonretryable:
+                    if isinstance(output, Mapping) and output.get("provider_truncated"):
                         self._n["human_provider_truncated"] = (
                             self._n.get("human_provider_truncated", 0) + 1
                         )
+                    if output.get("ok"):
+                        return output
+                    nonretryable = bool(output.get("provider_truncated"))
                 error_text = (
                     str(output.get("error"))
                     if isinstance(output, Mapping)
@@ -1858,7 +1863,8 @@ class IsaacAgentLoop:
             command_before_repair, cmd, internal_held
         )
         episode_ticks = getattr(self, "_episode_max_ticks", self.max_ticks)
-        _room = max(0, episode_ticks - self._n["ticks"])
+        ticks_used = int(self._n.get("semantic_ticks", self._n.get("ticks", 0)) or 0)
+        _room = max(0, episode_ticks - ticks_used)
         self._pending_cmds = cmds[1 : 1 + _room]
         deferred_say = ""
         if interaction_family and cmd and self._last_human_say:
@@ -2112,7 +2118,7 @@ class IsaacAgentLoop:
         _merge_carried_say: speech the assistant spent a turn on must not vanish because of transport.
         """
         say = (say or "").strip()
-        if say:
+        if say and not say.startswith("[Assistant is currently speaking"):
             self._carry_say.insert(0, say)
 
     @staticmethod

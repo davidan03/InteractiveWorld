@@ -276,6 +276,7 @@ class IsaacEnv:
         goal_override: list | None = None,
         strict_acceptance: bool = False,
         action_chunk_s: float = 0.0,
+        render_fps: float = 12.0,
     ) -> None:
         self.scene = scene
         self.builder_spec_digest: str | None = None
@@ -285,6 +286,7 @@ class IsaacEnv:
             active_gpu
         )  # sim-server pool pins each server to its own GPU (RL topology)
         self.action_chunk_s = max(0.0, float(action_chunk_s))
+        self.render_fps = max(1e-3, float(render_fps))
         self._active_walk: _ActiveWalkCursor | None = None
         # render_obs: attach a per-observation egocentric FPV frame (pixels). Off by default (the symbolic
         # smokes/determinism test stay cheap -- no RTX warmup); the RL sim-server turns it ON. A multimodal
@@ -1327,7 +1329,7 @@ class IsaacEnv:
             next_command = (trace_event or {}).get("_runtime_next_command")
             where0 = self._actor_xy()
             chunk_frames = (
-                max(1, int(round(self.action_chunk_s * 12.0)))
+                max(1, int(round(self.action_chunk_s * self.render_fps)))
                 if self.action_chunk_s > 0.0 and not phase_requests
                 else 0
             )
@@ -1622,7 +1624,7 @@ class IsaacEnv:
         cursor = self._active_walk
         if cursor is None:
             raise RuntimeError("_emit_walk_chunk called with no active walk")
-        chunk_frames = max(1, int(round(self.action_chunk_s * 12.0)))
+        chunk_frames = max(1, int(round(self.action_chunk_s * self.render_fps)))
         lo = cursor.cursor
         hi = min(len(cursor.frames), lo + chunk_frames)
         chunk = cursor.frames[lo:hi]

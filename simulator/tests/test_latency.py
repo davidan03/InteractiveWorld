@@ -1201,6 +1201,72 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertTrue(restored["human_tts"])
         self.assertEqual(restored["human_persona"], "speed_demon")
 
+    def test_semantic_ticks_queue_room_and_max_sim_time_exact_delivery(self) -> None:
+        clock = SimulationClock(
+            LatencyConfig(mode="fixed", fixed_delay_s=2.0, max_sim_time_s=2.0)
+        )
+        clock.schedule_response(
+            tick=0,
+            a_out={"mode": "interrupt", "say": "Stop!"},
+            measured_gen_s=2.0,
+        )
+        clock.advance_for_idle_wait()
+        self.assertTrue(clock.budget_exceeded())
+        self.assertTrue(clock.is_delivery_ready())
+
+    def test_non_taskpack_partial_say_not_requeued_on_http_fail(self) -> None:
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+
+        proto = object.__new__(IsaacAgentLoop)
+        proto._carry_say = []
+        proto._requeue_say('[Assistant is currently speaking: "Walk over..."]')
+        self.assertEqual(proto._carry_say, [])
+        proto._requeue_say("Put the cup on the table.")
+        self.assertEqual(proto._carry_say, ["Put the cup on the table."])
+
+    def test_summarize_ablation_includes_preempt_and_asr_wer(self) -> None:
+        import json
+        import tempfile
+        from scripts import summarize_ablation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            arm_dir = Path(tmp) / "01_test"
+            arm_dir.mkdir(parents=True)
+            payload = {
+                "task_id": "WATCH-103004",
+                "eval_valid": True,
+                "native_taskpack_outcome": {"strict_success": True},
+                "counters": {
+                    "walk_chunks_emitted": 4,
+                    "walk_preempted": 2,
+                    "latency": {"sim_time_s": 10.0, "mean_inference_latency_s": 1.0},
+                    "audio": {"mean_assistant_speech_s": 1.5, "mean_asr_wer": 0.125},
+                },
+            }
+            (arm_dir / "WATCH-103004_taskpack_eval.json").write_text(json.dumps(payload))
+            agg = summarize_ablation._load_arm(arm_dir, {"WATCH-103004": "WATCH"})
+            self.assertEqual(agg["walk_chunks"], "4")
+            self.assertEqual(agg["walk_preempted"], "2")
+            self.assertEqual(agg["asr_wer"], "12.5%")
+
+    def test_server_serialize_observation_whitelists_walk_fields(self) -> None:
+        from simulator.transport.isaac_sim_server import serialize_observation
+
+        base_obs = {"held": [], "objects": []}
+        out_base = serialize_observation(base_obs, profile="agent")
+        self.assertNotIn("walk_in_progress", out_base)
+        self.assertNotIn("walk_progress", out_base)
+
+        walk_obs = {
+            "held": [],
+            "objects": [],
+            "walk_in_progress": True,
+            "walk_progress": {"emitted": 12, "total": 36},
+        }
+        out_walk = serialize_observation(walk_obs, profile="agent")
+        self.assertTrue(out_walk["walk_in_progress"])
+        self.assertEqual(out_walk["walk_progress"], {"emitted": 12, "total": 36})
+
 
 if __name__ == "__main__":
     unittest.main()
