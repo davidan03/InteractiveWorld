@@ -1722,6 +1722,27 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertEqual(summary["deliveries_count"], 1)
         self.assertEqual(summary["spoken_deliveries_count"], 0)
 
+    def test_errordetection_uses_urgent_window(self) -> None:
+        clk = SimulationClock(
+            LatencyConfig(
+                mode="fixed",
+                fixed_delay_s=2.0,
+                urgent_window_s=(0.5, 2.0),
+                reply_window_s=(1.0, 5.0),
+            )
+        )
+        clk.schedule_response(
+            tick=0,
+            a_out={"mode": "errordetection", "say": "Stop!", "done": False},
+            measured_gen_s=0.0,
+        )
+        clk.advance_for_idle_wait()
+        popped = clk.pop_ready_response(1)
+        self.assertIsNotNone(popped)
+        _, rec = popped
+        # At staleness=2.0s, urgent_window (0.5, 2.0) -> 0.0 (whereas reply_window would give 75.0)
+        self.assertEqual(rec["timeliness_score"], 0.0)
+
     def test_awaiting_reply_silence_does_not_deadlock(self) -> None:
         class _QuestionProto(_MockProto):
             def __init__(self) -> None:

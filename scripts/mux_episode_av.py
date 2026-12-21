@@ -228,6 +228,7 @@ def collect_timed_clip_specs(
     """Build non-overlapping, frame-synced ``ClipSpec`` entries for episode WAVs."""
     deliveries_by_tick: dict[int, float] = {}
     barge_in_by_dispatch_tick: dict[int, float] = {}
+    barge_in_start_by_dispatch_tick: dict[int, float] = {}
     if eval_json is not None and eval_json.is_file():
         data: dict[str, Any] = json.loads(eval_json.read_text(encoding="utf-8"))
         for turn in data.get("assistant_turns") or []:
@@ -251,6 +252,10 @@ def collect_timed_clip_specs(
                 barge_in_by_dispatch_tick[tick] = float(
                     row.get("played_fraction", 0.0) or 0.0
                 )
+                if "dispatched_at_s" in row:
+                    barge_in_start_by_dispatch_tick[tick] = float(
+                        row.get("dispatched_at_s", 0.0)
+                    ) + float(row.get("inference_latency_s", 0.0))
 
     tick_to_video_t, _ = _tick_to_video_time_map(io_index, video_fps)
     dlg = _load_dialogue_deliveries(dialogue_json)
@@ -342,25 +347,31 @@ def collect_timed_clip_specs(
         if tick_to_video_t:
             ref_tick = delivered_tick if delivered_tick is not None else wav_tick
             mapped_t = _interpolate_video_time(ref_tick, tick_to_video_t)
-        if mapped_t is None and wav_tick in deliveries_by_tick:
-            mapped_t = deliveries_by_tick[wav_tick]
+        if mapped_t is None and speaker == "assistant":
+            if wav_tick in deliveries_by_tick:
+                mapped_t = deliveries_by_tick[wav_tick]
+            elif wav_tick in barge_in_start_by_dispatch_tick:
+                mapped_t = barge_in_start_by_dispatch_tick[wav_tick]
         matched.append(
             (mapped_t, wav_tick, speaker, wav, dur_s, trim_s, is_barged, idx_wav)
         )
 
     # Sort timed clips chronologically before overlap clamping so async delayed
-    # assistant turns do not push earlier human utterances out of order.
-    timed = [m for m in matched if m[0] is not None]
-    untimed = [m for m in matched if m[0] is None]
-    timed.sort(
-        key=lambda m: (
-            float(m[0] or 0.0),
-            0 if m[2] == "assistant" else 1,
-            m[1],
-            m[7],
+    # assistant turns do not push earlier human utterances out of order. When
+    # some clips have no mapped timestamp (e.g. no io_index), preserve tick order
+    # so untimed human clips are not pushed to the end of the episode.
+    if matched and all(m[0] is not None for m in matched):
+        ordered = sorted(
+            matched,
+            key=lambda m: (
+                float(m[0] or 0.0),
+                0 if m[2] == "assistant" else 1,
+                m[1],
+                m[7],
+            ),
         )
-    )
-    ordered = timed + untimed
+    else:
+        ordered = matched
 
     specs: list[ClipSpec] = []
     fallback_t = 0.0

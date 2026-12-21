@@ -152,10 +152,14 @@ def _extract_tokens(usage: Mapping[str, object] | None) -> tuple[int, int, int, 
     if not isinstance(usage, Mapping):
         return (0, 0, 0, 0)
     out_tok = _safe_int(
-        usage.get("completion_tokens")
-        or usage.get("output_tokens")
-        or usage.get("candidatesTokenCount")
+        usage.get("completion_tokens") or usage.get("output_tokens")
     )
+    if out_tok == 0 and (
+        "candidatesTokenCount" in usage or "thoughtsTokenCount" in usage
+    ):
+        out_tok = _safe_int(usage.get("candidatesTokenCount")) + _safe_int(
+            usage.get("thoughtsTokenCount")
+        )
     # Anthropic reports uncached `input_tokens` separately from additive
     # `cache_read_input_tokens` and `cache_creation_input_tokens`.
     if (

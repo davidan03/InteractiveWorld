@@ -237,6 +237,15 @@ class ApiBudgetTest(unittest.TestCase):
         self.assertAlmostEqual(cost, 0.01485, places=6)
         self.assertEqual(bud.pricing_for_model("google/gemini-2.5-flash"), (0.15, 0.0375, 0.60))
 
+        # Gemini 2.5 thoughtsTokenCount must be included in output tokens
+        g_cost, g_in, g_out = bud.estimate_usage_cost_usd(
+            "gemini-2.5-flash",
+            {"promptTokenCount": 1000, "candidatesTokenCount": 200, "thoughtsTokenCount": 1800},
+        )
+        self.assertEqual(g_in, 1000)
+        self.assertEqual(g_out, 2000)
+        self.assertAlmostEqual(g_cost, (1000 * 0.15 + 2000 * 0.60) / 1e6, places=7)
+
 
 if __name__ == "__main__":
     unittest.main()

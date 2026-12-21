@@ -49,7 +49,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from typing import Any, NoReturn, TypeVar
 
 from simulator.interaction.api_budget import (
@@ -1061,7 +1061,10 @@ def _request_for_provider(
                 payload["reasoning_effort"] = reasoning_effort
         if token_limit is not None:
             token_field = "max_completion_tokens" if official_api else "max_tokens"
-            payload[token_field] = token_limit
+            effective_limit = token_limit
+            if official_api and _openai_omits_temperature(model) and effective_limit < 2048:
+                effective_limit = 2048
+            payload[token_field] = effective_limit
         return payload
     if provider == "anthropic":
         payload: dict[str, object] = {
@@ -1480,9 +1483,9 @@ class HumanProviderGateway:
             def log_message(self, _format: str, *args: object) -> None:
                 del args
 
-        # The protocol makes Human requests serially. A single-threaded server
-        # bounds local resource use while preserving that request contract.
-        self._server = HTTPServer(("127.0.0.1", 0), Handler)
+        # Use ThreadingHTTPServer so a slow/timed-out upstream request does not
+        # head-of-line block retries or subsequent turns.
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._thread = threading.Thread(
             target=self._server.serve_forever,
             name="interactiveworld-human-provider",

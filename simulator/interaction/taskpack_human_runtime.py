@@ -131,6 +131,12 @@ class HumanModelSemanticVerifier:
                 f"{type(exc).__name__}: {exc}",
             )
         if response.get("ok") is not True:
+            if response.get("budget_exceeded"):
+                from simulator.interaction.api_budget import ApiBudgetExceededError
+
+                raise ApiBudgetExceededError(
+                    str(response.get("error") or "API budget cap exceeded")
+                )
             _blocked(
                 "SEMANTIC_VERIFIER_UNAVAILABLE",
                 "$.runtime.semantic_verifier",

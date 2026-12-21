@@ -235,3 +235,22 @@ class HttpJsonBackendTest(unittest.TestCase):
                 5.0,
             )
         self.assertEqual(seen_proxies, [{"http": None, "https": None, "all": None}])
+
+        # Semantic verifier must propagate ApiBudgetExceededError instead of swallowing it
+        from simulator.interaction.api_budget import ApiBudgetExceededError
+        from simulator.interaction.taskpack_human_runtime import (
+            HumanModelSemanticVerifier,
+        )
+
+        verifier = object.__new__(HumanModelSemanticVerifier)
+        verifier._endpoint = "http://127.0.0.1:9999/generate"
+        verifier._timeout_s = 5.0
+        verifier._catalog = {}
+        verifier.calls = 0
+        verifier._transport = lambda _ep, _p, _t: {
+            "ok": False,
+            "error": "cap reached",
+            "budget_exceeded": True,
+        }
+        with self.assertRaises(ApiBudgetExceededError):
+            verifier({"assistant_text": "hello", "observation": {"relations": []}})

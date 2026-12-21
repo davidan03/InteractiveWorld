@@ -333,7 +333,7 @@ class SimulationClock:
         mode = str(item.a_out.get("mode") or "silence")
         window = (
             self.config.urgent_window_s
-            if mode == "error"
+            if mode in {"error", "errordetection"}
             else self.config.reply_window_s
         )
         timeliness = piecewise_latency_score(staleness_s, window[0], window[1])

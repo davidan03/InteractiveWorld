@@ -3535,7 +3535,10 @@ def run_episode(  # noqa: C901
             )
         if cmd:
             awaiting_reply_after_question = False
-            last_barge_in_human_say = ""
+            if not current_turn_human_say and not getattr(
+                proto, "_pending_human_say", ""
+            ):
+                last_barge_in_human_say = ""
             if interaction is not None and not resuming_walk:
                 human_row = proto._transcript[-1] if proto._transcript else {}
                 action_trace = {
