@@ -4343,6 +4343,23 @@ def _run_embodied_assistant_episode(
     """Mode 2 episode loop: Embodied Assistant acts (FPV); Human supervises (TPV/dual) and interrupts."""
     del goal_text, activity
     from ego_frames import EgoFrameBuffer
+    from simulator.interaction.io_capture import FrameLedger
+
+    cap = getattr(backend, "io_capture", None)
+    if interaction is not None:
+        _akey = [dict(row) for row in (getattr(interaction, "answer_key", None) or ())]
+    elif task_id and cap is not None:
+        from simulator.physical_world import task_world_builder
+
+        _akey = [
+            g
+            for g in (task_world_builder.load_spec(task_id).get("answer_key") or [])
+            if isinstance(g, dict)
+        ]
+    else:
+        _akey = []
+    answers = {str(g.get("target")) for g in _akey if g.get("target")}
+    ledger = FrameLedger(answers)
 
     supervisor_view = (
         str(getattr(args, "supervisor_view", "tpv") or "tpv").strip().lower()
@@ -4389,6 +4406,7 @@ def _run_embodied_assistant_episode(
     if interaction is not None:
         assert_unscored_state(obs, "TaskPack episode start")
     fpv_fb.add_interval(proto._obs_frames(obs), _obs_frame_segs(obs))
+    ledger.note(fpv_fb, "start_state", obs)
     supervisor_fb.add_interval(
         _select_mode2_supervisor_frames(proto, obs, supervisor_view), []
     )
@@ -4409,6 +4427,7 @@ def _run_embodied_assistant_episode(
         for pc in cmds:
             obs = env.step(pc)
             fpv_fb.add_interval(proto._obs_frames(obs), _obs_frame_segs(obs))
+            ledger.note(fpv_fb, f"prologue:{pc}", obs)
             supervisor_fb.add_interval(
                 _select_mode2_supervisor_frames(proto, obs, supervisor_view), []
             )
@@ -4636,11 +4655,23 @@ def _run_embodied_assistant_episode(
                     preempted_walk=preempted_walk_cmd,
                     last_cmd_error=proto._last_cmd_error,
                 )
+                heard_for_cap = pending_sup_say
                 first_assistant_turn = False
                 pending_sup_say = ""
                 pending_sup_audio_b64 = ""
                 preempted_walk_cmd = ""
                 proto._last_cmd_error = ""
+                if cap is not None:
+                    new_prov = ledger.deliver(a_frames)
+                    cap.begin_turn(tick)
+                    cap.set_frame_provenance(new_prov)
+                    cap.record(
+                        heard=heard_for_cap,
+                        n_frames_new=len(a_frames),
+                        frames_new=new_prov,
+                        answers_visible_cumulative=ledger.answers_seen(),
+                        held=sorted(obs.get("held") or []),
+                    )
                 t0 = time.time()
                 raw = backend.generate(msgs)
                 gen_s = proto._tadd("t_gen_s", t0)
@@ -4726,6 +4757,7 @@ def _run_embodied_assistant_episode(
                     n_frames, command=executed_cmd, is_chunk=is_chunk_step
                 )
             fpv_fb.add_interval(proto._obs_frames(obs), _obs_frame_segs(obs))
+            ledger.note(fpv_fb, executed_cmd or "step", obs)
             supervisor_fb.add_interval(
                 _select_mode2_supervisor_frames(proto, obs, supervisor_view), []
             )
@@ -4757,6 +4789,14 @@ def _run_embodied_assistant_episode(
         if not executed_cmd and a_decision_raw:
             entry["assistant_raw"] = a_decision_raw[:500]
         proto._transcript.append(entry)
+        if cap is not None and cap.active:
+            cap.record(
+                assistant_action=executed_cmd,
+                assistant_say=a_say,
+                is_chunk=is_chunk_step,
+                walk_in_progress=(active_walk_cmd is not None),
+                sim_time_s=round(sim_clock.sim_time_s, 3),
+            )
 
     if not proto._stop_reason:
         proto._stop_reason = "max_ticks"
@@ -4764,6 +4804,8 @@ def _run_embodied_assistant_episode(
         proto._n["never_declared"] = 1
     else:
         proto._n["never_declared"] = 0
+    if cap is not None:
+        cap.record_episode_frames(ledger)
     return obs
 
 

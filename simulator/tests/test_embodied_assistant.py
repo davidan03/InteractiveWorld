@@ -897,6 +897,158 @@ class EmbodiedAssistantTest(unittest.TestCase):
         # 12 motion_frames_last @ 12 fps = 1.0s (NOT 4 sampled obs frames = 0.333s)
         self.assertAlmostEqual(proto._sim_clock.sim_time_s, 1.0, places=3)
 
+    def test_mode2_io_capture_records_frames_for_video(self) -> None:
+        from benchmark.runner import video as runner_video
+        from simulator.interaction import io_capture
+        from simulator.interaction.assistant_backend import HttpJsonAssistant
+
+        class _PngImage:
+            def __init__(self, color: tuple[int, int, int]) -> None:
+                self._bytes = base64.b64decode(_png_b64(color))
+
+            def save(self, stream, *, format: str = "PNG", compress_level: int = 1) -> None:
+                del compress_level
+                if format != "PNG":
+                    raise AssertionError(f"unexpected format: {format}")
+                stream.write(self._bytes)
+
+        class _Env:
+            def __init__(self) -> None:
+                self.action_chunk_s = 1.0
+                self._counters = {"motion_frames_last": 12}
+
+            def capture_score_baseline(self) -> dict:
+                return {"success": False}
+
+            def step(self, cmd: str) -> dict:
+                del cmd
+                return {
+                    "frames": [_PngImage((10, 120, 200))],
+                    "tpv_frames": [_PngImage((200, 100, 10))],
+                    "objects": ["cup"],
+                    "held": [],
+                    "walk_in_progress": False,
+                    "score": {"success": False},
+                }
+
+        class _Proto:
+            def __init__(self) -> None:
+                self.per_interval = 4
+                self.max_frames = 32
+                self.max_ticks = 6
+                self._n: dict = {}
+                self._tk: dict = {"t_gen_s": []}
+                self._transcript: list = []
+
+            def _obs_frames(self, obs: dict) -> list:
+                return list(obs.get("frames") or [])
+
+            def _supervisor_turn(self, *args, **kwargs) -> dict:
+                return {"mode": "silence", "say": "", "done": False, "raw": "$silent$"}
+
+            def _embodied_assistant_messages(self, obs, *, first=False, frames=None, heard="", **kwargs) -> list[dict]:
+                content = [{"type": "image", "image": fr} for fr in (frames or [])]
+                content.append({"type": "text", "text": heard or "act"})
+                if first:
+                    return [
+                        {"role": "system", "content": "embodied"},
+                        {"role": "user", "content": content},
+                    ]
+                return [{"role": "user", "content": content}]
+
+            def _parse_embodied_assistant(self, raw: str, obs: dict):
+                del obs
+                if "Walk" in raw:
+                    return (["[Walk] <cup> (1)"], "Walking to cup.", False)
+                return ([], "Done.", True)
+
+            def _tadd(self, key: str, t0: float) -> float:
+                del key, t0
+                return 0.0
+
+        class _Log:
+            def set_tick(self, _t: int) -> None:
+                pass
+
+            def marker(self, *a, **kw) -> None:
+                pass
+
+            def silence(self, *a, **kw) -> None:
+                pass
+
+            def command(self, *a, **kw) -> None:
+                pass
+
+            def utterance(self, *a, **kw) -> None:
+                pass
+
+        with _MockSupervisorServer(
+            [
+                "<action>[Walk] <cup> (1)</action><speak>Walking.</speak>",
+                "<action>$done$</action><speak>Done.</speak>",
+            ]
+        ) as server:
+            backend = HttpJsonAssistant(
+                url=server.url,
+                max_new_tokens=64,
+                frame_cap=8,
+            )
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cap = io_capture.attach(backend, tmpdir, "mode2_vid_test")
+                self.assertIsNotNone(cap)
+                interaction = types.SimpleNamespace(
+                    spec=types.SimpleNamespace(family="WATCH", continuous_watch=True),
+                    opening=types.SimpleNamespace(continuous_watch=True, actions=()),
+                    instruction_text="Move the cup",
+                    human_persona=None,
+                    is_continuous_watch=True,
+                )
+                args = types.SimpleNamespace(
+                    role_mode="embodied_assistant",
+                    supervisor_view="tpv",
+                    latency_mode="off",
+                    fixed_latency_s=0.0,
+                    latency_scale=1.0,
+                    render_fps=12.0,
+                    min_action_duration_s=0.5,
+                    max_sim_time_s=0.0,
+                    barge_in=False,
+                    action_chunk_s=0.0,
+                    tts_mode="off",
+                    audio_tokenizer_mode="off",
+                    tts_words_per_second=2.5,
+                    human_tts=False,
+                    save_audio_dir="",
+                    human_persona="speed_demon",
+                    human_policy_mode="persona_audit",
+                    assistant_frame_cap=32,
+                    human_frame_cap=32,
+                )
+                bel.run_episode(
+                    _Env(),
+                    _Proto(),
+                    backend,
+                    _Log(),
+                    args,
+                    {
+                        "frames": [_PngImage((30, 60, 90))],
+                        "tpv_frames": [_PngImage((90, 60, 30))],
+                        "objects": ["cup"],
+                        "held": [],
+                        "score": {"success": False},
+                    },
+                    task_id="",
+                    interaction=interaction,
+                )
+                assert cap is not None
+                index = cap.close({})
+                self.assertEqual(index["capture_errors"], [])
+                self.assertGreaterEqual(len(index["turns"]), 2)
+                self.assertGreaterEqual(index["disk"]["n_unique_images"], 1)
+                self.assertTrue(all(t.get("requests") for t in index["turns"]))
+                frames = runner_video._collect_frames(Path(cap.dir), index)
+                self.assertGreaterEqual(len(frames), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
