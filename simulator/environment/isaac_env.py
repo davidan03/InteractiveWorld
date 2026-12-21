@@ -42,6 +42,33 @@ if TYPE_CHECKING:
 logger: logging.Logger = logging.getLogger(__name__)
 
 
+@dataclasses.dataclass
+class _ActiveWalkCursor:
+    command_str: str
+    goal: object
+    goals: list
+    commands: tuple
+    remaining_goals: list
+    trace_event: Mapping[str, object] | None
+    relations_before: set
+    held_before: set
+    walk_start_xy: tuple[float, float] | None
+    frame_start_all: int
+    frames: list
+    gait_dists: list[float]
+    final_crouch: tuple[str | None, float, float | None]
+    preserve_crouch: bool
+    final_gait_cum_dist: float
+    cursor: int = 0
+    reason: object = None
+    detail: str = ""
+    state_before: dict | None = None
+    next_command: object = None
+    held_key: str | None = None
+    preflight_goal_indices: list | tuple = ()
+    goal_index: int = 0
+
+
 @dataclasses.dataclass(frozen=True)
 class _LastDenseRenderDelivery:
     scene_identity: int
@@ -248,6 +275,7 @@ class IsaacEnv:
         collect_camera: bool = True,
         goal_override: list | None = None,
         strict_acceptance: bool = False,
+        action_chunk_s: float = 0.0,
     ) -> None:
         self.scene = scene
         self.builder_spec_digest: str | None = None
@@ -256,6 +284,8 @@ class IsaacEnv:
         self.active_gpu = int(
             active_gpu
         )  # sim-server pool pins each server to its own GPU (RL topology)
+        self.action_chunk_s = max(0.0, float(action_chunk_s))
+        self._active_walk: _ActiveWalkCursor | None = None
         # render_obs: attach a per-observation egocentric FPV frame (pixels). Off by default (the symbolic
         # smokes/determinism test stay cheap -- no RTX warmup); the RL sim-server turns it ON. A multimodal
         # obs also gives Qwen3-VL a valid image_grid_thw/mrope (a text-only actor forward crashes).
@@ -721,6 +751,7 @@ class IsaacEnv:
             with self._timed("open.snapshot"):
                 self.snap = _reset.snapshot(self.scene_obj)
             self._fk_clear()
+            self._active_walk = None
             self._render_seg_start_poses = None
             self._temporal_reset_pending = True
             self._dynamic_render_proxy = None
@@ -760,6 +791,7 @@ class IsaacEnv:
             self._reset_visual_state_events()
             self._clock_started = False
             self._seg_start = None  # motion cleared -> tick-0 obs renders the start frame, not a segment
+            self._active_walk = None
             self._render_seg_start_poses = None
             self._temporal_reset_pending = True
             self._dynamic_owned_paths.clear()
@@ -858,6 +890,7 @@ class IsaacEnv:
                 self.snap = _reset.snapshot(self.scene_obj)
             self._clock_started = False
             self._seg_start = None
+            self._active_walk = None
             self._render_seg_start_poses = None
             self._temporal_reset_pending = True
             self._dynamic_render_proxy = None
@@ -955,6 +988,7 @@ class IsaacEnv:
         self.goal_preds = self._derive_goal()
         self._reset_visual_state_events()
         self._fk_clear()  # mandatory: a re-target is an episode boundary for anything frame-indexed
+        self._active_walk = None
         self._seg_start = len(self.env.motion.frames) if self.env is not None else None
         self._render_seg_start_poses = None
         self._reset_clutter_render_replay()
@@ -1259,6 +1293,10 @@ class IsaacEnv:
 
         if self.env is None or self.scene_obj is None:
             raise RuntimeError("IsaacEnv.step() called before open()")
+        if self._active_walk is not None:
+            if command_str == self._active_walk.command_str and not phase_observation_requests:
+                return self.resume_walk()
+            self.cancel_walk()
         phase_requests = self._validated_phase_observation_requests(
             phase_observation_requests
         )
@@ -1288,6 +1326,11 @@ class IsaacEnv:
             )
             next_command = (trace_event or {}).get("_runtime_next_command")
             where0 = self._actor_xy()
+            chunk_frames = (
+                max(1, int(round(self.action_chunk_s * 12.0)))
+                if self.action_chunk_s > 0.0 and not phase_requests
+                else 0
+            )
             for goal_index, goal in enumerate(goals):
                 followup_goal = command_grammar.navigation_action_followup(
                     goals,
@@ -1304,6 +1347,138 @@ class IsaacEnv:
                         held_key=held_key,
                     )
                 preflight_goal_index = preflight_goal_indices[goal_index]
+                if (
+                    chunk_frames > 0
+                    and goal.prim is command_grammar.Primitive.NAVIGATE_TO
+                ):
+                    st = getattr(self.env, "st", None)
+                    gait_start = float(getattr(st, "gait_cum_dist", 0.0) or 0.0)
+                    crouch_before = getattr(st, "crouch_owner", None)
+                    buffered: dict[str, object] = {}
+                    orig_run_goal = self.env.run_goal
+
+                    def _capture_nav_run_goal(
+                        g,
+                        _target=goal,
+                        _orig=orig_run_goal,
+                        _buf=buffered,
+                    ):
+                        if g is not _target:
+                            return _orig(g)
+                        import semantic_executor as _se
+                        from goal_schema import PrimitiveError as _PE
+
+                        if self.env.st is None:
+                            raise RuntimeError("SemanticEnv.run_goal called before reset()")
+                        frame_start = len(self.env.motion.frames)
+                        g.meta["_camera_frame_offset"] = frame_start
+                        state_before = self.env._capture_goal_state(g)
+                        frames, reason, detail = _se.step_one(
+                            self.env.rig,
+                            self.env.g,
+                            self.env.scene,
+                            self.env.st,
+                            g,
+                            sd_world=self.env.sd_world,
+                        )
+                        _buf["frames"] = list(frames)
+                        _buf["reason"] = reason
+                        _buf["detail"] = detail
+                        _buf["state_before"] = state_before
+                        _buf["frame_start"] = frame_start
+                        return (
+                            None,
+                            False,
+                            {
+                                "primitive": g.prim.value,
+                                "reason": reason,
+                                "detail": detail,
+                                "n_new_frames": len(frames),
+                                "n_frames": len(self.env.motion.frames) + len(frames),
+                                "ok": reason is _PE.OK,
+                            },
+                        )
+
+                    self.env.run_goal = _capture_nav_run_goal
+                    try:
+                        if preflight_goal_index is None:
+                            self._drive_goal(goal, followup_goal=followup_goal)
+                        else:
+                            self._drive_goal(
+                                goal,
+                                followup_goal=followup_goal,
+                                preflight_goal_index=preflight_goal_index,
+                            )
+                    finally:
+                        self.env.run_goal = orig_run_goal
+                    if "frames" in buffered:
+                        nav_frames = buffered["frames"]
+                        reason = buffered["reason"]
+                        detail = str(buffered["detail"] or "")
+                        state_before = buffered["state_before"]
+                        frame_start = int(buffered["frame_start"])
+                        from goal_schema import PrimitiveError as _PE
+
+                        if reason is _PE.OK and len(nav_frames) > chunk_frames:
+                            import humanoid_motion as _wpp
+
+                            walk_step = float(_wpp.WALK_SPEED) / float(_wpp.FPS)
+                            gait_dists: list[float] = []
+                            dist = gait_start
+                            for fr in nav_frames:
+                                if str(getattr(fr, "seg", "")) in ("walk", "depart"):
+                                    dist += walk_step
+                                gait_dists.append(dist)
+                            st_end = self.env.st
+                            final_crouch = (
+                                getattr(st_end, "crouch_owner", None),
+                                float(getattr(st_end, "crouch_fraction", 0.0) or 0.0),
+                                getattr(st_end, "crouch_root_z", None),
+                            )
+                            preserve_crouch = bool(
+                                crouch_before is not None
+                                and final_crouch[0] is not None
+                            )
+                            self._active_walk = _ActiveWalkCursor(
+                                command_str=command_str,
+                                goal=goal,
+                                goals=list(goals),
+                                commands=tuple(commands),
+                                remaining_goals=list(goals[goal_index + 1 :]),
+                                trace_event=trace_event,
+                                relations_before=relations_before,
+                                held_before=held_before,
+                                walk_start_xy=where0,
+                                frame_start_all=frame_start,
+                                frames=nav_frames,
+                                gait_dists=gait_dists,
+                                final_crouch=final_crouch,
+                                preserve_crouch=preserve_crouch,
+                                final_gait_cum_dist=float(
+                                    getattr(st_end, "gait_cum_dist", dist) or dist
+                                ),
+                                reason=reason,
+                                detail=detail,
+                                state_before=state_before,
+                                next_command=next_command,
+                                held_key=held_key,
+                                preflight_goal_indices=preflight_goal_indices,
+                                goal_index=goal_index,
+                            )
+                            return self._emit_walk_chunk(command_grammar)
+                        if nav_frames:
+                            self.env.motion.frames.extend(nav_frames)
+                        self.env._record(goal, reason, detail)
+                        self.env.report_frame_span[id(goal)] = (
+                            frame_start,
+                            len(self.env.motion.frames),
+                        )
+                        self.env.report_state[id(goal)] = {
+                            "before": state_before,
+                            "after": self.env._capture_goal_state(goal),
+                        }
+                        continue
+                    continue
                 if preflight_goal_index is None:
                     self._drive_goal(goal, followup_goal=followup_goal)
                 else:
@@ -1359,7 +1534,188 @@ class IsaacEnv:
             obs["reasons"] = [str(row.get("reason") or "") for row in outcomes]
             obs["outcomes"] = outcomes
             obs["walk_no_motion"] = walk_no_motion
+            obs["walk_in_progress"] = False
             return obs
+
+    def _sync_walk_chunk_state(
+        self, cursor: _ActiveWalkCursor, last_frame: object, end_idx: int, *, final: bool
+    ) -> None:
+        st = self.env.st
+        if st is None:
+            return
+        st.root_xy = (float(last_frame.xy[0]), float(last_frame.xy[1]))
+        st.root_yaw = float(last_frame.yaw)
+        st.walk_end_yaw = float(last_frame.yaw)
+        pose = last_frame.pose156.copy()
+        if st.held is not None and "navigation_arm" in st.held:
+            try:
+                import nav_planner as _np
+                import semantic_executor as _se
+
+                arm_ov = _np._navigation_arm(st.held)
+                if arm_ov is not None:
+                    for joint, value in arm_ov.items():
+                        pose[joint * 3 : joint * 3 + 3] = value
+                    rhp = st.held.get("rhp")
+                    if rhp is not None:
+                        pose[_se.core.RHAND_LO : _se.core.RHAND_LO + 45] = rhp
+            except Exception:  # noqa: BLE001
+                logger.debug("walk chunk navigation_arm pose override skipped", exc_info=True)
+        st.last_pose156 = pose
+        st.last_seg = str(last_frame.seg)
+        if final:
+            st.gait_cum_dist = cursor.final_gait_cum_dist
+            st.crouch_owner, st.crouch_fraction, st.crouch_root_z = cursor.final_crouch
+        else:
+            st.gait_cum_dist = cursor.gait_dists[end_idx - 1]
+            if not cursor.preserve_crouch and st.last_seg != "stand":
+                st.crouch_owner = None
+                st.crouch_fraction = 0.0
+                st.crouch_root_z = None
+            elif cursor.preserve_crouch:
+                st.crouch_root_z = float(last_frame.z)
+        if hasattr(self.scene_obj, "note_body_state"):
+            self.scene_obj.note_body_state(st)
+
+    def _emit_walk_chunk(self, command_grammar) -> dict:
+        cursor = self._active_walk
+        if cursor is None:
+            raise RuntimeError("_emit_walk_chunk called with no active walk")
+        chunk_frames = max(1, int(round(self.action_chunk_s * 12.0)))
+        lo = cursor.cursor
+        hi = min(len(cursor.frames), lo + chunk_frames)
+        chunk = cursor.frames[lo:hi]
+        cursor.cursor = hi
+        final = hi >= len(cursor.frames)
+
+        self.env.motion.frames.extend(chunk)
+        self._sync_walk_chunk_state(cursor, chunk[-1], hi, final=final)
+        self._sync_openable_command_state(int(self._seg_start))
+
+        if not final:
+            self._note_motion_frames()
+            self._fk_note_frames()
+            self._note_render_command_span(
+                int(self._seg_start), len(self.env.motion.frames)
+            )
+            self._allow_static_no_motion_capture = False
+            self._suppress_failed_zero_motion_capture = False
+            obs = self.observe()
+            obs["reasons"] = []
+            obs["outcomes"] = []
+            obs["walk_no_motion"] = None
+            obs["walk_in_progress"] = True
+            obs["walk_progress"] = {
+                "command": cursor.command_str,
+                "emitted_frames": hi,
+                "total_frames": len(cursor.frames),
+                "remaining_frames": len(cursor.frames) - hi,
+            }
+            return obs
+
+        # Final chunk: finalize the walk goal and execute any remaining goals.
+        self._active_walk = None
+        self.env._record(cursor.goal, cursor.reason, cursor.detail)
+        self._note_outcome(cursor.goal, cursor.reason, cursor.detail)
+        self.env.report_frame_span[id(cursor.goal)] = (
+            cursor.frame_start_all,
+            len(self.env.motion.frames),
+        )
+        self.env.report_state[id(cursor.goal)] = {
+            "before": cursor.state_before,
+            "after": self.env._capture_goal_state(cursor.goal),
+        }
+        for offset, rem_goal in enumerate(cursor.remaining_goals):
+            g_idx = cursor.goal_index + 1 + offset
+            followup_goal = command_grammar.navigation_action_followup(
+                cursor.goals,
+                cursor.commands,
+                g_idx,
+                self.scene_obj,
+            )
+            if followup_goal is None and g_idx + 1 == len(cursor.goals):
+                followup_goal = _next_command_action_followup(
+                    command_grammar,
+                    rem_goal,
+                    cursor.next_command,
+                    self.scene_obj,
+                    held_key=cursor.held_key,
+                )
+            p_idx = cursor.preflight_goal_indices[g_idx]
+            if p_idx is None:
+                self._drive_goal(rem_goal, followup_goal=followup_goal)
+            else:
+                self._drive_goal(
+                    rem_goal,
+                    followup_goal=followup_goal,
+                    preflight_goal_index=p_idx,
+                )
+        self._sync_openable_command_state(int(self._seg_start))
+        self._validate_action_postconditions(cursor.goals)
+        self._reconcile_implicit_navigation_outcomes(
+            cursor.goals,
+            cursor.commands,
+            command_grammar,
+        )
+        self._record_authored_trace(
+            cursor.command_str,
+            cursor.goals,
+            cursor.trace_event,
+            cursor.relations_before,
+            cursor.held_before,
+        )
+        self._note_motion_frames()
+        self._fk_note_frames()
+        self._note_render_command_span(
+            int(self._seg_start), len(self.env.motion.frames)
+        )
+        walk_no_motion = self._note_walk_no_motion(cursor.goals, cursor.walk_start_xy)
+        self._allow_static_no_motion_capture = walk_no_motion is not None
+        outcomes = self.last_step_reports()
+        self._note_visual_state_command(cursor.command_str, outcomes)
+        obs = self.observe()
+        obs["reasons"] = [str(row.get("reason") or "") for row in outcomes]
+        obs["outcomes"] = outcomes
+        obs["walk_no_motion"] = walk_no_motion
+        obs["walk_in_progress"] = False
+        return obs
+
+    def resume_walk(self) -> dict:
+        """Advance the currently active chunked walk by one action chunk."""
+        import command_grammar
+
+        if self.env is None or self.scene_obj is None:
+            raise RuntimeError("IsaacEnv.resume_walk() called before open()")
+        if self._active_walk is None:
+            raise RuntimeError("IsaacEnv.resume_walk() called with no active walk")
+        with self._timed("step.total"):
+            self._render_seg_start_poses = (
+                _reset.snapshot_graspable_poses(self.scene_obj)
+                if self.render_obs
+                else None
+            )
+            self._seg_start = len(self.env.motion.frames)
+            self._begin_command(self._active_walk.command_str)
+            return self._emit_walk_chunk(command_grammar)
+
+    def cancel_walk(self) -> None:
+        """Preempt an in-progress chunked walk at the last emitted frame."""
+        cursor = self._active_walk
+        if cursor is None:
+            return
+        from goal_schema import PrimitiveError
+
+        self._active_walk = None
+        if self.env is not None:
+            self.env._record(cursor.goal, PrimitiveError.OK, "preempted")
+            self.env.report_frame_span[id(cursor.goal)] = (
+                cursor.frame_start_all,
+                len(self.env.motion.frames),
+            )
+            self.env.report_state[id(cursor.goal)] = {
+                "before": cursor.state_before,
+                "after": self.env._capture_goal_state(cursor.goal),
+            }
 
     def _reset_authored_trace(self) -> None:
         self._authored_trace = []

@@ -675,5 +675,279 @@ class ScriptedOracleTaskPackIntegrationTest(unittest.TestCase):
         self.assertGreater(len(env.executed), 0)
 
 
+class WalkChunkingIntegrationTest(unittest.TestCase):
+    """Tests for configurable fixed-duration mid-walk chunking and preemption."""
+
+    class _ChunkingMockEnv:
+        def __init__(self, frame_counts: dict[str, int], chunk_frames: int = 12) -> None:
+            self.frame_counts = dict(frame_counts)
+            self.chunk_frames = chunk_frames
+            self.executed: list[str] = []
+            self.resumed: list[str] = []
+            self.cancelled: list[str] = []
+            self._counters = {"motion_frames_last": 0}
+            self._active_cmd: str | None = None
+            self._remaining: int = 0
+            self._total: int = 0
+
+        def capture_score_baseline(self) -> None:
+            return None
+
+        def _emit(self, cmd: str, n: int, in_progress: bool) -> dict:
+            self._counters["motion_frames_last"] = n
+            return {
+                "frames": [f"{cmd}_{i}" for i in range(min(4, n))],
+                "held": [],
+                "outcomes": [] if in_progress else [{"command": cmd, "ok": True}],
+                "score": {"success": False, "n_done": len(self.executed), "n_total": 2},
+                "relations": [],
+                "objects": [],
+                "walk_in_progress": in_progress,
+                "walk_no_motion": None,
+            }
+
+        def step(self, cmd: str) -> dict:
+            self.executed.append(cmd)
+            total = self.frame_counts.get(cmd, 12)
+            if total > self.chunk_frames and cmd.startswith("[Walk]"):
+                self._active_cmd = cmd
+                self._total = total
+                self._remaining = total - self.chunk_frames
+                return self._emit(cmd, self.chunk_frames, True)
+            self._active_cmd = None
+            self._remaining = 0
+            return self._emit(cmd, total, False)
+
+        def resume_walk(self) -> dict:
+            assert self._active_cmd is not None
+            cmd = self._active_cmd
+            self.resumed.append(cmd)
+            take = min(self.chunk_frames, self._remaining)
+            self._remaining -= take
+            in_prog = self._remaining > 0
+            if not in_prog:
+                self._active_cmd = None
+            return self._emit(cmd, take, in_prog)
+
+        def cancel_walk(self) -> None:
+            if self._active_cmd is not None:
+                self.cancelled.append(self._active_cmd)
+                self._active_cmd = None
+                self._remaining = 0
+
+    def test_uninterrupted_36_frame_walk_consumes_one_semantic_tick(self) -> None:
+        env = self._ChunkingMockEnv({"[Walk] <kitchen> (1)": 36}, chunk_frames=12)
+        proto = _MockProto(max_ticks=2, human_responses=["[Walk] <kitchen> (1)"])
+        backend = _MockBackend(
+            ["$interrupt$Walk to the kitchen.", "$silent$", "$silent$", "$done$"]
+        )
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            render_fps=12.0,
+            min_action_duration_s=0.5,
+            action_chunk_s=1.0,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(env.executed, ["[Walk] <kitchen> (1)"])
+        self.assertEqual(len(env.resumed), 2)
+        self.assertEqual(env.cancelled, [])
+        self.assertAlmostEqual(proto._sim_clock.total_action_time_s, 3.0, places=3)
+        self.assertEqual(proto._sim_clock.total_actions, 1)
+        self.assertEqual(proto._sim_clock.total_walk_chunks, 3)
+        self.assertEqual(proto._stop_reason, "assistant_done")
+
+    def test_14_frame_walk_avoids_min_duration_floor_inflation(self) -> None:
+        env = self._ChunkingMockEnv({"[Walk] <sink> (1)": 14}, chunk_frames=12)
+        proto = _MockProto(max_ticks=3, human_responses=["[Walk] <sink> (1)"])
+        backend = _MockBackend(["$interrupt$Walk to the sink.", "$silent$", "$done$"])
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            render_fps=12.0,
+            min_action_duration_s=0.5,
+            action_chunk_s=1.0,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(env.executed, ["[Walk] <sink> (1)"])
+        self.assertEqual(len(env.resumed), 1)
+        # 14 frames / 12 fps = 1.1667s (NOT 1.0 + 0.5 = 1.5s)
+        self.assertAlmostEqual(proto._sim_clock.total_action_time_s, 14.0 / 12.0, places=3)
+        self.assertEqual(proto._sim_clock.total_actions, 1)
+
+    def test_mid_walk_preemption_cancels_walk_and_pivots_cleanly(self) -> None:
+        class _CountingSession:
+            answer_key = ()
+
+            def __init__(self) -> None:
+                self.noted: list[str] = []
+                self.watch_opening_mismatches = 0
+                self.spec = types.SimpleNamespace(family="WATCH")
+                self.counters = {
+                    "watch_opening_matches": 0,
+                    "watch_opening_mismatches": 0,
+                    "watch_default_matches": 0,
+                    "watch_default_mismatches": 0,
+                    "watch_motor_recovery_actions": 0,
+                    "watch_overrides": 0,
+                    "watch_interventions": 0,
+                    "watch_planned_speech_emitted": 0,
+                }
+                self._watch_pending_intervention = object()
+                self.opening = types.SimpleNamespace(
+                    continuous_watch=False,
+                    actions=(),
+                    frame_policy="all",
+                    prelude_say="",
+                    handoff_say="",
+                    utterances=(),
+                )
+                self.successful_commands: list[str] = []
+                self.assistant_receives_opening_history = True
+
+            def pin_opening_intervals(self) -> bool:
+                return False
+
+            def keep_opening_start_frame(self) -> bool:
+                return True
+
+            def keep_opening_frame(self, idx: int) -> bool:
+                return True
+
+            def opening_utterances_before(self, idx: int) -> tuple:
+                return ()
+
+            def assert_tick_budget(self, max_ticks: int) -> None:
+                return None
+
+            def first_handoff_say(self) -> str:
+                return ""
+
+            def score_baseline_ready(self) -> bool:
+                return False
+
+            def assistant_observation(self, obs: dict, *, first: bool) -> dict:
+                return obs
+
+            def assistant_state(self, obs: dict) -> dict:
+                return {"goal_success": False, "waiting_for_assistant": False}
+
+            def note_assistant_turn(self, **kwargs) -> None:
+                return None
+
+            def note_opening_history(self, obs: dict) -> None:
+                return None
+
+            def progress_line(self) -> str:
+                return ""
+
+            def prepare_human_turn(self, assistant_say: str, pending_commands) -> object:
+                return types.SimpleNamespace(
+                    source="assistant_new" if assistant_say else "watch_opening",
+                    preempt_queue=False,
+                    new_assistant_speech=assistant_say,
+                    receives_frames=False,
+                    expected_watch_command="",
+                    private_plan="[Walk] <bad_table> (1)",
+                    planned_speech="",
+                )
+
+            def human_observation(self, obs: dict, turn) -> dict:
+                return obs
+
+            def scripted_oracle_chunk(self):
+                return ("[Grab] <safe_cup> (1)",), "Done."
+
+            def qualify_human_command(self, cmd: str):
+                return cmd, None
+
+            def note_step(self, turn, cmd: str, *, succeeded: bool, **kwargs) -> None:
+                self.noted.append(cmd)
+
+            def note_model_idle(self, turn, human_say: str) -> None:
+                return None
+
+        env = self._ChunkingMockEnv({"[Walk] <bad_table> (1)": 36}, chunk_frames=12)
+        session = _CountingSession()
+        proto = _MockProto(max_ticks=5)
+        proto._interaction_human_policy = "scripted"
+        proto._pending_human_say = ""
+        proto._scripted_human_started = False
+        # Tick 0: silent -> human starts 36-frame walk (chunk 1 of 3 emitted)
+        # Tick 1: assistant speaks -> cancels walk -> human pivots to [Grab] <safe_cup> (1)
+        # Tick 2: done
+        backend = _MockBackend(
+            ["$silent$", "$interrupt$Stop! Grab the safe cup instead.", "$done$"]
+        )
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            render_fps=12.0,
+            action_chunk_s=1.0,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+            interaction=session,
+        )
+        self.assertEqual(env.cancelled, ["[Walk] <bad_table> (1)"])
+        self.assertEqual(env.resumed, [])
+        self.assertEqual(env.executed, ["[Walk] <bad_table> (1)", "[Grab] <safe_cup> (1)"])
+        # note_step MUST NOT have been called for the cancelled partial walk
+        self.assertEqual(session.noted, ["[Grab] <safe_cup> (1)"])
+        self.assertEqual(session.watch_opening_mismatches, 0)
+        self.assertEqual(proto._stop_reason, "assistant_done")
+
+    def test_action_chunk_cli_and_config_passthrough(self) -> None:
+        from benchmark.runner import cli, config as runner_config, orchestrator
+
+        parser = cli.build_parser()
+        ns = parser.parse_args(
+            [
+                "--task-id",
+                "WATCH-103004",
+                "--assistant-control",
+                "oracle-verbal",
+                "--latency-mode",
+                "fixed",
+                "--action-chunk-s",
+                "1.0",
+                "--output-dir",
+                "/tmp/iw_chunk_test",
+            ]
+        )
+        cfg = runner_config.resolve_config(ns, {}, "chunk_test_run")
+        self.assertEqual(cfg.action_chunk_s, 1.0)
+        cmd = orchestrator._worker_command(
+            Path(_REPO_ROOT),
+            cfg,
+            Path("/tmp/manifest.json"),
+            Path("/tmp/batch.json"),
+            Path("/tmp/out"),
+            Path("/tmp/results.jsonl"),
+            0,
+            "0",
+        )
+        self.assertIn("--action-chunk-s=1.0", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

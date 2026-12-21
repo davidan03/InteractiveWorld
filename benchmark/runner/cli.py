@@ -170,6 +170,7 @@ def _add_runtime_arguments(parser: argparse.ArgumentParser) -> None:
     runtime.add_argument("--render-fps", type=float)
     runtime.add_argument("--min-action-duration-s", type=float)
     runtime.add_argument("--max-sim-time-s", type=float)
+    runtime.add_argument("--action-chunk-s", type=float)
     _add_boolean(
         parser,
         "barge-in",

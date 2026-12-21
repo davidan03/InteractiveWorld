@@ -2274,6 +2274,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="allow human speech to interrupt in-flight assistant thinking or TTS playback",
     )
     parser.add_argument(
+        "--action-chunk-s",
+        type=float,
+        default=0.0,
+        help="optional fixed-duration walk chunk size in seconds for mid-walk preemption (0 disables)",
+    )
+    parser.add_argument(
         "--tts-mode",
         default="off",
         choices=("off", "estimated", "kokoro", "piper", "espeak"),

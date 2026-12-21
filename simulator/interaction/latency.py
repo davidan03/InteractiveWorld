@@ -68,6 +68,7 @@ class LatencyConfig:
     min_action_duration_s: float = DEFAULT_MIN_ACTION_DURATION_S
     max_sim_time_s: float = 0.0
     barge_in: bool = False
+    action_chunk_s: float = 0.0
     reply_window_s: tuple[float, float] = DEFAULT_REPLY_WINDOW_S
     urgent_window_s: tuple[float, float] = DEFAULT_URGENT_WINDOW_S
 
@@ -90,6 +91,8 @@ class LatencyConfig:
             raise ValueError("min_action_duration_s must be >= 0")
         if self.max_sim_time_s < 0.0:
             raise ValueError("max_sim_time_s must be >= 0")
+        if self.action_chunk_s < 0.0:
+            raise ValueError("action_chunk_s must be >= 0")
 
     @property
     def enabled(self) -> bool:
@@ -125,6 +128,7 @@ class LatencyConfig:
             ),
             max_sim_time_s=float(getattr(args, "max_sim_time_s", 0.0) or 0.0),
             barge_in=bool(getattr(args, "barge_in", False)),
+            action_chunk_s=float(getattr(args, "action_chunk_s", 0.0) or 0.0),
         )
 
 
@@ -175,6 +179,7 @@ class SimulationClock:
         self.total_idle_wait_s: float = 0.0
         self.total_action_time_s: float = 0.0
         self.total_actions: int = 0
+        self.total_walk_chunks: int = 0
         self.in_flight: InFlightResponse | None = None
         self.deliveries: list[dict[str, Any]] = []
         self.barge_ins: list[dict[str, Any]] = []
@@ -202,9 +207,11 @@ class SimulationClock:
             delay = min(delay, self.config.max_delay_s)
         return delay
 
-    def action_duration_s(self, frame_count: int) -> float:
+    def action_duration_s(self, frame_count: int, *, is_chunk: bool = False) -> float:
         """Convert rendered frame count at ``render_fps`` into physical seconds."""
         rendered_s = max(0, int(frame_count)) / self.config.render_fps
+        if is_chunk:
+            return rendered_s
         return max(self.config.min_action_duration_s, rendered_s)
 
     def schedule_response(
@@ -305,15 +312,21 @@ class SimulationClock:
         self.deliveries.append(record)
         return item, record
 
-    def advance_for_action(self, frame_count: int, command: str = "") -> float:
+    def advance_for_action(
+        self, frame_count: int, command: str = "", *, is_chunk: bool = False
+    ) -> float:
         """Advance simulation clock by an executed human action's physical duration."""
-        dt = self.action_duration_s(frame_count)
+        dt = self.action_duration_s(frame_count, is_chunk=is_chunk)
         self.sim_time_s += dt
         self.total_action_time_s += dt
-        self.total_actions += 1
+        if is_chunk:
+            self.total_walk_chunks += 1
+        else:
+            self.total_actions += 1
         self._last_action_duration_s = dt
         if self.in_flight is not None:
-            self.in_flight.actions_elapsed_while_inflight += 1
+            if not is_chunk:
+                self.in_flight.actions_elapsed_while_inflight += 1
             if command:
                 self.in_flight.commands_while_inflight.append(command)
         return dt
@@ -401,6 +414,8 @@ class SimulationClock:
             "total_action_time_s": round(self.total_action_time_s, 3),
             "total_idle_wait_s": round(self.total_idle_wait_s, 3),
             "total_actions_timed": self.total_actions,
+            "total_walk_chunks": self.total_walk_chunks,
+            "action_chunk_s": self.config.action_chunk_s,
             "deliveries_count": n,
             "spoken_deliveries_count": n_spoken,
             "mean_inference_latency_s": (

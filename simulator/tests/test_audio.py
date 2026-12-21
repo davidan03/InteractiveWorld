@@ -664,6 +664,241 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         self.assertIn("FULL-DUPLEX BARGE-IN", gen_barge_text)
         self.assertIn("Stop, don't grab the blue...", gen_barge_text)
 
+    def test_human_tts_passes_audio_wav_b64_and_applies_symmetric_asr(self) -> None:
+        from simulator.interaction import audio as audio_mod
+
+        class _FakeASRTokenizer(audio_mod.AudioTokenizerAdapter):
+            def encode(self, utterance: AudioUtterance) -> AudioUtterance:
+                utterance.asr_text = f"ASR:{utterance.text}"
+                return utterance
+
+        class _CaptureAudioProto(_MockProto):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self.seen_audio_b64: list[str] = []
+                self.seen_heard: list[str] = []
+
+            def _assistant_messages(
+                self,
+                view: dict,
+                *,
+                first: bool,
+                frames: list,
+                heard: str,
+                audio_wav_b64: str = "",
+            ) -> list[dict]:
+                self.seen_audio_b64.append(audio_wav_b64)
+                self.seen_heard.append(heard)
+                return [
+                    {
+                        "role": "user",
+                        "content": f"heard={heard}, frames={len(frames)}, wav={bool(audio_wav_b64)}",
+                    }
+                ]
+
+            def _human_command(self, obs: dict, assistant_say: str, frames: list) -> str:
+                if assistant_say and not self._human_responses:
+                    return ""
+                if assistant_say:
+                    self._last_human_say = "Grabbing the mug now."
+                    return self._human_responses.pop(0)
+                return ""
+
+        env = _MockEnv(frames_per_step=12)
+        proto = _CaptureAudioProto(max_ticks=4, human_responses=["[Grab] <mug> (1)"])
+        backend = _MockBackend(["$interrupt$Grab the mug.", "$done$"])
+        dlog = _DummyLogger()
+        args = _make_args(
+            latency_mode="off",
+            tts_mode="estimated",
+            audio_tokenizer_mode="passthrough",
+            human_tts=True,
+        )
+        orig_builder = audio_mod.build_audio_tokenizer
+        audio_mod.build_audio_tokenizer = lambda cfg: _FakeASRTokenizer(cfg)
+        try:
+            run_episode(
+                env,
+                proto,
+                backend,
+                dlog,
+                args,
+                {"frames": ["init_0"], "held": [], "score": {"success": False}},
+            )
+        finally:
+            audio_mod.build_audio_tokenizer = orig_builder
+
+        self.assertEqual(proto._stop_reason, "assistant_done")
+        # Tick 1 should carry non-empty WAV from human's tick-0 speech + ASR text
+        self.assertGreaterEqual(len(proto.seen_audio_b64), 2)
+        self.assertTrue(proto.seen_audio_b64[1])
+        self.assertEqual(proto.seen_heard[1], "ASR:Grabbing the mug now.")
+        human_utts = [
+            ev[1]["text"]
+            for ev in dlog.events
+            if ev[0] == "utterance" and ev[1].get("speaker") == "human"
+        ]
+        self.assertEqual(human_utts, ["ASR:Grabbing the mug now."])
+
+    def test_deferred_released_human_speech_runs_tts_and_asr(self) -> None:
+        import types
+
+        from simulator.interaction import audio as audio_mod
+
+        class _FakeASRTokenizer(audio_mod.AudioTokenizerAdapter):
+            def encode(self, utterance: AudioUtterance) -> AudioUtterance:
+                utterance.asr_text = f"ASR:{utterance.text}"
+                return utterance
+
+        class _DeferredSaySession:
+            answer_key = ()
+
+            def __init__(self) -> None:
+                self.step_human_says: list[str] = []
+                self._done = False
+                self.spec = types.SimpleNamespace(family="GUIDE")
+                self.opening = types.SimpleNamespace(
+                    continuous_watch=False,
+                    actions=(),
+                    frame_policy="all",
+                    prelude_say="",
+                    handoff_say="",
+                    utterances=(),
+                )
+                self.successful_commands: list[str] = []
+                self.assistant_receives_opening_history = True
+                self.counters = {
+                    "watch_opening_matches": 0,
+                    "watch_opening_mismatches": 0,
+                    "watch_default_matches": 0,
+                    "watch_default_mismatches": 0,
+                    "watch_motor_recovery_actions": 0,
+                    "watch_overrides": 0,
+                    "watch_interventions": 0,
+                    "watch_planned_speech_emitted": 0,
+                }
+
+            def pin_opening_intervals(self) -> bool:
+                return False
+
+            def keep_opening_start_frame(self) -> bool:
+                return True
+
+            def keep_opening_frame(self, idx: int) -> bool:
+                return True
+
+            def opening_utterances_before(self, idx: int) -> tuple:
+                return ()
+
+            def assert_tick_budget(self, max_ticks: int) -> None:
+                return None
+
+            def score_baseline_ready(self) -> bool:
+                return False
+
+            def note_opening_history(self, obs: dict) -> None:
+                return None
+
+            def progress_line(self) -> str:
+                return ""
+
+            def first_handoff_say(self) -> str:
+                return ""
+
+            def assistant_observation(self, obs: dict, *, first: bool) -> dict:
+                return obs
+
+            def assistant_state(self, obs: dict) -> dict:
+                return {"goal_success": self._done, "waiting_for_assistant": not self._done}
+
+            def note_assistant_turn(self, **kwargs) -> None:
+                return None
+
+            def prepare_human_turn(self, assistant_say: str, pending_commands) -> object:
+                return types.SimpleNamespace(
+                    source="assistant_new" if assistant_say else "idle",
+                    preempt_queue=False,
+                    new_assistant_speech=assistant_say,
+                    receives_frames=False,
+                    expected_watch_command="",
+                    planned_speech="",
+                )
+
+            def human_observation(self, obs: dict, turn) -> dict:
+                return obs
+
+            def scripted_oracle_chunk(self):
+                return ("[Grab] <mug> (1)",), "All done here."
+
+            def qualify_human_command(self, cmd: str):
+                return cmd, None
+
+            def note_step(self, turn, cmd: str, *, succeeded: bool, human_say: str = "", **kwargs) -> None:
+                self.step_human_says.append(human_say)
+                self._done = True
+
+            def note_model_idle(self, turn, human_say: str) -> None:
+                return None
+
+        class _CaptureAudioProto(_MockProto):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self._interaction_human_policy = "scripted"
+                self._pending_human_say = ""
+                self._scripted_human_started = False
+                self.seen_audio_b64: list[str] = []
+
+            def _assistant_messages(
+                self,
+                view: dict,
+                *,
+                first: bool,
+                frames: list,
+                heard: str,
+                audio_wav_b64: str = "",
+            ) -> list[dict]:
+                self.seen_audio_b64.append(audio_wav_b64)
+                return [{"role": "user", "content": f"heard={heard}"}]
+
+        class _CaptureEnv(_MockEnv):
+            def __init__(self) -> None:
+                super().__init__(frames_per_step=12)
+                self._counters = {"motion_frames_last": 12}
+
+            def capture_score_baseline(self) -> None:
+                return None
+
+        env = _CaptureEnv()
+        session = _DeferredSaySession()
+        proto = _CaptureAudioProto(max_ticks=4)
+        backend = _MockBackend(["$interrupt$Grab the mug.", "$done$"])
+        dlog = _DummyLogger()
+        args = _make_args(
+            latency_mode="off",
+            tts_mode="estimated",
+            audio_tokenizer_mode="passthrough",
+            human_tts=True,
+        )
+        orig_builder = audio_mod.build_audio_tokenizer
+        audio_mod.build_audio_tokenizer = lambda cfg: _FakeASRTokenizer(cfg)
+        try:
+            run_episode(
+                env,
+                proto,
+                backend,
+                dlog,
+                args,
+                {"frames": ["init_0"], "held": [], "score": {"success": False}},
+                interaction=session,
+            )
+        finally:
+            audio_mod.build_audio_tokenizer = orig_builder
+
+        self.assertEqual(proto._stop_reason, "assistant_done")
+        self.assertEqual(session.step_human_says, ["ASR:All done here."])
+        self.assertTrue(proto.seen_audio_b64[1])
+        self.assertEqual(proto._assistant_turn_trace[-1]["heard"], "ASR:All done here.")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2679,9 +2679,16 @@ def run_episode(  # noqa: C901
     proto._last_assistant_audio = None
     proto._last_human_audio = None
 
-    max_loop_ticks = proto.max_ticks + recovery_budget.allowance + (
-        proto.max_ticks * 2 if sim_clock.enabled else 0
+    max_loop_ticks = (
+        proto.max_ticks
+        + recovery_budget.allowance
+        + (proto.max_ticks * 2 if sim_clock.enabled else 0)
+        + (proto.max_ticks * 12 if sim_clock.config.action_chunk_s > 0.0 else 0)
     )
+    active_walk_cmd: str | None = None
+    active_walk_turn: Any = None
+    active_walk_cmd_before_qual: str | None = None
+    active_walk_trace: dict[str, object] | None = None
     for tick in range(max_loop_ticks):
         if sim_clock.enabled and sim_clock.budget_exceeded():
             proto._stop_reason = "max_sim_time"
@@ -2829,7 +2836,8 @@ def run_episode(  # noqa: C901
             human_audio_utt = getattr(proto, "_last_human_audio", None)
             human_audio_b64 = (
                 human_audio_utt.to_wav_b64()
-                if human_audio_utt is not None and getattr(human_audio_utt, "pcm16", b"")
+                if human_audio_utt is not None
+                and getattr(human_audio_utt, "pcm_bytes", b"")
                 else ""
             )
             msg_kwargs: dict[str, Any] = {
@@ -3029,6 +3037,30 @@ def run_episode(  # noqa: C901
         # speaks, then asks the configured Human backend to realize the new instruction.
         interaction_turn = None
         proto._last_human_scripted = False
+        resuming_walk = False
+        assistant_spoke_this_tick = bool(
+            a_out.get("mode") != "silence"
+            and (a_out.get("say") or a_out.get("partial_say"))
+        )
+        if active_walk_cmd is not None:
+            if assistant_spoke_this_tick:
+                if hasattr(env, "cancel_walk"):
+                    env.cancel_walk()
+                if active_walk_trace is not None:
+                    active_walk_trace["result"] = "preempted"
+                dlog.marker("walk_preempted", text=active_walk_cmd, ref=f"tick={tick}")
+                active_walk_cmd = None
+                active_walk_turn = None
+                active_walk_cmd_before_qual = None
+                active_walk_trace = None
+            else:
+                resuming_walk = True
+                cmd = active_walk_cmd
+                from_queue = False
+                interaction_turn = active_walk_turn
+                command_before_qualification = active_walk_cmd_before_qual
+                command_qualification = None
+                proto._last_human_say = ""
         human_frames = select_human_frames(
             fb,
             human_frame_batches,
@@ -3036,7 +3068,9 @@ def run_episode(  # noqa: C901
             int(getattr(args, "human_frame_cap", 32) or 0),
         )
         human_transcript_start = len(proto._transcript)
-        if interaction is not None:
+        if resuming_walk:
+            pass
+        elif interaction is not None:
             try:
                 cmd, from_queue, interaction_turn = _interaction_human_command(
                     proto, interaction, obs, a_out, human_frames
@@ -3114,13 +3148,15 @@ def run_episode(  # noqa: C901
                 )
                 proto._n["human_calls"] += 1
                 proto._tk["t_human_s"].append(round(proto._tadd("t_human_s", t0), 3))
-        command_before_qualification = cmd
+        command_before_qualification = (
+            command_before_qualification if resuming_walk else cmd
+        )
         command_qualification = None
-        if interaction is not None:
+        if not resuming_walk and interaction is not None:
             cmd, command_qualification = _qualify_interaction_human_command(
                 proto, interaction, cmd
             )
-        if cap is not None and interaction is not None:
+        if not resuming_walk and cap is not None and interaction is not None:
             _record_interaction_human_inputs(
                 cap,
                 ledger,
@@ -3131,11 +3167,14 @@ def run_episode(  # noqa: C901
         if proto._last_human_say:
             proto._n["human_spoke"] = proto._n.get("human_spoke", 0) + 1
             if audio_channel.enabled and audio_channel.config.human_tts:
-                proto._last_human_audio = audio_channel.process_utterance(
+                human_utt = audio_channel.process_utterance(
                     proto._last_human_say,
                     speaker="human",
                     tick=tick,
                 )
+                proto._last_human_audio = human_utt
+                if human_utt is not None and human_utt.asr_text is not None:
+                    proto._last_human_say = human_utt.delivered_text()
             dlog.utterance(
                 "human", proto._last_human_say, channel="speech", acted=bool(cmd)
             )
@@ -3162,7 +3201,7 @@ def run_episode(  # noqa: C901
                 ),
             )
         if cmd:
-            if interaction is not None:
+            if interaction is not None and not resuming_walk:
                 human_row = proto._transcript[-1] if proto._transcript else {}
                 action_trace = {
                     "tick": tick,
@@ -3306,24 +3345,54 @@ def run_episode(  # noqa: C901
         )
         watch_failure_audit = _watch_action_failure_audit_enabled(interaction)
         action_retry_invalid_before = int(proto._n.get("action_retry_invalid", 0))
-        obs, step_attempts, step_exc = _run_model_human_action_attempts(
-            env,
-            proto,
-            cmd,
-            obs,
-            retry_enabled=model_human_retry,
-            classify_failures=model_human_retry or watch_failure_audit,
-            invalidate_classified_failures=(
-                model_human_retry
-                or (watch_failure_audit and not recovery_budget.assistant_has_spoken)
-            ),
-        )
+        if resuming_walk and hasattr(env, "resume_walk"):
+            step_exc = None
+            t_step0 = time.perf_counter()
+            try:
+                obs = env.resume_walk()
+            except Exception as exc:  # noqa: BLE001
+                step_exc = exc
+                step_attempts = [
+                    {
+                        "attempt": 1,
+                        "command": cmd,
+                        "failures": ["command_rejected"],
+                        "error": str(exc)[:200],
+                    }
+                ]
+            else:
+                _outs_r, bad_r = _step_outcomes_and_failures(obs)
+                step_attempts = [
+                    {
+                        "attempt": 1,
+                        "command": cmd,
+                        "failures": list(bad_r),
+                        "_observation": obs,
+                    }
+                ]
+            proto._tk["t_step_s"].append(round(proto._tadd("t_step_s", t_step0), 3))
+        else:
+            obs, step_attempts, step_exc = _run_model_human_action_attempts(
+                env,
+                proto,
+                cmd,
+                obs,
+                retry_enabled=model_human_retry,
+                classify_failures=model_human_retry or watch_failure_audit,
+                invalidate_classified_failures=(
+                    model_human_retry
+                    or (watch_failure_audit and not recovery_budget.assistant_has_spoken)
+                ),
+            )
+        walk_in_progress = bool(obs.get("walk_in_progress")) if step_exc is None else False
         if watch_failure_audit and len(step_attempts) > 1:
             proto._n["watch_action_retry_attempts"] = (
                 proto._n.get("watch_action_retry_attempts", 0) + len(step_attempts) - 1
             )
         if sched:
             allot = sched[min(tick, len(sched) - 1)]
+            if walk_in_progress:
+                allot = min(allot, 2)
             fb.per_interval = max(1, allot) if clamp else allot
         visible_attempt = next(
             (
@@ -3415,7 +3484,14 @@ def run_episode(  # noqa: C901
                 )
         else:
             step_frame_count = 0
-        action_dt_s = sim_clock.advance_for_action(step_frame_count, command=cmd)
+        is_chunk_step = bool(walk_in_progress or resuming_walk)
+        action_dt_s = sim_clock.advance_for_action(
+            step_frame_count, command=cmd, is_chunk=is_chunk_step
+        )
+        if resuming_walk and not walk_in_progress:
+            sim_clock.total_actions += 1
+            if sim_clock.in_flight is not None:
+                sim_clock.in_flight.actions_elapsed_while_inflight += 1
         if (
             sim_clock.enabled
             and sim_clock.config.barge_in
@@ -3523,12 +3599,46 @@ def run_episode(  # noqa: C901
             raise
         sc = obs.get("score", {}) or {}
         _outs, bad = _step_outcomes_and_failures(obs)
+        if walk_in_progress:
+            active_walk_cmd = cmd
+            active_walk_turn = interaction_turn
+            active_walk_cmd_before_qual = command_before_qualification
+            if interaction is not None and proto._human_action_trace:
+                active_walk_trace = proto._human_action_trace[-1]
+                active_walk_trace["result"] = "walk_in_progress"
+            recovery_budget.semantic_ticks = max(
+                0, recovery_budget.semantic_ticks - 1
+            )
+            proto._n["walk_chunks_emitted"] = (
+                proto._n.get("walk_chunks_emitted", 0) + 1
+            )
+            dlog.marker(
+                "walk_chunk",
+                text=cmd,
+                ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+            )
+            continue
+        if resuming_walk:
+            active_walk_cmd = None
+            active_walk_turn = None
+            active_walk_cmd_before_qual = None
+            active_walk_trace = None
         if interaction is not None:
             released_human_say = _release_interaction_human_speech_after_action(
                 proto, succeeded=not bad
             )
             if released_human_say:
                 proto._n["human_spoke"] = proto._n.get("human_spoke", 0) + 1
+                if audio_channel.enabled and audio_channel.config.human_tts:
+                    human_utt = audio_channel.process_utterance(
+                        released_human_say,
+                        speaker="human",
+                        tick=tick,
+                    )
+                    proto._last_human_audio = human_utt
+                    if human_utt is not None and human_utt.asr_text is not None:
+                        released_human_say = human_utt.delivered_text()
+                        proto._last_human_say = released_human_say
                 dlog.utterance(
                     "human",
                     released_human_say,
@@ -4005,7 +4115,11 @@ def _open_or_switch(env: Any, scene: str, args: argparse.Namespace) -> tuple[Any
 
     if env is None:
         env = IsaacEnv(
-            scene, seed=int(args.seed), render_obs=True, active_gpu=int(args.active_gpu)
+            scene,
+            seed=int(args.seed),
+            render_obs=True,
+            active_gpu=int(args.active_gpu),
+            action_chunk_s=float(getattr(args, "action_chunk_s", 0.0) or 0.0),
         )
         return env, env.open()
     return env, env.switch_scene(scene, int(args.seed))

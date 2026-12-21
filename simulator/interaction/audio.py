@@ -302,13 +302,18 @@ class KokoroTTSAdapter(TTSAdapter):
 
     def _ensure_pipeline(self) -> Any:
         if self._pipeline is None:
+            import inspect
+
             try:
                 from kokoro import KPipeline  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise RuntimeError(
                     "Kokoro TTS requires the 'kokoro' package (pip install kokoro soundfile)"
                 ) from exc
-            self._pipeline = KPipeline(lang_code="a")
+            kwargs: dict[str, Any] = {"lang_code": "a"}
+            if "device" in inspect.signature(KPipeline.__init__).parameters:
+                kwargs["device"] = "cpu"
+            self._pipeline = KPipeline(**kwargs)
         return self._pipeline
 
     def synthesize(self, text: str, speaker: str = "assistant") -> AudioUtterance:
@@ -536,13 +541,26 @@ class WhisperTokenizerAdapter(AudioTokenizerAdapter):
 
     def _ensure_model(self) -> Any:
         if self._model is None:
+            import inspect
+
             try:
                 from faster_whisper import WhisperModel  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise RuntimeError(
                     "Whisper ASR bridge requires 'faster-whisper' (pip install faster-whisper)"
                 ) from exc
-            self._model = WhisperModel(self.config.whisper_model)
+            download_root = os.environ.get("FASTER_WHISPER_CACHE") or os.path.join(
+                os.environ.get("HF_HOME", "/mmfs1/gscratch/krishna/dan29/hf"),
+                "faster-whisper",
+            )
+            kwargs: dict[str, Any] = {
+                "device": "cpu",
+                "compute_type": "int8",
+                "download_root": download_root,
+            }
+            if "local_files_only" in inspect.signature(WhisperModel.__init__).parameters:
+                kwargs["local_files_only"] = os.environ.get("HF_HUB_OFFLINE") == "1"
+            self._model = WhisperModel(self.config.whisper_model, **kwargs)
         return self._model
 
     def encode(self, utterance: AudioUtterance) -> AudioUtterance:

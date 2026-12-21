@@ -90,6 +90,11 @@ for _arm in "${_arm_arr[@]}"; do
         --tts-mode kokoro --audio-tokenizer-mode whisper --human-tts \
         --save-audio-dir "${OUT_ROOT}/05_oracle_kokoro_whisper/audio"
       ;;
+    06_oracle_chunk1s)
+      run_arm "06_oracle_chunk1s" \
+        --latency-mode fixed --fixed-latency-s 0.5 \
+        --action-chunk-s 1.0 --tts-mode off
+      ;;
     *)
       echo "ERROR: unknown arm '${_arm}'" >&2
       exit 2

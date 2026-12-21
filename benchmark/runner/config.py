@@ -84,6 +84,7 @@ class BenchmarkConfig:
     min_action_duration_s: float = 0.5
     max_sim_time_s: float = 0.0
     barge_in: bool = False
+    action_chunk_s: float = 0.0
     tts_mode: str = "off"
     audio_tokenizer_mode: str = "off"
     human_tts: bool = False
@@ -130,6 +131,7 @@ class BenchmarkConfig:
                         "render_fps": self.render_fps,
                         "min_action_duration_s": self.min_action_duration_s,
                         "max_sim_time_s": self.max_sim_time_s,
+                        "action_chunk_s": self.action_chunk_s,
                     }
                 }
                 if self.latency_mode != "off"
@@ -181,6 +183,7 @@ _RUNTIME_KEYS = {
     "min_action_duration_s",
     "max_sim_time_s",
     "barge_in",
+    "action_chunk_s",
     "tts_mode",
     "audio_tokenizer_mode",
     "human_tts",
@@ -606,6 +609,9 @@ def _runtime_fields(
         ),
         "max_sim_time_s": _finite_float(value("max_sim_time_s", 0.0), "max_sim_time_s"),
         "barge_in": _boolean(value("barge_in", False), "barge_in"),
+        "action_chunk_s": _finite_float(
+            value("action_chunk_s", 0.0), "action_chunk_s"
+        ),
         "tts_mode": _text(value("tts_mode", "off"), "tts_mode"),
         "audio_tokenizer_mode": _text(
             value("audio_tokenizer_mode", "off"), "audio_tokenizer_mode"
@@ -907,6 +913,7 @@ def _validate_runtime_types(config: BenchmarkConfig) -> None:
         "latency_scale",
         "min_action_duration_s",
         "max_sim_time_s",
+        "action_chunk_s",
     ):
         val = getattr(config, name)
         if type(val) not in {int, float} or not math.isfinite(val) or val < 0:
