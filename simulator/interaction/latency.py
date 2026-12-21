@@ -308,7 +308,12 @@ class SimulationClock:
         if item.audio_utterance is not None and hasattr(
             item.audio_utterance, "slice_by_fraction"
         ):
-            prefix = item.audio_utterance.slice_by_fraction(frac).text
+            sliced = item.audio_utterance.slice_by_fraction(frac)
+            prefix = (
+                sliced.delivered_text()
+                if hasattr(sliced, "delivered_text")
+                else sliced.text
+            )
         else:
             words = str(item.a_out.get("say") or "").strip().split()
             prefix = " ".join(words[: max(1, int(len(words) * frac))]) if words else ""
@@ -386,13 +391,22 @@ class SimulationClock:
         if frac >= 1.0:
             return None
         self.in_flight = None
-        full_text = str(item.a_out.get("say") or "").strip()
+        if item.audio_utterance is not None and hasattr(
+            item.audio_utterance, "delivered_text"
+        ):
+            full_text = str(item.audio_utterance.delivered_text() or "").strip()
+        else:
+            full_text = str(item.a_out.get("say") or "").strip()
         truncated_audio = None
         if item.audio_utterance is not None and hasattr(
             item.audio_utterance, "slice_by_fraction"
         ):
             truncated_audio = item.audio_utterance.slice_by_fraction(frac)
-            played_prefix = truncated_audio.text
+            played_prefix = (
+                truncated_audio.delivered_text()
+                if hasattr(truncated_audio, "delivered_text")
+                else truncated_audio.text
+            )
         else:
             words = full_text.split()
             if frac <= 0.0 or not words:

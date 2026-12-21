@@ -610,6 +610,28 @@ class IsaacAgentLoop:
             img = img.resize((max(1, round(w * s)), max(1, round(h * s))))
         return img
 
+    def _frame_b64(self, b64: str) -> str:
+        """Downscale a base64 PNG to ``frame_max_side`` and return base64 PNG bytes."""
+        if not isinstance(b64, str) or not b64:
+            return b64
+        m = getattr(self, "frame_max_side", 0) or 0
+        if not m:
+            return b64
+        try:
+            import io as _io
+
+            img = _b64_to_pil(b64)
+            if max(img.size) <= m:
+                return b64
+            w, h = img.size
+            s = m / float(max(w, h))
+            img = img.resize((max(1, round(w * s)), max(1, round(h * s))))
+            buf = _io.BytesIO()
+            img.save(buf, format="PNG", compress_level=1)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            return b64
+
     @staticmethod
     def _humanize_task(task: str) -> str:
         """Scene key -> a readable goal phrase for the prompts (e.g. "bt_picking_up_trash" -> "picking up
@@ -2373,6 +2395,7 @@ class IsaacAgentLoop:
         audio_wav_b64: str = "",
         preempted_walk: str = "",
         last_cmd_error: str = "",
+        goal_text: str = "",
     ) -> list[dict]:
         """Build one Mode 2 embodied-Assistant turn (egocentric FPV + supervisor speech/audio)."""
         content: list[dict] = []
@@ -2412,7 +2435,11 @@ class IsaacAgentLoop:
         content.append({"type": "text", "text": "\n".join(lines)})
         if first:
             task = self._humanize_task(obs.get("task", ""))
-            goal_phrase = assistant_goal(task, obs.get("goal") or [])
+            goal_phrase = (
+                str(goal_text).strip()
+                if str(goal_text or "").strip()
+                else assistant_goal(task, obs.get("goal") or [])
+            )
             human_persona = getattr(self, "_human_persona", None)
             persona_block = (
                 human_persona.assistant_block() if human_persona is not None else ""
@@ -2444,15 +2471,19 @@ class IsaacAgentLoop:
         if done:
             say = re.sub(r"\$done\$", "", say, flags=re.I).strip()
         objs = obs.get("objects") or []
+        held_now = sorted(obs.get("held", []))
         cmds = self._extract_commands(scope, objs) if scope.strip() else []
         if cmds:
             guard_reason = human_action_mechanical_guard(
                 scope,
                 cmds,
-                held_object_keys=sorted(obs.get("held", [])),
+                held_object_keys=held_now,
             )
             if guard_reason:
+                self._last_cmd_error = f"Action rejected by guard: {guard_reason}"
                 cmds = []
+            else:
+                cmds = [self._repair_one_arg_put(c, held_now) for c in cmds]
         return cmds, say, done
 
     def _supervisor_prompt(
@@ -2463,16 +2494,21 @@ class IsaacAgentLoop:
         partial_prefix: str = "",
         active_action: str = "",
         supervisor_view: str = "tpv",
+        goal_text: str = "",
     ) -> tuple[str, str]:
         """Build Mode 2 Human Supervisor prompt without leaking internal handle IDs."""
         task = self._humanize_task(obs.get("task", ""))
-        goal_text = assistant_goal(task, obs.get("goal") or [])
+        resolved_goal = (
+            str(goal_text).strip()
+            if str(goal_text or "").strip()
+            else assistant_goal(task, obs.get("goal") or [])
+        )
         human_persona = getattr(self, "_human_persona", None)
         persona_card = (
             human_persona.human_card() if human_persona is not None else ""
         )
         system = human_supervisor_system(
-            goal_text,
+            resolved_goal,
             persona_human_card=persona_card,
             supervisor_view=supervisor_view,
         )
@@ -2505,6 +2541,7 @@ class IsaacAgentLoop:
         partial_prefix: str = "",
         active_action: str = "",
         supervisor_view: str = "tpv",
+        goal_text: str = "",
     ) -> dict:
         """Query the Human Supervisor HTTP endpoint and parse control directive."""
         system, user_text = self._supervisor_prompt(
@@ -2513,15 +2550,21 @@ class IsaacAgentLoop:
             partial_prefix=partial_prefix,
             active_action=active_action,
             supervisor_view=supervisor_view,
+            goal_text=goal_text,
         )
         msg: dict[str, Any] = {"role": "user", "text": user_text}
-        frames = (
+        raw_frames = (
             list(supervisor_frames)
             if supervisor_frames is not None
             else (
                 list(obs.get("tpv_frames") or [])
                 or self._obs_frames(obs)
             )
+        )
+        frames = (
+            [self._frame_b64(fb) for fb in raw_frames]
+            if hasattr(self, "_frame_b64")
+            else raw_frames
         )
         if frames:
             msg["images_b64"] = frames
@@ -2542,9 +2585,6 @@ class IsaacAgentLoop:
         ).strip()
         low = cleaned.lower()
         self._last_human_raw = raw[:400]
-        if "$done$" in low:
-            self._n["mode_done"] = self._n.get("mode_done", 0) + 1
-            return {"mode": "done", "say": "", "done": True, "raw": raw}
         for tok, mode in (("$error$", "error"), ("$interrupt$", "interrupt")):
             idx = low.find(tok)
             if idx >= 0:
@@ -2554,6 +2594,9 @@ class IsaacAgentLoop:
                 ).strip()
                 self._n[f"supervisor_{mode}"] = self._n.get(f"supervisor_{mode}", 0) + 1
                 return {"mode": mode, "say": say, "done": False, "raw": raw}
+        if "$done$" in low:
+            self._n["mode_done"] = self._n.get("mode_done", 0) + 1
+            return {"mode": "done", "say": "", "done": True, "raw": raw}
         if "$silent$" in low:
             self._n["mode_silence"] = self._n.get("mode_silence", 0) + 1
             return {"mode": "silence", "say": "", "done": False, "raw": raw}

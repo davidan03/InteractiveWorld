@@ -1186,6 +1186,149 @@ class EmbodiedAssistantTest(unittest.TestCase):
                 )
             )
 
+    def test_mode2_supervisor_prefers_error_interrupt_over_done_substring(self) -> None:
+        proto = object.__new__(IsaacAgentLoop)
+        proto._n = {}
+        proto._human_persona = None
+        proto._supervisor_prompt = lambda *a, **kw: ("sys", "usr")
+        proto._obs_frames = lambda o: []
+        proto._request_human_completion = lambda req, say, nf: {
+            "text": "$interrupt$ You are not $done$ yet, grab the cup."
+        }
+        out = proto._supervisor_turn({"objects": []}, "", [])
+        self.assertFalse(out["done"])
+        self.assertEqual(out["mode"], "interrupt")
+        self.assertIn("grab the cup", out["say"])
+
+    def test_mode2_parse_repairs_one_arg_put_and_reports_guard_error(self) -> None:
+        proto = object.__new__(IsaacAgentLoop)
+        proto._last_cmd_error = ""
+        proto._extract_commands = lambda scope, objs: [scope.strip()]
+        proto._repair_one_arg_put = lambda cmd, held: (
+            f"[PutInside] <{held[0]}> (1) <chiller> (1)"
+            if cmd == "[PutInside] <chiller> (1)" and held
+            else cmd
+        )
+        cmds, _say, _done = proto._parse_embodied_assistant(
+            "<action>[PutInside] <chiller> (1)</action><speak></speak>",
+            {"objects": ["milk", "chiller"], "held": ["milk"]},
+        )
+        self.assertEqual(cmds, ["[PutInside] <milk> (1) <chiller> (1)"])
+        cmds_bad, _say2, _done2 = proto._parse_embodied_assistant(
+            "<action>[Grab] <a> (1)\n[Grab] <b> (1)</action><speak></speak>",
+            {"objects": ["a", "b"], "held": ["x"]},
+        )
+        self.assertEqual(cmds_bad, [])
+        self.assertTrue(proto._last_cmd_error.startswith("Action rejected by guard:"))
+
+    def test_mode2_clears_last_assistant_say_uses_perf_counter_and_handles_outcome_fail(self) -> None:
+        seen_sup_say: list[str] = []
+        seen_goal_texts: list[str] = []
+
+        class _FailOutcomeEnv:
+            action_chunk_s = 0.0
+            _counters = {"motion_frames_last": 12}
+
+            def capture_score_baseline(self) -> dict:
+                return {"success": False}
+
+            def step(self, cmd: str) -> dict:
+                del cmd
+                return {
+                    "frames": ["f1"],
+                    "tpv_frames": ["t1"],
+                    "objects": ["cup"],
+                    "held": [],
+                    "walk_in_progress": False,
+                    "outcomes": [{"primitive": "grab", "reason": "OUT_OF_REACH", "ok": False}],
+                    "score": {"success": False},
+                }
+
+        class _Mode2CheckProto:
+            per_interval = 4
+            max_frames = 32
+            max_ticks = 4
+            _n: dict = {}
+            _tk: dict = {"t_gen_s": []}
+            _transcript: list = []
+
+            def _obs_frames(self, obs: dict) -> list:
+                return list(obs.get("frames") or [])
+
+            def _supervisor_turn(self, obs, assistant_say, sup_frames, **kw) -> dict:
+                del obs, sup_frames
+                seen_sup_say.append(assistant_say)
+                seen_goal_texts.append(kw.get("goal_text", ""))
+                return {"mode": "silence", "say": "", "done": False, "raw": "$silent$"}
+
+            def _embodied_assistant_messages(self, *a, **kw) -> list[dict]:
+                seen_goal_texts.append(kw.get("goal_text", ""))
+                return [{"role": "user", "content": "act"}]
+
+            def _parse_embodied_assistant(self, raw: str, obs: dict):
+                del obs
+                if "Grab" in raw:
+                    return (["[Grab] <cup> (1)", "[Walk] <table_1> (1)"], "Checking cup.", False)
+                return ([], "", True)
+
+            def _tadd(self, key: str, t0: float) -> float:
+                import time
+
+                dt = time.perf_counter() - t0
+                self._n[key] = self._n.get(key, 0.0) + dt
+                return dt
+
+        proto = _Mode2CheckProto()
+        proto._n = {}
+        proto._tk = {"t_gen_s": []}
+        proto._transcript = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dlog = DialogueLog(str(Path(tmpdir) / "d.json"), task_id="T", scene="s", seed=0, arm="m2")
+            args = types.SimpleNamespace(
+                role_mode="embodied_assistant",
+                supervisor_view="tpv",
+                latency_mode="off",
+                fixed_latency_s=0.0,
+                latency_scale=1.0,
+                render_fps=12.0,
+                min_action_duration_s=0.5,
+                max_sim_time_s=0.0,
+                barge_in=True,
+                action_chunk_s=0.0,
+                tts_mode="off",
+                audio_tokenizer_mode="off",
+                tts_words_per_second=2.5,
+                human_tts=False,
+                save_audio_dir="",
+                human_persona="speed_demon",
+                human_policy_mode="persona_audit",
+                assistant_frame_cap=32,
+                human_frame_cap=32,
+            )
+            bel.run_episode(
+                _FailOutcomeEnv(),
+                proto,
+                _FakeAssistantBackend(
+                    ["<action>[Grab] <cup> (1)</action><speak>Checking cup.</speak>", "<action>$done$</action>"]
+                ),
+                dlog,
+                args,
+                {"frames": ["f0"], "tpv_frames": ["t0"], "objects": ["cup"], "held": [], "goal": ["SECRET_KEY"], "score": {"success": False}},
+                goal_text="Tidy the kitchen counter.",
+                task_id="",
+            )
+            dlog.close(stop_reason=proto._stop_reason)
+        # perf_counter delta must be small non-negative (NOT -1.77e9!)
+        self.assertGreaterEqual(proto._tk["t_gen_s"][0], 0.0)
+        self.assertLess(proto._tk["t_gen_s"][0], 60.0)
+        # Non-exception OUT_OF_REACH must increment step_refused and clear pending queue
+        self.assertEqual(proto._n.get("step_refused", 0), 1)
+        self.assertEqual(proto._pending_cmds, [])
+        # last_assistant_say delivered once then cleared
+        self.assertEqual(seen_sup_say.count("Checking cup."), 1)
+        # Safe goal_text propagated to both agents
+        self.assertTrue(all(g == "Tidy the kitchen counter." for g in seen_goal_texts))
+
 
 if __name__ == "__main__":
     unittest.main()

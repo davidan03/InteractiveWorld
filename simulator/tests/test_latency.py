@@ -1543,9 +1543,9 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             )
         finally:
             audio_mod.build_tts_adapter = orig_tts
-        # Same single in-flight utterance must NOT preempt every subsequent walk chunk
-        self.assertEqual(proto._n.get("walk_preempted", 0), 1)
-        self.assertEqual(len(env.cancelled), 1)
+        # 1 partial_say preemption + at most 1 full-delivery preemption (NOT once per chunk!)
+        self.assertLessEqual(proto._n.get("walk_preempted", 0), 2)
+        self.assertLessEqual(len(env.cancelled), 2)
 
     def test_thinking_phase_question_repeat_does_not_barge_in_deadlock(self) -> None:
         class _AskLoopProto(_MockProto):
@@ -1586,6 +1586,127 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertLessEqual(proto._n.get("barge_in_count", 0), 1)
         self.assertEqual(proto._stop_reason, "assistant_done")
         self.assertLessEqual(proto.ask_calls, 2)
+
+    def test_interrupt_in_flight_uses_whisper_asr_delivered_text(self) -> None:
+        from simulator.interaction.audio import AudioUtterance
+
+        utt = AudioUtterance(
+            speaker="assistant",
+            text="Put the red mug down right now please",
+            sample_rate=16000,
+            duration_s=4.0,
+            pcm_bytes=b"\x00\x00" * 160,
+            asr_text="Stop put mug down",
+        )
+        clock = SimulationClock(LatencyConfig(mode="fixed", fixed_delay_s=1.0, barge_in=True))
+        clock.schedule_response(
+            tick=0,
+            a_out={"mode": "interrupt", "say": utt.delivered_text()},
+            measured_gen_s=1.0,
+            speech_duration_s=4.0,
+            audio_utterance=utt,
+        )
+        clock.advance_for_action(36)  # sim_time_s = 3.0 -> frac = 0.5
+        partial = clock.partial_playback_prefix()
+        self.assertIsNotNone(partial)
+        assert partial is not None
+        self.assertEqual(partial[1], "Stop put")
+        rec = clock.interrupt_in_flight(1, human_say="Got it")
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec["played_prefix"], "Stop put")
+        self.assertEqual(rec["cut_off_remainder"], "mug down")
+
+    def test_full_delivery_preempts_even_after_partial_say_preemption(self) -> None:
+        from simulator.interaction.audio import AudioUtterance
+
+        class _SpeakTTS:
+            def synthesize(self, text: str, *, speaker: str):
+                return AudioUtterance(
+                    speaker=speaker,
+                    text=text,
+                    sample_rate=16000,
+                    duration_s=1.5,
+                    pcm_bytes=b"\x00\x00" * 160,
+                )
+
+        class _RewalkAfterPartialProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=8)
+                self.heard_list: list[str] = []
+                self._calls = 0
+
+            def _human_command(self, obs, say, frames):
+                del obs, frames
+                self._calls += 1
+                self.heard_list.append(say)
+                self._last_human_say = ""
+                if self._calls <= 2:
+                    return "[Walk] <kitchen> (1)"
+                return None
+
+        env = self._ChunkingMockEnv({"[Walk] <kitchen> (1)": 48}, chunk_frames=12)
+        proto = _RewalkAfterPartialProto()
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.5,
+            tts_mode="estimated",
+            barge_in=True,
+            render_fps=12.0,
+            action_chunk_s=1.0,
+        )
+        from simulator.interaction import audio as audio_mod
+
+        orig_tts = audio_mod.build_tts_adapter
+        audio_mod.build_tts_adapter = lambda cfg: _SpeakTTS()
+        try:
+            run_episode(
+                env,
+                proto,
+                _MockBackend(["$interrupt$Stop walking immediately!", "$done$"]),
+                _DummyLogger(),
+                args,
+                {"frames": ["init_0"], "held": [], "score": {"success": False}},
+            )
+        finally:
+            audio_mod.build_tts_adapter = orig_tts
+        self.assertTrue(
+            any("Stop walking immediately!" in h for h in proto.heard_list),
+            f"Delivered speech was dropped! heard_list={proto.heard_list}",
+        )
+
+    def test_rejected_step_does_not_advance_sim_clock(self) -> None:
+        class CommandParseError(ValueError):
+            pass
+
+        class _RejectEnv(_MockEnv):
+            def step(self, cmd: str) -> dict:
+                raise CommandParseError("bad syntax")
+
+        class _OnceBadProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=3)
+                self._sent = False
+
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                if not self._sent:
+                    self._sent = True
+                    return "[Bogus]"
+                return None
+
+        proto = _OnceBadProto()
+        args = _make_args(latency_mode="fixed", fixed_latency_s=0.0, min_action_duration_s=0.5)
+        run_episode(
+            _RejectEnv(frames_per_step=12),
+            proto,
+            _MockBackend(["$silent$", "$done$"]),
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(proto._sim_clock.total_actions, 0)
+        self.assertEqual(proto._sim_clock.sim_time_s, 0.0)
 
 
 if __name__ == "__main__":

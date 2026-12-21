@@ -524,6 +524,23 @@ class PassthroughTokenizerAdapter(AudioTokenizerAdapter):
         return utterance
 
 
+def _resample_float32_audio(wav: Any, src_sr: int, dst_sr: int) -> Any:
+    import numpy as np  # type: ignore[import-not-found]
+
+    if src_sr == dst_sr or getattr(wav, "size", 0) == 0:
+        return wav
+    try:
+        from scipy.signal import resample_poly  # type: ignore[import-not-found]
+
+        g = math.gcd(int(dst_sr), int(src_sr))
+        return resample_poly(wav, int(dst_sr) // g, int(src_sr) // g).astype(np.float32)
+    except ImportError:
+        n_out = max(1, int(round(wav.size * float(dst_sr) / float(src_sr))))
+        x_old = np.linspace(0.0, 1.0, num=wav.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
+        return np.interp(x_new, x_old, wav).astype(np.float32)
+
+
 class MimiTokenizerAdapter(AudioTokenizerAdapter):
     """Encodes audio into discrete neural codec tokens via Kyutai Mimi."""
 
@@ -560,8 +577,10 @@ class MimiTokenizerAdapter(AudioTokenizerAdapter):
             np.frombuffer(utterance.pcm_bytes, dtype=np.int16).astype(np.float32)
             / 32768.0
         )
+        src_sr = int(utterance.sample_rate or DEFAULT_SAMPLE_RATE)
+        wav = _resample_float32_audio(wav, src_sr, 24000)
         inputs = extractor(
-            raw_audio=wav, sampling_rate=utterance.sample_rate, return_tensors="pt"
+            raw_audio=wav, sampling_rate=24000, return_tensors="pt"
         )
         with torch.no_grad():
             codes = model.encode(inputs["input_values"]).audio_codes
@@ -606,8 +625,10 @@ class EncodecTokenizerAdapter(AudioTokenizerAdapter):
             np.frombuffer(utterance.pcm_bytes, dtype=np.int16).astype(np.float32)
             / 32768.0
         )
+        src_sr = int(utterance.sample_rate or DEFAULT_SAMPLE_RATE)
+        wav = _resample_float32_audio(wav, src_sr, 24000)
         inputs = processor(
-            raw_audio=wav, sampling_rate=utterance.sample_rate, return_tensors="pt"
+            raw_audio=wav, sampling_rate=24000, return_tensors="pt"
         )
         with torch.no_grad():
             encoded = model.encode(inputs["input_values"], inputs.get("padding_mask"))
