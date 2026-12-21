@@ -37,7 +37,12 @@ MODEL_PRICING_PER_1M_USD: dict[str, tuple[float, float, float]] = {
     "o4-mini": (1.10, 0.275, 4.40),
     "gpt-6-luna": (0.25, 0.0625, 2.00),
     "gpt-6.1-terra": (0.50, 0.125, 4.00),
+    "gpt-6-sol": (2.50, 0.625, 15.00),
+    "gpt-6.1-sol": (2.50, 0.625, 15.00),
     "gpt-6.2-sol": (2.50, 0.625, 15.00),
+    "gpt-6-astra": (8.00, 0.40, 40.00),
+    "gpt-6.2-astra": (8.00, 0.40, 40.00),
+    "gpt-6.3-astra": (8.00, 0.40, 40.00),
 }
 
 _MEM_LOCK = threading.Lock()
