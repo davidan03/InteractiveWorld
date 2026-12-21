@@ -48,7 +48,7 @@ _SYMBOLIC_ATTRS: tuple[str, ...] = (
 )
 # Dynamic attrs created lazily by the placement producers (may be absent until first use); snapshot +
 # restore only when present (set at build time in episode_runtime, and lazily in semantic_executor).
-_DYNAMIC_ATTRS: tuple[str, ...] = ("_space_assign", "_into_placed")
+_DYNAMIC_ATTRS: tuple[str, ...] = ("_space_assign", "_into_placed", "object_rest_pose")
 
 # Keep the complete planning contract together. Some arrays are not normally mutated in place, but the
 # live grid can be replaced after an object or openable moves; restoring only ``occ`` then combines the
@@ -86,6 +86,7 @@ class _EntitySnap:
     )
     swing_sign: object | None = None
     leaf_signs: object | None = None
+    rigid_state: tuple[bool, object | None, object | None] | None = None
 
 
 @dataclass
@@ -138,8 +139,21 @@ def snapshot(scene: "SceneState") -> EpisodeSnapshot:
 
 def _snap_entity(stage, xc, e: "Entity") -> _EntitySnap:
     pose = None
+    rigid_state = None
     if stage is not None and xc is not None and _is_movable_entity(e) and e.prim_path:
         pose = _read_prim_pose(stage, xc, e.prim_path)
+        try:
+            from pxr import UsdPhysics
+
+            prim = stage.GetPrimAtPath(e.prim_path)
+            if prim is not None and prim.IsValid() and prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                rigid = UsdPhysics.RigidBodyAPI(prim)
+                attr = rigid.GetKinematicEnabledAttr()
+                was_kinematic = bool(attr.Get()) if attr and attr.HasAuthoredValue() else False
+                vel, ang_vel = _read_rigid_motion(rigid)
+                rigid_state = (was_kinematic, vel, ang_vel)
+        except ImportError:
+            pass
     return _EntitySnap(
         xy=e.xy,
         z=e.z,
@@ -149,6 +163,7 @@ def _snap_entity(stage, xc, e: "Entity") -> _EntitySnap:
         pose=pose,
         swing_sign=copy.deepcopy(getattr(e, "swing_sign", None)),
         leaf_signs=copy.deepcopy(getattr(e, "leaf_signs", None)),
+        rigid_state=rigid_state,
     )
 
 
@@ -232,7 +247,24 @@ def restore(
         elif hasattr(e, "leaf_signs"):
             delattr(e, "leaf_signs")
         if stage is not None and es.pose is not None and e.prim_path:
-            _write_prim_pose(stage, e.prim_path, es.pose)
+            if es.rigid_state is not None:
+                import physics_human as ph
+                from pxr import UsdPhysics
+
+                prim = stage.GetPrimAtPath(e.prim_path)
+                if prim is not None and prim.IsValid():
+                    was_kinematic, vel, ang_vel = es.rigid_state
+                    ph.set_rigid_kinematic(prim, True)
+                    _write_prim_pose(stage, e.prim_path, es.pose)
+                    ph.set_rigid_kinematic(prim, bool(was_kinematic))
+                    if vel is not None:
+                        UsdPhysics.RigidBodyAPI(prim).GetVelocityAttr().Set(vel)
+                    if ang_vel is not None:
+                        UsdPhysics.RigidBodyAPI(prim).GetAngularVelocityAttr().Set(ang_vel)
+                else:
+                    _write_prim_pose(stage, e.prim_path, es.pose)
+            else:
+                _write_prim_pose(stage, e.prim_path, es.pose)
     _restore_free_dynamic(stage, snap.free_dynamic)
     cworld = getattr(scene, "cworld", None)
     if cworld is not None:
