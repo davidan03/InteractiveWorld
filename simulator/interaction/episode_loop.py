@@ -2669,6 +2669,7 @@ def run_episode(  # noqa: C901
         ),
     )
     fresh_frames = True
+    assistant_pending_intervals = 0
     assistant_frame_batches: list[list] = []
     human_frame_batches: list[list] = []
     recovery_observation_snapshot: dict[str, object] | None = None
@@ -2878,13 +2879,22 @@ def run_episode(  # noqa: C901
                 handed = []
                 msgs = []
         else:
-            handed, omitted_opening_frames = _assistant_frame_batch(
-                fb,
-                tick,
-                fresh_frames,
-                interaction,
-                int(getattr(args, "assistant_frame_cap", 0) or 0),
-            )
+            assistant_has_fresh = bool(fresh_frames or assistant_pending_intervals > 0)
+            a_cap = int(getattr(args, "assistant_frame_cap", 0) or 0)
+            if tick != 0 and assistant_pending_intervals > 1 and hasattr(fb, "recent_frames"):
+                handed = fb.recent_frames(assistant_pending_intervals)
+                if a_cap > 0 and len(handed) > a_cap:
+                    handed = handed[-a_cap:]
+                omitted_opening_frames = 0
+            else:
+                handed, omitted_opening_frames = _assistant_frame_batch(
+                    fb,
+                    tick,
+                    assistant_has_fresh,
+                    interaction,
+                    a_cap,
+                )
+            assistant_pending_intervals = 0
             _assert_initial_interaction_frame_cap(args, handed, tick, interaction)
             assistant_frame_batches.append(list(handed))
             human_handed, _ = _assistant_frame_batch(
@@ -2937,7 +2947,7 @@ def run_episode(  # noqa: C901
             msgs = _with_declare_clause(
                 proto._assistant_messages(assistant_view, **msg_kwargs)
             )
-            if not fresh_frames:
+            if not assistant_has_fresh:
                 proto._n["idle_textonly_turns"] += 1
             fresh_frames = False
             heard_this_tick = heard
@@ -3547,6 +3557,7 @@ def run_episode(  # noqa: C901
                 proto._vis_absorb(attempt_observation)
                 dlog.advance_frames(len(rendered_frames))
                 fb.add_interval(rendered_frames, _obs_frame_segs(attempt_observation))
+                assistant_pending_intervals += 1
                 ledger.note(
                     fb,
                     f"tick{tick}:attempt{attempt_index}:{cmd}",
@@ -4408,12 +4419,13 @@ def _run_embodied_assistant_episode(
             env.action_chunk_s = _saved_chunk_s
 
     score_baseline_captured = interaction is None
-    if interaction is not None and not continuous_watch:
-        obs = {**obs, "score": env.capture_score_baseline()}
-        assert_unscored_state(obs, "TaskPack setup handoff")
-        score_baseline_captured = True
     if interaction is not None:
-        proto._n["score_baseline_captured"] = int(score_baseline_captured)
+        obs = {**obs, "score": env.capture_score_baseline()}
+        if not continuous_watch:
+            assert_unscored_state(obs, "TaskPack setup handoff")
+        score_baseline_captured = True
+        proto._n["score_baseline_captured"] = 1
+        proto._n["score_baseline_tick"] = 0
 
     max_loop_ticks = (
         proto.max_ticks
@@ -4422,6 +4434,8 @@ def _run_embodied_assistant_episode(
     )
     semantic_ticks = 0
     fresh_frames = True
+    sup_pending_intervals = 0
+    fpv_pending_intervals = 0
     first_assistant_turn = True
     active_walk_cmd: str | None = None
     preempted_walk_cmd = ""
@@ -4503,9 +4517,18 @@ def _run_embodied_assistant_episode(
 
         # 2. Query Human Supervisor if idle and fresh frames (or speech) arrived
         if not sim_clock.has_in_flight and (
-            fresh_frames or tick == 0 or assistant_spoke_this_turn
+            fresh_frames or sup_pending_intervals > 0 or tick == 0 or assistant_spoke_this_turn
         ):
-            sup_frames = supervisor_fb.delta() if tick > 0 else supervisor_fb.fed_frames()
+            if tick == 0:
+                sup_frames = supervisor_fb.fed_frames()
+            elif sup_pending_intervals > 1 and hasattr(supervisor_fb, "recent_frames"):
+                sup_frames = supervisor_fb.recent_frames(sup_pending_intervals)
+                h_cap = int(getattr(args, "human_frame_cap", 32) or 0)
+                if h_cap > 0 and len(sup_frames) > h_cap:
+                    sup_frames = sup_frames[-h_cap:]
+            else:
+                sup_frames = supervisor_fb.delta()
+            sup_pending_intervals = 0
             if not sup_frames:
                 sup_frames = _select_mode2_supervisor_frames(
                     proto, obs, supervisor_view
@@ -4592,9 +4615,16 @@ def _run_embodied_assistant_episode(
                     active_walk_cmd = None
         else:
             if not proto._pending_cmds or just_interrupted:
-                a_frames = (
-                    fpv_fb.delta() if not first_assistant_turn else fpv_fb.fed_frames()
-                )
+                if first_assistant_turn:
+                    a_frames = fpv_fb.fed_frames()
+                elif fpv_pending_intervals > 1 and hasattr(fpv_fb, "recent_frames"):
+                    a_frames = fpv_fb.recent_frames(fpv_pending_intervals)
+                    a_cap = int(getattr(args, "assistant_frame_cap", 0) or 0)
+                    if a_cap > 0 and len(a_frames) > a_cap:
+                        a_frames = a_frames[-a_cap:]
+                else:
+                    a_frames = fpv_fb.delta()
+                fpv_pending_intervals = 0
                 if not a_frames:
                     a_frames = proto._obs_frames(obs)
                 msgs = proto._embodied_assistant_messages(
@@ -4682,7 +4712,15 @@ def _run_embodied_assistant_episode(
 
         if new_obs is not None:
             obs = new_obs
-            n_frames = len(proto._obs_frames(obs))
+            raw_motion_frames = int(
+                (getattr(env, "_counters", None) or {}).get("motion_frames_last", 0)
+                or 0
+            )
+            n_frames = (
+                raw_motion_frames
+                if raw_motion_frames > 0
+                else len(proto._obs_frames(obs))
+            )
             if sim_clock.enabled:
                 sim_clock.advance_for_action(
                     n_frames, command=executed_cmd, is_chunk=is_chunk_step
@@ -4691,6 +4729,8 @@ def _run_embodied_assistant_episode(
             supervisor_fb.add_interval(
                 _select_mode2_supervisor_frames(proto, obs, supervisor_view), []
             )
+            fpv_pending_intervals += 1
+            sup_pending_intervals += 1
             fresh_frames = True
             if (obs.get("score") or {}).get("success") and proto._n.get(
                 "first_goal_tick"

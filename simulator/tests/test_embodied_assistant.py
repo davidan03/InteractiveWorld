@@ -753,6 +753,150 @@ class EmbodiedAssistantTest(unittest.TestCase):
             self.assertIn("embodied_assistant", md2)
             self.assertIn("| 3 |", md2)
 
+    def test_mode2_sets_score_baseline_and_uses_motion_frames_last(self) -> None:
+        from simulator.interaction import episode_loop as bel
+
+        class _MotionCountEnv:
+            def __init__(self) -> None:
+                self._counters = {"motion_frames_last": 12}
+
+            def capture_score_baseline(self) -> dict:
+                return {"success": False, "progress_positive": 0.0}
+
+            def step(self, cmd: str) -> dict:
+                del cmd
+                self._counters["motion_frames_last"] = 12
+                return {
+                    "frame": "f1",
+                    "frames": ["f1", "f2", "f3", "f4"],
+                    "tpv_frame": "t1",
+                    "tpv_frames": ["t1", "t2", "t3", "t4"],
+                    "objects": ["cup"],
+                    "held": [],
+                    "score": {"success": False},
+                    "walk_in_progress": False,
+                }
+
+        class _Mode2Proto:
+            def __init__(self) -> None:
+                self.max_ticks = 3
+                self.per_interval = 4
+                self.max_frames = 64
+                self._n: dict = {}
+                self._tk: dict = {"t_gen_s": []}
+                self._pending_cmds: list[str] = []
+                self._transcript: list[dict] = []
+                self._assistant_turn_trace: list[dict] = []
+                self._human_action_trace: list[dict] = []
+                self._last_cmd_error = ""
+                self._stop_reason = ""
+                self._last_human_audio = None
+                self._last_assistant_audio = None
+                self._persona = types.SimpleNamespace(
+                    name="speed_demon",
+                    role="human_supervisor",
+                    kokoro_voice="am_puck",
+                    kokoro_speed=1.2,
+                )
+
+            def _obs_frames(self, obs: dict) -> list:
+                return list(obs.get("frames") or [])
+
+            def _supervisor_turn(self, *args, **kwargs) -> dict:
+                return {"mode": "silence", "say": "", "done": False, "raw": "$silent$"}
+
+            def _embodied_assistant_messages(self, *args, **kwargs) -> list[dict]:
+                return [{"role": "user", "content": "act"}]
+
+            def _parse_embodied_assistant(self, raw: str, obs: dict):
+                if "Walk" in raw:
+                    return (["[Walk] <cup> (1)"], "", False)
+                return ([], "", True)
+
+            def _tadd(self, key: str, t0: float) -> float:
+                del key, t0
+                return 0.0
+
+        class _SeqBackend:
+            def __init__(self) -> None:
+                self._outs = [
+                    "<action>[Walk] <cup> (1)</action>",
+                    "<action>$done$</action>",
+                ]
+
+            def generate(self, msgs: list[dict]) -> str:
+                del msgs
+                return self._outs.pop(0) if self._outs else "<action>$done$</action>"
+
+        class _Log:
+            def set_tick(self, _t: int) -> None:
+                pass
+
+            def marker(self, *a, **kw) -> None:
+                pass
+
+            def silence(self, *a, **kw) -> None:
+                pass
+
+            def command(self, *a, **kw) -> None:
+                pass
+
+            def utterance(self, *a, **kw) -> None:
+                pass
+
+        interaction = types.SimpleNamespace(
+            spec=types.SimpleNamespace(family="WATCH", continuous_watch=True),
+            opening=types.SimpleNamespace(continuous_watch=True, actions=()),
+            instruction_text="Move the cup",
+            human_persona=None,
+            is_continuous_watch=True,
+        )
+        args = types.SimpleNamespace(
+            role_mode="embodied_assistant",
+            supervisor_view="tpv",
+            latency_mode="measured",
+            fixed_latency_s=0.0,
+            latency_scale=1.0,
+            render_fps=12.0,
+            min_action_duration_s=0.5,
+            max_sim_time_s=0.0,
+            barge_in=True,
+            action_chunk_s=1.0,
+            tts_mode="off",
+            audio_tokenizer_mode="off",
+            tts_words_per_second=2.5,
+            human_tts=False,
+            save_audio_dir="",
+            human_persona="speed_demon",
+            human_policy_mode="persona_audit",
+            assistant_frame_cap=32,
+            human_frame_cap=32,
+        )
+        env = _MotionCountEnv()
+        proto = _Mode2Proto()
+        bel.run_episode(
+            env,
+            proto,
+            _SeqBackend(),
+            _Log(),
+            args,
+            {
+                "frame": "f0",
+                "frames": ["f0"],
+                "tpv_frame": "t0",
+                "tpv_frames": ["t0"],
+                "objects": ["cup"],
+                "held": [],
+                "score": {"success": False},
+            },
+            task_id="",
+            interaction=interaction,
+        )
+        self.assertEqual(proto._n.get("score_baseline_captured"), 1)
+        self.assertEqual(proto._n.get("score_baseline_tick"), 0)
+        # 12 motion_frames_last @ 12 fps = 1.0s (NOT 4 sampled obs frames = 0.333s)
+        self.assertAlmostEqual(proto._sim_clock.sim_time_s, 1.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

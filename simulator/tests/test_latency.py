@@ -1449,6 +1449,50 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertIn("Remark 2.", combined)
         self.assertIn("Remark 3.", combined)
 
+    def test_assistant_receives_accrued_frames_after_inflight_ticks(self) -> None:
+        # Regression for Wave 1 job 44469190: after in-flight wait/delivery ticks
+        # cleared fresh_frames, every subsequent assistant dispatch received 0 images!
+        class _FrameTrackingProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(
+                    max_ticks=8,
+                    initial_pending_cmds=[
+                        "[Walk] <counter> (1)",
+                        "[Grab] <mug> (1)",
+                        "[Wait]",
+                    ],
+                )
+                self.seen_frame_counts: list[int] = []
+
+            def _assistant_messages(self, view: dict, *, first: bool, frames: list, heard: str) -> list[dict]:
+                self.seen_frame_counts.append(len(frames))
+                return [{"role": "user", "content": f"nf={len(frames)} heard={heard}"}]
+
+        env = _MockEnv(frames_per_step=12)
+        proto = _FrameTrackingProto()
+        backend = _MockBackend(["$interrupt$Watch out.", "$silent$", "$done$"])
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=2.0,
+            render_fps=12.0,
+            min_action_duration_s=1.0,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+            task_id="",
+        )
+        # First dispatch sees init_0 (1 frame). Subsequent dispatch after in-flight
+        # wait + delivery ticks must see the accrued action intervals (> 0 frames!).
+        self.assertGreaterEqual(len(proto.seen_frame_counts), 2)
+        self.assertEqual(proto.seen_frame_counts[0], 1)
+        self.assertGreater(proto.seen_frame_counts[1], 0)
+        self.assertGreaterEqual(proto.seen_frame_counts[1], 8)
+
 
 if __name__ == "__main__":
     unittest.main()

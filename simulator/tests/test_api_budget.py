@@ -45,6 +45,8 @@ class ApiBudgetTest(unittest.TestCase):
         self.assertEqual(pricing_for_model("gpt-4.1-mini-2025-04-14"), (0.40, 0.10, 1.60))
         self.assertEqual(pricing_for_model("gpt-4.1-2025-04-14"), (2.00, 0.50, 8.00))
         self.assertEqual(pricing_for_model("gpt-6-luna"), (0.25, 0.0625, 2.00))
+        self.assertEqual(pricing_for_model("gpt-5.4"), (2.50, 0.25, 15.00))
+        self.assertEqual(pricing_for_model("gpt-5.4-mini"), (0.75, 0.075, 4.50))
         self.assertEqual(pricing_for_model("unknown-frontier-model"), (2.50, 0.625, 10.00))
 
         # OpenAI usage with cached tokens
