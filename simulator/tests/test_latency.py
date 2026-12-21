@@ -1493,6 +1493,100 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertGreater(proto.seen_frame_counts[1], 0)
         self.assertGreaterEqual(proto.seen_frame_counts[1], 8)
 
+    def test_single_assistant_utterance_preempts_active_walk_at_most_once(self) -> None:
+        from simulator.interaction.audio import AudioUtterance
+
+        class _SpeakTTS:
+            def synthesize(self, text: str, *, speaker: str):
+                return AudioUtterance(
+                    speaker=speaker,
+                    text=text,
+                    sample_rate=16000,
+                    duration_s=6.0,
+                    pcm_bytes=b"\x00\x00" * 160,
+                )
+
+        class _RewalkProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=8)
+                self._calls = 0
+
+            def _human_command(self, obs, say, frames):
+                self._calls += 1
+                self._last_human_say = ""
+                if self._calls <= 4:
+                    return "[Walk] <kitchen> (1)"
+                return None
+
+        env = self._ChunkingMockEnv({"[Walk] <kitchen> (1)": 48}, chunk_frames=12)
+        proto = _RewalkProto()
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.5,
+            tts_mode="estimated",
+            barge_in=True,
+            render_fps=12.0,
+            action_chunk_s=1.0,
+        )
+        from simulator.interaction import audio as audio_mod
+
+        orig_tts = audio_mod.build_tts_adapter
+        audio_mod.build_tts_adapter = lambda cfg: _SpeakTTS()
+        try:
+            run_episode(
+                env,
+                proto,
+                _MockBackend(["$interrupt$Slow down and turn around now please.", "$done$"]),
+                _DummyLogger(),
+                args,
+                {"frames": ["init_0"], "held": [], "score": {"success": False}},
+            )
+        finally:
+            audio_mod.build_tts_adapter = orig_tts
+        # Same single in-flight utterance must NOT preempt every subsequent walk chunk
+        self.assertEqual(proto._n.get("walk_preempted", 0), 1)
+        self.assertEqual(len(env.cancelled), 1)
+
+    def test_thinking_phase_question_repeat_does_not_barge_in_deadlock(self) -> None:
+        class _AskLoopProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=6)
+                self.ask_calls = 0
+
+            def _human_command(self, obs, say, frames):
+                if say and "blue box" in say.lower():
+                    self._last_human_say = ""
+                    return "[Wait]"
+                self.ask_calls += 1
+                self._last_human_say = "Where is the large blue box located?"
+                return ""
+
+        env = _MockEnv(frames_per_step=12)
+        proto = _AskLoopProto()
+        backend = _MockBackend(
+            ["$interrupt$The blue box is on the left counter.", "$done$"]
+        )
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=6.0,
+            barge_in=True,
+            render_fps=12.0,
+            min_action_duration_s=1.0,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        # At most 1 barge-in when the first question arrives while the initial empty-heard
+        # dispatch is thinking; repeated re-polling during thinking MUST be suppressed.
+        self.assertLessEqual(proto._n.get("barge_in_count", 0), 1)
+        self.assertEqual(proto._stop_reason, "assistant_done")
+        self.assertLessEqual(proto.ask_calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

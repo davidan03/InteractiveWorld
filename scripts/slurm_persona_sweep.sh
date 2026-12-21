@@ -137,12 +137,12 @@ if [[ "${WARM_MATRIX}" == "1" ]]; then
   /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 - \
     "${MATRIX_JSON}" "${OUT_ROOT}" "${TASK_IDS}" "${PERSONAS}" "${STAMP}" \
     "${ASSISTANT_MODEL}" "${HUMAN_MODEL}" "${HUMAN_POLICY_MODE}" \
-    "${ACTION_CHUNK_S}" "${SEED}" -- "${MATRIX_EXTRA[@]}" <<'PY'
+    "${ACTION_CHUNK_S}" "${VIDEO_MODE}" "${SEED}" -- "${MATRIX_EXTRA[@]}" <<'PY'
 import json, sys
 argv = sys.argv[1:]
 sep = argv.index("--")
 fixed, extra = argv[:sep], argv[sep + 1:]
-matrix_json, out_root, task_ids_s, personas_s, stamp, a_model, h_model, policy_mode, chunk_s, seed = fixed
+matrix_json, out_root, task_ids_s, personas_s, stamp, a_model, h_model, policy_mode, chunk_s, video_mode, seed = fixed
 task_ids = [t for t in task_ids_s.split(",") if t]
 personas = [p for p in personas_s.split(",") if p]
 arms = []
@@ -159,6 +159,7 @@ for idx, persona in enumerate(personas, start=1):
 spec = {
     "output_root": out_root,
     "task_ids": task_ids,
+    "video_mode": video_mode,
     "common_argv": [
         "--assistant", "model",
         "--assistant-provider", "openai",

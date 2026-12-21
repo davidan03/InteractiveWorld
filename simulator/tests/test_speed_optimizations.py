@@ -653,6 +653,61 @@ class SpeedOptimizationsTest(unittest.TestCase):
             self.assertIn("03_mode2", proc.stdout)
             self.assertIn("Role", proc.stdout)
 
+    def test_run_arm_matrix_invokes_build_videos_when_enabled(self) -> None:
+        from benchmark.evaluation import run_arm_matrix as ram
+        from benchmark.evaluation import run_taskpack as rt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_root = Path(tmp) / "matrix"
+            spec = {
+                "output_root": str(out_root),
+                "task_ids": ["WATCH-103004"],
+                "video_mode": "all",
+                "common_argv": [
+                    "--assistant",
+                    "oracle-verbal",
+                    "--active-gpu",
+                    "0",
+                    "--seed",
+                    "0",
+                ],
+                "arms": [{"name": "01_a", "extra_argv": ["--tag-prefix", "A"]}],
+            }
+            frozen = types.SimpleNamespace(pack={"task_id": "WATCH-103004"})
+            fake_env = types.SimpleNamespace(
+                has_active_walk=False, action_chunk_s=0.0, render_tpv=False
+            )
+            fake_record = {
+                "task_id": "WATCH-103004",
+                "eval_valid": True,
+                "benchmark_usable": True,
+                "task_goal": {"met": True, "progress": 1.0, "n": 1},
+                "native_taskpack_outcome": {"strict_success": True},
+                "counters": {"eval_valid": True},
+            }
+            vid_calls: list[tuple[int, str, str]] = []
+
+            with patch.object(
+                rt, "load_frozen_tasks", return_value=[frozen]
+            ), patch.object(
+                rt, "_open_taskpack_scene", return_value=(fake_env, {"t": 0})
+            ), patch.object(
+                rt, "_run_one_task", return_value=(fake_env, fake_record)
+            ), patch.object(
+                rt, "_finish_process", side_effect=lambda _e, rc, _h: rc
+            ), patch.object(
+                rt, "_make_assistant", return_value=types.SimpleNamespace(close=lambda: None)
+            ), patch(
+                "benchmark.runner.video.build_videos",
+                side_effect=lambda recs, out_d, cfg: vid_calls.append(
+                    (len(recs), str(out_d), cfg.mode)
+                ),
+            ):
+                rc = ram.run_matrix(spec, hard_exit=False, dry_run=False)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(vid_calls, [(1, str(out_root / "01_a" / "videos"), "all")])
+
 
 if __name__ == "__main__":
     unittest.main()

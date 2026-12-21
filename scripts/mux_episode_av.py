@@ -5,21 +5,41 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Mux timestamped 16 kHz episode WAV utterances onto an FPV MP4 demo video.
+"""Mux timestamped episode WAV utterances onto an observation MP4 video.
 
-Reads ``audio_dir/tickXXXX_{assistant,human}.wav`` alongside an episode's
-``*_eval.json`` (which records ``sim_time_s`` / delivery timestamps) and overlays
-spoken clips onto a silent FPV ``.mp4`` using ``ffmpeg`` (or ``imageio_ffmpeg``).
+Synchronizes ``audio_dir/tickXXXX_{assistant,human}.wav`` to the observation
+video's rendered frame timeline (from ``*_io/index.json`` via
+``benchmark.runner.video._collect_frames``), filters out undelivered in-flight
+clips using ``*_dialogue.json``, trims barged-in clips to their played fraction,
+prevents artificial overlap between sequential non-barge-in clips, and pads
+video/audio cleanly instead of truncating with ``-shortest``.
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
+import re
 import shutil
 import subprocess
+import sys
+import wave
 from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+
+@dataclass(frozen=True)
+class ClipSpec:
+    start_s: float
+    path: Path
+    duration_s: float = 0.0
+    trim_duration_s: float | None = None
+    allow_overlap: bool = False
 
 
 def find_ffmpeg() -> str:
@@ -29,9 +49,9 @@ def find_ffmpeg() -> str:
     for candidate in (
         Path("/mmfs1/gscratch/krishna/dan29/bin/ffmpeg"),
         *sorted(
-            Path("/mmfs1/gscratch/krishna/dan29/isaac-sim-5.1-pydeps/imageio_ffmpeg/binaries").glob(
-                "ffmpeg-*"
-            )
+            Path(
+                "/mmfs1/gscratch/krishna/dan29/isaac-sim-5.1-pydeps/imageio_ffmpeg/binaries"
+            ).glob("ffmpeg-*")
         ),
     ):
         if candidate.is_file():
@@ -46,13 +66,170 @@ def find_ffmpeg() -> str:
         ) from exc
 
 
-def collect_timed_clips(
-    audio_dir: Path, eval_json: Path | None = None
-) -> list[tuple[float, Path]]:
-    """Pair WAV files in ``audio_dir`` with start times in seconds."""
+def _wav_duration_s(path: Path) -> float:
+    try:
+        with wave.open(str(path), "rb") as wf:
+            sr = wf.getframerate()
+            if sr <= 0:
+                return 0.0
+            return wf.getnframes() / float(sr)
+    except (OSError, wave.Error, EOFError):
+        return 0.0
+
+
+def _probe_video_duration_s(video_in: Path, ffmpeg_bin: str) -> float | None:
+    if not video_in.is_file() or video_in.stat().st_size == 0:
+        return None
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-nostdin", "-i", str(video_in)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+    if not match:
+        return None
+    h, m, s = int(match.group(1)), int(match.group(2)), float(match.group(3))
+    return h * 3600.0 + m * 60.0 + s
+
+
+def _parse_wav_tick_speaker(wav: Path) -> tuple[int, str]:
+    parts = wav.stem.split("_")
+    tick_str = parts[0].replace("tick", "")
+    tick = int(tick_str) if tick_str.isdigit() else 0
+    speaker = parts[1].lower() if len(parts) > 1 else "assistant"
+    return tick, speaker
+
+
+def _tick_to_video_time_map(
+    io_index: Path | None, video_fps: float
+) -> tuple[dict[int, float], float | None]:
+    """Map episode tick -> first frame timestamp (s) in the rendered observation MP4."""
+    if io_index is None or not io_index.is_file() or video_fps <= 0.0:
+        return {}, None
+    try:
+        index = json.loads(io_index.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}, None
+    if not isinstance(index, dict):
+        return {}, None
+    try:
+        from benchmark.runner.video import _collect_frames
+
+        frames = _collect_frames(io_index.parent, index)
+    except Exception:
+        return {}, None
+    if not frames:
+        return {}, None
+    tick_to_t: dict[int, float] = {}
+    for frame_idx, frame in enumerate(frames):
+        turn = frame.get("turn")
+        if isinstance(turn, int) and turn not in tick_to_t:
+            tick_to_t[turn] = frame_idx / float(video_fps)
+    return tick_to_t, len(frames) / float(video_fps)
+
+
+def _interpolate_video_time(tick: int, tick_to_t: dict[int, float]) -> float | None:
+    if not tick_to_t:
+        return None
+    if tick in tick_to_t:
+        return tick_to_t[tick]
+    keys = sorted(tick_to_t)
+    if tick <= keys[0]:
+        return tick_to_t[keys[0]]
+    if tick >= keys[-1]:
+        return tick_to_t[keys[-1]]
+    lo = max(k for k in keys if k < tick)
+    hi = min(k for k in keys if k > tick)
+    alpha = (tick - lo) / float(hi - lo)
+    return tick_to_t[lo] + alpha * (tick_to_t[hi] - tick_to_t[lo])
+
+
+def _load_dialogue_deliveries(
+    dialogue_json: Path | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """Return ``(spoken_utterances, barge_in_markers)`` or ``None`` if unavailable."""
+    if dialogue_json is None or not dialogue_json.is_file():
+        return None
+    try:
+        data = json.loads(dialogue_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    events = data.get("events") if isinstance(data, dict) else None
+    if not isinstance(events, list):
+        return None
+    utterances: list[dict[str, Any]] = []
+    barge_ins: list[dict[str, Any]] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        kind = ev.get("kind")
+        meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+        if kind == "utterance":
+            # Exclude raw Mode 2 pre-fix command entries (`meta={"ok": True}`) and opening prompt
+            if "ok" in meta and "channel" not in meta:
+                continue
+            if meta.get("channel") == "opening":
+                continue
+            text = str(ev.get("text") or "").strip()
+            if not text:
+                continue
+            speaker = str(ev.get("speaker") or "").lower()
+            tick = ev.get("tick")
+            if isinstance(tick, int) and speaker in ("assistant", "human"):
+                utterances.append({"tick": tick, "speaker": speaker, "text": text})
+        elif kind == "marker" and ev.get("marker") == "assistant_barge_in":
+            tick = ev.get("tick")
+            txt = str(ev.get("text") or "")
+            frac_m = re.search(r"played=([0-9]+(?:\.[0-9]+)?)", txt)
+            frac = float(frac_m.group(1)) if frac_m else 0.0
+            if isinstance(tick, int):
+                barge_ins.append({"tick": tick, "played_fraction": frac})
+    return utterances, barge_ins
+
+
+def _load_report_video_fps(arm_dir: Path, task_id: str, default_fps: float = 4.0) -> float:
+    report_path = arm_dir / "report.json"
+    if not report_path.is_file():
+        return default_fps
+    try:
+        rep = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default_fps
+    for task in rep.get("tasks") or []:
+        if task.get("task_id") == task_id:
+            vid = task.get("video") if isinstance(task.get("video"), dict) else {}
+            fps = vid.get("fps")
+            if isinstance(fps, (int, float)) and fps > 0:
+                return float(fps)
+    return default_fps
+
+
+def _find_matching_file(arm_dir: Path, task_id: str, pattern: str) -> Path | None:
+    for p in sorted(arm_dir.rglob(pattern)):
+        if task_id in str(p):
+            return p
+    return None
+
+
+def collect_timed_clip_specs(
+    audio_dir: Path,
+    eval_json: Path | None = None,
+    *,
+    io_index: Path | None = None,
+    dialogue_json: Path | None = None,
+    video_fps: float = 4.0,
+    min_gap_s: float = 0.25,
+) -> list[ClipSpec]:
+    """Build non-overlapping, frame-synced ``ClipSpec`` entries for episode WAVs."""
     deliveries_by_tick: dict[int, float] = {}
+    barge_in_by_dispatch_tick: dict[int, float] = {}
     if eval_json is not None and eval_json.is_file():
-        data: dict[str, Any] = json.loads(eval_json.read_text())
+        data: dict[str, Any] = json.loads(eval_json.read_text(encoding="utf-8"))
         for turn in data.get("assistant_turns") or []:
             lat = turn.get("latency") if isinstance(turn, dict) else None
             if isinstance(lat, dict):
@@ -61,61 +238,213 @@ def collect_timed_clips(
                     lat.get("inference_latency_s", 0.0)
                 )
                 deliveries_by_tick[tick] = start_s
-        for row in (data.get("counters") or {}).get("latency_deliveries") or []:
+        counters = data.get("counters") or {}
+        for row in counters.get("latency_deliveries") or []:
             tick = int(row.get("dispatched_at_tick", 0))
             start_s = float(row.get("dispatched_at_s", 0.0)) + float(
                 row.get("inference_latency_s", 0.0)
             )
             deliveries_by_tick.setdefault(tick, start_s)
+        for row in counters.get("latency_barge_ins") or []:
+            tick = int(row.get("dispatched_at_tick", -1))
+            if tick >= 0:
+                barge_in_by_dispatch_tick[tick] = float(
+                    row.get("played_fraction", 0.0) or 0.0
+                )
 
-    clips: list[tuple[float, Path]] = []
+    tick_to_video_t, _ = _tick_to_video_time_map(io_index, video_fps)
+    dlg = _load_dialogue_deliveries(dialogue_json)
+    used_utt_idx: set[int] = set()
+    used_bi_idx: set[int] = set()
+
+    specs: list[ClipSpec] = []
     fallback_t = 0.0
+    prev_end_s = -min_gap_s
     for wav in sorted(audio_dir.glob("tick*.wav")):
-        stem = wav.stem
-        tick_str = stem.split("_", 1)[0].replace("tick", "")
-        tick = int(tick_str) if tick_str.isdigit() else len(clips)
-        start_s = deliveries_by_tick.get(tick, fallback_t)
-        clips.append((max(0.0, start_s), wav))
-        fallback_t = max(fallback_t, start_s) + 2.0
-    return clips
+        wav_tick, speaker = _parse_wav_tick_speaker(wav)
+        dur_s = _wav_duration_s(wav)
+        delivered_tick: int | None = None
+        trim_s: float | None = None
+        is_barged = False
+
+        if dlg is not None:
+            utterances, barge_ins = dlg
+            # Match chronologically to next delivered utterance from same speaker at tick >= wav_tick
+            matched_utt_i: int | None = None
+            for i, u in enumerate(utterances):
+                if i in used_utt_idx:
+                    continue
+                if u["speaker"] == speaker and u["tick"] >= wav_tick:
+                    matched_utt_i = i
+                    break
+            if matched_utt_i is not None:
+                used_utt_idx.add(matched_utt_i)
+                delivered_tick = utterances[matched_utt_i]["tick"]
+            elif speaker == "assistant":
+                matched_bi_i: int | None = None
+                for i, bi in enumerate(barge_ins):
+                    if i in used_bi_idx:
+                        continue
+                    if bi["tick"] >= wav_tick:
+                        matched_bi_i = i
+                        break
+                if matched_bi_i is not None:
+                    used_bi_idx.add(matched_bi_i)
+                    frac = float(barge_ins[matched_bi_i]["played_fraction"])
+                    if frac <= 0.0:
+                        # Canceled during thinking before any audio played
+                        continue
+                    delivered_tick = barge_ins[matched_bi_i]["tick"]
+                    if frac < 1.0 and dur_s > 0.0:
+                        trim_s = max(0.05, dur_s * frac)
+                        is_barged = True
+                else:
+                    # Undelivered in-flight clip (e.g., episode ended before delivery)
+                    continue
+            else:
+                # Undelivered human clip
+                continue
+        else:
+            if speaker == "assistant" and wav_tick in barge_in_by_dispatch_tick:
+                frac = barge_in_by_dispatch_tick[wav_tick]
+                if frac <= 0.0:
+                    continue
+                if frac < 1.0 and dur_s > 0.0:
+                    trim_s = max(0.05, dur_s * frac)
+                    is_barged = True
+
+        mapped_t: float | None = None
+        if tick_to_video_t:
+            ref_tick = delivered_tick if delivered_tick is not None else wav_tick
+            mapped_t = _interpolate_video_time(ref_tick, tick_to_video_t)
+        if mapped_t is None:
+            if wav_tick in deliveries_by_tick:
+                mapped_t = deliveries_by_tick[wav_tick]
+            else:
+                mapped_t = fallback_t
+
+        start_s = max(0.0, float(mapped_t))
+        if not is_barged and specs and start_s < prev_end_s + min_gap_s:
+            start_s = prev_end_s + min_gap_s
+        effective_dur = trim_s if trim_s is not None else dur_s
+        specs.append(
+            ClipSpec(
+                start_s=start_s,
+                path=wav,
+                duration_s=dur_s,
+                trim_duration_s=trim_s,
+                allow_overlap=is_barged,
+            )
+        )
+        prev_end_s = max(prev_end_s, start_s + effective_dur)
+        fallback_t = max(fallback_t, start_s + max(effective_dur, 2.0))
+    return specs
+
+
+def collect_timed_clips(
+    audio_dir: Path,
+    eval_json: Path | None = None,
+    *,
+    io_index: Path | None = None,
+    dialogue_json: Path | None = None,
+    video_fps: float = 4.0,
+) -> list[tuple[float, Path]]:
+    """Backward-compatible wrapper returning ``(start_s, wav_path)`` pairs."""
+    return [
+        (spec.start_s, spec.path)
+        for spec in collect_timed_clip_specs(
+            audio_dir,
+            eval_json,
+            io_index=io_index,
+            dialogue_json=dialogue_json,
+            video_fps=video_fps,
+        )
+    ]
 
 
 def build_ffmpeg_command(
     video_in: Path,
-    clips: list[tuple[float, Path]],
+    clips: list[tuple[float, Path]] | list[ClipSpec],
     video_out: Path,
     ffmpeg_bin: str = "ffmpeg",
+    *,
+    video_duration_s: float | None = None,
 ) -> list[str]:
     if not clips:
         raise ValueError("no WAV clips found to mux")
+    specs: list[ClipSpec] = [
+        c if isinstance(c, ClipSpec) else ClipSpec(start_s=c[0], path=c[1], duration_s=_wav_duration_s(c[1]))
+        for c in clips
+    ]
     cmd = [ffmpeg_bin, "-y", "-i", str(video_in)]
     filter_parts: list[str] = []
     mix_labels: list[str] = []
-    for idx, (start_s, wav_path) in enumerate(clips, start=1):
-        cmd.extend(["-i", str(wav_path)])
-        delay_ms = int(round(start_s * 1000.0))
+    max_audio_end_s = 0.0
+    for idx, spec in enumerate(specs, start=1):
+        cmd.extend(["-i", str(spec.path)])
+        delay_ms = int(round(max(0.0, spec.start_s) * 1000.0))
         label = f"a{idx}"
-        filter_parts.append(f"[{idx}:a]adelay={delay_ms}|{delay_ms}[{label}]")
+        chain: list[str] = []
+        if spec.trim_duration_s is not None and spec.trim_duration_s > 0.0:
+            chain.append(f"atrim=0:{spec.trim_duration_s:.3f},asetpts=PTS-STARTPTS")
+            eff_dur = spec.trim_duration_s
+        else:
+            eff_dur = spec.duration_s
+        chain.append(f"adelay={delay_ms}|{delay_ms}")
+        filter_parts.append(f"[{idx}:a]{','.join(chain)}[{label}]")
         mix_labels.append(f"[{label}]")
-    filter_parts.append(
-        f"{''.join(mix_labels)}amix=inputs={len(clips)}:duration=longest:normalize=0[aout]"
+        max_audio_end_s = max(max_audio_end_s, max(0.0, spec.start_s) + eff_dur)
+
+    mix_expr = (
+        f"{''.join(mix_labels)}amix=inputs={len(specs)}:duration=longest:normalize=0"
     )
-    cmd.extend(
-        [
-            "-filter_complex",
-            ";".join(filter_parts),
-            "-map",
-            "0:v",
-            "-map",
-            "[aout]",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-shortest",
-            str(video_out),
-        ]
-    )
+    pad_video_s = 0.0
+    if video_duration_s is not None and video_duration_s > 0.0:
+        if max_audio_end_s <= video_duration_s:
+            filter_parts.append(f"{mix_expr},apad=whole_dur={video_duration_s:.3f}[aout]")
+        else:
+            pad_video_s = max_audio_end_s - video_duration_s + 0.25
+            filter_parts.append(f"{mix_expr}[aout]")
+    else:
+        filter_parts.append(f"{mix_expr}[aout]")
+
+    cmd.extend(["-filter_complex", ";".join(filter_parts)])
+    if pad_video_s > 0.0:
+        cmd.extend(
+            [
+                "-map",
+                "0:v",
+                "-map",
+                "[aout]",
+                "-vf",
+                f"tpad=stop_mode=clone:stop_duration={pad_video_s:.3f}",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                str(video_out),
+            ]
+        )
+    else:
+        cmd.extend(
+            [
+                "-map",
+                "0:v",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                str(video_out),
+            ]
+        )
     return cmd
 
 
@@ -129,18 +458,19 @@ def _find_eval_json(arm_dir: Path, task_id: str) -> Path | None:
     return None
 
 
-def _discover_arm_jobs(arm_dir: Path) -> list[tuple[Path, Path, Path | None, Path]]:
+def _discover_arm_jobs(
+    arm_dir: Path,
+) -> list[tuple[Path, Path, Path | None, Path | None, Path | None, float, Path]]:
     videos_dir = arm_dir / "videos"
     audio_root = arm_dir / "audio"
     out_dir = arm_dir / "videos_av"
     if not videos_dir.is_dir():
         return []
     mp4s = sorted(videos_dir.glob("*.mp4"))
-    jobs: list[tuple[Path, Path, Path | None, Path]] = []
+    jobs: list[tuple[Path, Path, Path | None, Path | None, Path | None, float, Path]] = []
     for mp4 in mp4s:
         stem = mp4.stem
         task_audio_dir: Path | None = None
-        eval_json: Path | None = None
         task_id = stem
         if audio_root.is_dir():
             exact = audio_root / stem
@@ -158,21 +488,37 @@ def _discover_arm_jobs(arm_dir: Path) -> list[tuple[Path, Path, Path | None, Pat
                     and any(audio_root.glob("tick*.wav"))
                 ):
                     task_audio_dir = audio_root
-        eval_json = _find_eval_json(arm_dir, task_id)
         if task_audio_dir is None:
             continue
-        jobs.append((mp4, task_audio_dir, eval_json, out_dir / f"{stem}_av.mp4"))
+        eval_json = _find_eval_json(arm_dir, task_id)
+        io_index = _find_matching_file(arm_dir, task_id, "index.json")
+        dialogue_json = _find_matching_file(arm_dir, task_id, "*_dialogue.json")
+        video_fps = _load_report_video_fps(arm_dir, task_id, default_fps=4.0)
+        jobs.append(
+            (
+                mp4,
+                task_audio_dir,
+                eval_json,
+                io_index,
+                dialogue_json,
+                video_fps,
+                out_dir / f"{stem}_av.mp4",
+            )
+        )
     return jobs
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Overlay episode WAV clips onto an FPV MP4 video."
+        description="Overlay episode WAV clips onto an observation MP4 video."
     )
     parser.add_argument("--arm-dir", type=Path, default=None)
     parser.add_argument("--video", type=Path, default=None)
     parser.add_argument("--audio-dir", type=Path, default=None)
     parser.add_argument("--eval-json", type=Path, default=None)
+    parser.add_argument("--io-index", type=Path, default=None)
+    parser.add_argument("--dialogue-json", type=Path, default=None)
+    parser.add_argument("--video-fps", type=float, default=4.0)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
@@ -185,32 +531,85 @@ def main(argv: list[str] | None = None) -> int:
             print(f"No muxable video+audio pairs found under {args.arm_dir}")
             return 0
         ffmpeg_bin = "ffmpeg" if args.dry_run else find_ffmpeg()
-        for video_in, audio_dir, eval_json, video_out in jobs:
-            clips = collect_timed_clips(audio_dir, eval_json)
-            if not clips:
-                print(f"Skipping {video_in.name}: no WAV clips in {audio_dir}")
+        for (
+            video_in,
+            audio_dir,
+            eval_json,
+            io_index,
+            dialogue_json,
+            video_fps,
+            video_out,
+        ) in jobs:
+            specs = collect_timed_clip_specs(
+                audio_dir,
+                eval_json,
+                io_index=io_index,
+                dialogue_json=dialogue_json,
+                video_fps=video_fps,
+            )
+            if not specs:
+                print(f"Skipping {video_in.name}: no delivered WAV clips in {audio_dir}")
                 continue
-            cmd = build_ffmpeg_command(video_in, clips, video_out, ffmpeg_bin=ffmpeg_bin)
+            _, io_vid_dur = _tick_to_video_time_map(io_index, video_fps)
+            vid_dur = (
+                io_vid_dur
+                if io_vid_dur is not None
+                else (
+                    None
+                    if args.dry_run
+                    else _probe_video_duration_s(video_in, ffmpeg_bin)
+                )
+            )
+            cmd = build_ffmpeg_command(
+                video_in,
+                specs,
+                video_out,
+                ffmpeg_bin=ffmpeg_bin,
+                video_duration_s=vid_dur,
+            )
             if args.dry_run:
                 print(" ".join(cmd))
             else:
                 video_out.parent.mkdir(parents=True, exist_ok=True)
                 subprocess.run(cmd, check=True)
-                print(f"Muxed {len(clips)} clip(s) -> {video_out}")
+                print(f"Muxed {len(specs)} clip(s) -> {video_out}")
         return 0
 
     if args.video is None or args.audio_dir is None or args.output is None:
-        parser.error("either --arm-dir or all of --video, --audio-dir, --output are required")
+        parser.error(
+            "either --arm-dir or all of --video, --audio-dir, --output are required"
+        )
 
-    clips = collect_timed_clips(args.audio_dir, args.eval_json)
+    specs = collect_timed_clip_specs(
+        args.audio_dir,
+        args.eval_json,
+        io_index=args.io_index,
+        dialogue_json=args.dialogue_json,
+        video_fps=args.video_fps,
+    )
+    if not specs:
+        print(f"Skipping {args.video.name}: no delivered WAV clips in {args.audio_dir}")
+        return 0
     ffmpeg_bin = "ffmpeg" if args.dry_run else find_ffmpeg()
-    cmd = build_ffmpeg_command(args.video, clips, args.output, ffmpeg_bin=ffmpeg_bin)
+    _, io_vid_dur = _tick_to_video_time_map(args.io_index, args.video_fps)
+    vid_dur = (
+        io_vid_dur
+        if io_vid_dur is not None
+        else (None if args.dry_run else _probe_video_duration_s(args.video, ffmpeg_bin))
+    )
+    cmd = build_ffmpeg_command(
+        args.video,
+        specs,
+        args.output,
+        ffmpeg_bin=ffmpeg_bin,
+        video_duration_s=vid_dur,
+    )
     if args.dry_run:
         print(" ".join(cmd))
         return 0
     args.output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(cmd, check=True)
-    print(f"Muxed {len(clips)} clip(s) -> {args.output}")
+    print(f"Muxed {len(specs)} clip(s) -> {args.output}")
     return 0
 
 

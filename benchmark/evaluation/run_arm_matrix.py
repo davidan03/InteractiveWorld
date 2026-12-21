@@ -218,11 +218,16 @@ def run_matrix(
                 }
                 for name, a, out_dir, res_path in parsed_arms
             ],
+            "video_mode": str(spec.get("video_mode") or "off").strip().lower(),
         }
         print(json.dumps(summary, indent=2), flush=True)
         return 0
 
     any_arm_needs_tpv = any(_arm_needs_tpv(a) for _, a, _, _ in parsed_arms)
+    video_mode = str(spec.get("video_mode") or "off").strip().lower()
+    if video_mode not in ("off", "failures", "all"):
+        raise rt.TaskPackEvalError(f"unsupported video_mode {video_mode!r}")
+    arm_records: dict[str, list[dict[str, Any]]] = {name: [] for name, _, _, _ in parsed_arms}
     gateways: dict[tuple[Any, ...], Any] = {}
     probed_gateways: set[tuple[Any, ...]] = set()
     probed_assistants: set[tuple[Any, ...]] = set()
@@ -362,6 +367,7 @@ def run_matrix(
                         break
                 with open(arm.results_path, "a", encoding="utf-8") as handle:
                     handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+                arm_records[arm.name].append(record)
                 print(
                     f"[arm_matrix][{arm.name}] "
                     + json.dumps(record, ensure_ascii=False),
@@ -370,6 +376,15 @@ def run_matrix(
                 rc = max(rc, 1 if record.get("error") else 0)
             if budget_aborted:
                 break
+        if video_mode != "off":
+            from benchmark.runner.video import VideoConfig, build_videos
+
+            vcfg = VideoConfig(mode=video_mode)
+            for name, _arm_args, _worker_out, _res_path in parsed_arms:
+                recs = arm_records.get(name) or []
+                if recs:
+                    out_dir = output_root / name / "videos"
+                    build_videos(recs, out_dir, vcfg)
     finally:
         for arm in runtimes:
             try:

@@ -2736,9 +2736,20 @@ def run_episode(  # noqa: C901
         + (proto.max_ticks * 12 if sim_clock.config.action_chunk_s > 0.0 else 0)
     )
     def _apply_barge_in(cur_tick: int, raw_say: str) -> bool:
+        nonlocal last_barge_in_human_say
+        if sim_clock.in_flight is not None:
+            played_now = sim_clock.in_flight.played_fraction(sim_clock.sim_time_s)
+            norm_say = str(raw_say or "").strip().lower()
+            if (
+                played_now <= 0.0
+                and norm_say
+                and last_barge_in_human_say.strip().lower() == norm_say
+            ):
+                return False
         barge_rec = sim_clock.interrupt_in_flight(cur_tick, human_say=raw_say)
         if barge_rec is None:
             return False
+        last_barge_in_human_say = str(raw_say or "")
         proto._n["barge_in_count"] = proto._n.get("barge_in_count", 0) + 1
         proto._last_assistant_audio = barge_rec["truncated_audio"]
         dlog.marker(
@@ -2771,6 +2782,9 @@ def run_episode(  # noqa: C901
     active_walk_cmd_before_qual: str | None = None
     active_walk_trace: dict[str, object] | None = None
     preempted_walk_cmd: str = ""
+    last_preempt_dispatch_tick: int | None = None
+    awaiting_reply_after_question: bool = False
+    last_barge_in_human_say: str = ""
     for tick in range(max_loop_ticks):
         if sim_clock.enabled and sim_clock.budget_exceeded():
             proto._stop_reason = "max_sim_time"
@@ -3146,12 +3160,27 @@ def run_episode(  # noqa: C901
             if (assistant_in_flight_wait or delivery_record is not None)
             else ""
         )
-        assistant_spoke_this_tick = bool(
-            (a_out.get("mode") != "silence" and a_out.get("say"))
-            or a_out.get("partial_say")
+        assistant_delivered_speech = bool(
+            a_out.get("mode") != "silence" and a_out.get("say")
+        )
+        if assistant_delivered_speech:
+            awaiting_reply_after_question = False
+            last_barge_in_human_say = ""
+        current_speech_dispatch_tick: int | None = None
+        if assistant_delivered_speech:
+            current_speech_dispatch_tick = (
+                int(delivery_record["dispatched_at_tick"])
+                if delivery_record is not None
+                else int(tick)
+            )
+        elif a_out.get("partial_say") and sim_clock.in_flight is not None:
+            current_speech_dispatch_tick = int(sim_clock.in_flight.dispatched_at_tick)
+        should_preempt_walk = (
+            current_speech_dispatch_tick is not None
+            and current_speech_dispatch_tick != last_preempt_dispatch_tick
         )
         if active_walk_cmd is not None:
-            if assistant_spoke_this_tick:
+            if should_preempt_walk:
                 if hasattr(env, "cancel_walk"):
                     env.cancel_walk()
                 if active_walk_trace is not None:
@@ -3159,6 +3188,7 @@ def run_episode(  # noqa: C901
                 dlog.marker("walk_preempted", text=active_walk_cmd, ref=f"tick={tick}")
                 proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
                 preempted_walk_cmd = active_walk_cmd
+                last_preempt_dispatch_tick = current_speech_dispatch_tick
                 active_walk_cmd = None
                 active_walk_turn = None
                 active_walk_cmd_before_qual = None
@@ -3171,6 +3201,37 @@ def run_episode(  # noqa: C901
                 command_before_qualification = active_walk_cmd_before_qual
                 command_qualification = None
                 proto._last_human_say = ""
+        if (
+            sim_clock.enabled
+            and sim_clock.has_in_flight
+            and assistant_in_flight_wait
+            and awaiting_reply_after_question
+            and active_walk_cmd is None
+            and not resuming_walk
+            and sim_clock.partial_playback_prefix() is None
+        ):
+            wait_s = sim_clock.advance_for_idle_wait()
+            recovery_budget.semantic_ticks = max(
+                0, recovery_budget.semantic_ticks - 1
+            )
+            proto._n["semantic_ticks"] = recovery_budget.semantic_ticks
+            proto._n["latency_idle_wait_ticks"] = (
+                proto._n.get("latency_idle_wait_ticks", 0) + 1
+            )
+            dlog.marker(
+                "latency_idle_wait",
+                text=f"{wait_s:.2f}s",
+                ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+            )
+            if sim_clock.budget_exceeded():
+                proto._stop_reason = "max_sim_time"
+                dlog.marker(
+                    "max_sim_time",
+                    text=f"tick={tick}",
+                    ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                )
+                break
+            continue
         human_frames = select_human_frames(
             fb,
             human_frame_batches,
@@ -3343,6 +3404,8 @@ def run_episode(  # noqa: C901
                 ),
             )
         if cmd:
+            awaiting_reply_after_question = False
+            last_barge_in_human_say = ""
             if interaction is not None and not resuming_walk:
                 human_row = proto._transcript[-1] if proto._transcript else {}
                 action_trace = {
@@ -3410,6 +3473,8 @@ def run_episode(  # noqa: C901
                 logical_tick=tick,
             )
         if not cmd:
+            if proto._last_human_say or human_spoke_this_turn:
+                awaiting_reply_after_question = True
             if (
                 sim_clock.enabled
                 and sim_clock.config.barge_in
@@ -4214,7 +4279,11 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
             else {}
         ),
         **(
-            {"latency": proto._sim_clock.summary()}
+            {
+                "latency": proto._sim_clock.summary(),
+                "latency_deliveries": list(proto._sim_clock.deliveries),
+                "latency_barge_ins": list(proto._sim_clock.barge_ins),
+            }
             if getattr(proto, "_sim_clock", None) is not None
             and proto._sim_clock.enabled
             else {}
@@ -4722,13 +4791,16 @@ def _run_embodied_assistant_episode(
                         raise
                     proto._last_cmd_error = f"{type(exc).__name__}: {exc}"
                     proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
-                    dlog.command(
-                        "assistant", cmd, cmd, ok=False, error=proto._last_cmd_error
+                    dlog.marker(
+                        "env_step",
+                        text=cmd,
+                        refused=True,
+                        error=proto._last_cmd_error,
                     )
                 else:
                     executed_cmd = cmd
                     proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
-                    dlog.command("assistant", cmd, cmd, ok=True)
+                    dlog.marker("env_step", text=cmd, refused=False)
                     if new_obs.get("walk_in_progress"):
                         active_walk_cmd = cmd
                         is_chunk_step = True

@@ -33,6 +33,7 @@ HUMAN_MODEL="${HUMAN_MODEL:-gpt-6-luna}"
 TASK_IDS="${TASK_IDS:-WATCH-103004,WATCH-106002}"
 ARMS="${ARMS:-01_vanilla,02_full_duplex}"
 PERSONA="${PERSONA:-speed_demon}"
+FULL_DUPLEX_POLICY_MODE="${FULL_DUPLEX_POLICY_MODE:-persona_audit}"
 VIDEO_MODE="${VIDEO_MODE:-all}"
 SEED="${SEED:-0}"
 WARM_MATRIX="${WARM_MATRIX:-1}"
@@ -127,13 +128,12 @@ if [[ "${WARM_MATRIX}" == "1" ]]; then
   MATRIX_JSON="${OUT_ROOT}/arm_matrix.json"
   /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 - \
     "${MATRIX_JSON}" "${OUT_ROOT}" "${TASK_IDS}" "${ARMS}" "${STAMP}" \
-    "${ASSISTANT_MODEL}" "${HUMAN_MODEL}" "${PERSONA}" "${SEED}" \
-    -- "${MATRIX_EXTRA[@]}" <<'PY'
+    "${ASSISTANT_MODEL}" "${HUMAN_MODEL}" "${PERSONA}" "${FULL_DUPLEX_POLICY_MODE}" "${VIDEO_MODE}" "${SEED}" -- "${MATRIX_EXTRA[@]}" <<'PY'
 import json, sys
 argv = sys.argv[1:]
 sep = argv.index("--")
 fixed, extra = argv[:sep], argv[sep + 1:]
-matrix_json, out_root, task_ids_s, arms_s, stamp, a_model, h_model, persona, seed = fixed
+matrix_json, out_root, task_ids_s, arms_s, stamp, a_model, h_model, persona, fd_policy_mode, video_mode, seed = fixed
 arm_defs = {
     "01_vanilla": ["--latency-mode", "off", "--tts-mode", "off"],
     "02_full_duplex": [
@@ -144,6 +144,7 @@ arm_defs = {
         "--barge-in",
         "--action-chunk-s", "1.0",
         "--human-persona", persona,
+        "--human-policy-mode", fd_policy_mode,
         "--save-audio-dir", f"{out_root}/02_full_duplex/audio",
     ],
 }
@@ -161,6 +162,7 @@ for name in [a for a in arms_s.split(",") if a]:
 spec = {
     "output_root": out_root,
     "task_ids": [t for t in task_ids_s.split(",") if t],
+    "video_mode": video_mode,
     "common_argv": [
         "--assistant", "model",
         "--assistant-provider", "openai",
@@ -203,6 +205,7 @@ else
           --barge-in \
           --action-chunk-s 1.0 \
           --human-persona "${PERSONA}" \
+          --human-policy-mode "${FULL_DUPLEX_POLICY_MODE}" \
           --save-audio-dir "${OUT_ROOT}/02_full_duplex/audio"
         ;;
       *)

@@ -2402,7 +2402,12 @@ class IsaacAgentLoop:
             lines.append("The human supervisor has not spoken since your last action.")
         if last_cmd_error:
             lines.append(f"RESULT of your last action: {last_cmd_error}")
-        lines.append(self._grammar_generic(put_verb))
+        lines.append(self._interaction_grammar())
+        lines.append(
+            "You may [Walk] <target> (1), [LookAround], [Open] <object> (1), or "
+            "[Close] <object> (1) to explore or access containers even when items "
+            "are not currently in view."
+        )
         lines.append("Reply with <reasoning>, <action>, and <speak>.")
         content.append({"type": "text", "text": "\n".join(lines)})
         if first:
@@ -2544,6 +2549,9 @@ class IsaacAgentLoop:
             idx = low.find(tok)
             if idx >= 0:
                 say = cleaned[idx + len(tok) :].strip()
+                say = re.sub(
+                    r"^(?:error|interrupt)\s*[:—,\-]\s*", "", say, flags=re.I
+                ).strip()
                 self._n[f"supervisor_{mode}"] = self._n.get(f"supervisor_{mode}", 0) + 1
                 return {"mode": mode, "say": say, "done": False, "raw": raw}
         if "$silent$" in low:
@@ -2551,5 +2559,16 @@ class IsaacAgentLoop:
             return {"mode": "silence", "say": "", "done": False, "raw": raw}
         if len(cleaned) < 2:
             return {"mode": "silence", "say": "", "done": False, "raw": raw}
+        prefix_match = re.match(
+            r"^(error|interrupt)\s*(?:[:—,\-]\s*|\s+(?=you\b|the\b|that\b|stop\b|don't\b|do\b|please\b|wait\b|no\b|put\b|open\b|close\b|grab\b|move\b))",
+            cleaned,
+            flags=re.I,
+        )
+        if prefix_match is not None:
+            mode = prefix_match.group(1).lower()
+            say = cleaned[prefix_match.end() :].strip()
+            if len(say) >= 2:
+                self._n[f"supervisor_{mode}"] = self._n.get(f"supervisor_{mode}", 0) + 1
+                return {"mode": mode, "say": say, "done": False, "raw": raw}
         self._n["supervisor_interrupt"] = self._n.get("supervisor_interrupt", 0) + 1
         return {"mode": "interrupt", "say": cleaned, "done": False, "raw": raw}

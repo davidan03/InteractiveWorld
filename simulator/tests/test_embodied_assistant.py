@@ -1049,6 +1049,143 @@ class EmbodiedAssistantTest(unittest.TestCase):
                 frames = runner_video._collect_frames(Path(cap.dir), index)
                 self.assertGreaterEqual(len(frames), 2)
 
+    def test_mode2_grammar_includes_walk_and_lookaround(self) -> None:
+        proto = object.__new__(IsaacAgentLoop)
+        proto._human_persona = None
+        proto._humanize_task = lambda t: str(t)
+        proto._objlist_block = lambda objs, desc, vis: "Objects: cup\n"
+        proto._frame_image = lambda f: f
+        msgs = proto._embodied_assistant_messages(
+            {"objects": ["cup"], "held": [], "put_verb": "PutInside", "task": "Move cup"},
+            first=True,
+            frames=[],
+        )
+        text = " ".join(
+            part.get("text", "")
+            for part in msgs[1]["content"]
+            if part.get("type") == "text"
+        )
+        self.assertIn("[Walk] <target> (1)", text)
+        self.assertIn("[LookAround]", text)
+        self.assertIn("[Open] <object> (1)", text)
+        self.assertNotIn("names the assistant gave you", text)
+
+    def test_mode2_supervisor_turn_strips_leaked_error_prefix(self) -> None:
+        cases = [
+            ("$error$ Stop now!", "error", "Stop now!"),
+            ("$error$ Error: Open the freezer first.", "error", "Open the freezer first."),
+            ("Error: you should open the freezer", "error", "you should open the freezer"),
+            ("Error you are holding an ice cream.", "error", "you are holding an ice cream."),
+            ("Interrupt: go to the sink instead.", "interrupt", "go to the sink instead."),
+        ]
+        for raw, exp_mode, exp_say in cases:
+            with self.subTest(raw=raw):
+                proto = object.__new__(IsaacAgentLoop)
+                proto._n = {}
+                proto._human_persona = None
+                proto._supervisor_prompt = lambda *a, **kw: ("sys", "usr")
+                proto._obs_frames = lambda o: []
+                proto._request_human_completion = lambda req, say, nf: {"text": raw}
+                out = proto._supervisor_turn({"objects": []}, "", [])
+                self.assertEqual(out["mode"], exp_mode)
+                self.assertEqual(out["say"], exp_say)
+
+    def test_mode2_dialogue_log_excludes_raw_commands_from_utterances(self) -> None:
+        class _Env:
+            action_chunk_s = 0.0
+            _counters = {"motion_frames_last": 12}
+
+            def capture_score_baseline(self) -> dict:
+                return {"success": False}
+
+            def step(self, cmd: str) -> dict:
+                del cmd
+                return {
+                    "frames": ["f1"],
+                    "tpv_frames": ["t1"],
+                    "objects": ["cup"],
+                    "held": [],
+                    "walk_in_progress": False,
+                    "score": {"success": False},
+                }
+
+        class _Proto:
+            per_interval = 4
+            max_frames = 32
+            max_ticks = 4
+            _n: dict = {}
+            _tk: dict = {"t_gen_s": []}
+            _transcript: list = []
+
+            def _obs_frames(self, obs: dict) -> list:
+                return list(obs.get("frames") or [])
+
+            def _supervisor_turn(self, *a, **kw) -> dict:
+                return {"mode": "silence", "say": "", "done": False, "raw": "$silent$"}
+
+            def _embodied_assistant_messages(self, *a, **kw) -> list[dict]:
+                return [{"role": "user", "content": "act"}]
+
+            def _parse_embodied_assistant(self, raw: str, obs: dict):
+                del obs
+                if "Grab" in raw:
+                    return (["[Grab] <cup> (1)"], "Grabbing the cup.", False)
+                return ([], "All done.", True)
+
+            def _tadd(self, key: str, t0: float) -> float:
+                del key, t0
+                return 0.0
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dpath = Path(tmpdir) / "dialogue.json"
+            dlog = DialogueLog(str(dpath), task_id="T1", scene="s", seed=0, arm="embodied")
+            proto = _Proto()
+            proto._n = {}
+            proto._tk = {"t_gen_s": []}
+            proto._transcript = []
+            args = types.SimpleNamespace(
+                role_mode="embodied_assistant",
+                supervisor_view="tpv",
+                latency_mode="off",
+                fixed_latency_s=0.0,
+                latency_scale=1.0,
+                render_fps=12.0,
+                min_action_duration_s=0.5,
+                max_sim_time_s=0.0,
+                barge_in=False,
+                action_chunk_s=0.0,
+                tts_mode="off",
+                audio_tokenizer_mode="off",
+                tts_words_per_second=2.5,
+                human_tts=False,
+                save_audio_dir="",
+                human_persona="speed_demon",
+                human_policy_mode="persona_audit",
+                assistant_frame_cap=32,
+                human_frame_cap=32,
+            )
+            bel.run_episode(
+                _Env(),
+                proto,
+                _FakeAssistantBackend(
+                    ["<action>[Grab] <cup> (1)</action><speak>Grabbing the cup.</speak>", "<action>$done$</action>"]
+                ),
+                dlog,
+                args,
+                {"frames": ["f0"], "tpv_frames": ["t0"], "objects": ["cup"], "held": [], "score": {"success": False}},
+                task_id="",
+            )
+            dlog.close(stop_reason=proto._stop_reason)
+            data = json.loads(dpath.read_text(encoding="utf-8"))
+            utt_texts = [e["text"] for e in data["events"] if e.get("kind") == "utterance"]
+            self.assertEqual(utt_texts, ["Grabbing the cup.", "All done."])
+            self.assertTrue(
+                any(
+                    e.get("marker") == "env_step" and e.get("text") == "[Grab] <cup> (1)"
+                    for e in data["events"]
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

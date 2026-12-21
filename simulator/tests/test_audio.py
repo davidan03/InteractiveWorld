@@ -1434,6 +1434,89 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         self.assertTrue(any("ASR:Grabbing the mug now." in h for h in proto.seen_heard))
         self.assertTrue(all(b == "" for b in proto.seen_audio_b64))
 
+    def test_mux_episode_av_frame_sync_no_overlap_filters_undelivered_and_trims_barge_in(
+        self,
+    ) -> None:
+        import json
+        import tempfile
+        import wave
+        from scripts import mux_episode_av
+
+        def _write_wav(path: Path, dur_s: float, sr: int = 16000) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(b"\x00\x00" * int(round(dur_s * sr)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            io_dir = root / "T1_io"
+            io_dir.mkdir(parents=True)
+            # Minimal valid PNG bytes
+            png = (
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+                b"\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00"
+                b"\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18"
+                b"\xd8N\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            turns = []
+            for turn_i in range(4):
+                img_name = f"turn{turn_i:02d}_img00.png"
+                (io_dir / img_name).write_bytes(png)
+                req_name = f"turn{turn_i:02d}_request.json"
+                (io_dir / req_name).write_text(
+                    json.dumps({"images": [{"file": img_name, "global_index": turn_i}]}),
+                    encoding="utf-8",
+                )
+                turns.append(
+                    {"turn": turn_i * 5, "requests": [{"file": req_name, "n_images": 1}]}
+                )
+            io_index = io_dir / "index.json"
+            io_index.write_text(json.dumps({"turns": turns}), encoding="utf-8")
+
+            audio_dir = root / "audio" / "T1"
+            _write_wav(audio_dir / "tick0000_human.wav", 4.0)
+            _write_wav(audio_dir / "tick0005_assistant.wav", 4.0)  # barged at 0.5 -> 2.0s
+            _write_wav(audio_dir / "tick0010_human.wav", 3.0)
+            _write_wav(audio_dir / "tick0015_human.wav", 5.0)  # undelivered -> skipped!
+
+            dlg_path = root / "T1_dialogue.json"
+            dlg_path.write_text(
+                json.dumps(
+                    {
+                        "events": [
+                            {"tick": 0, "speaker": "human", "kind": "utterance", "text": "Stop!", "meta": {"channel": "supervisor"}},
+                            {"tick": 5, "speaker": "assistant", "kind": "marker", "marker": "assistant_barge_in", "text": "phase=speaking, played=0.50", "meta": {}},
+                            {"tick": 10, "speaker": "assistant", "kind": "utterance", "text": "[Grab] <cup> (1)", "meta": {"ok": True}},
+                            {"tick": 10, "speaker": "human", "kind": "utterance", "text": "Now go left.", "meta": {"channel": "supervisor"}},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            specs = mux_episode_av.collect_timed_clip_specs(
+                audio_dir, io_index=io_index, dialogue_json=dlg_path, video_fps=4.0
+            )
+            # Undelivered tick0015_human.wav must be dropped
+            self.assertEqual(
+                [s.path.name for s in specs],
+                ["tick0000_human.wav", "tick0005_assistant.wav", "tick0010_human.wav"],
+            )
+            # Barged-in clip trimmed to 0.5 * 4.0 = 2.0s
+            self.assertAlmostEqual(specs[1].trim_duration_s or 0.0, 2.0, places=2)
+            # Sequential non-barge-in clip pushed past previous end (0.0 + 4.0 + 0.25 = 4.25s)
+            self.assertGreaterEqual(specs[2].start_s, 4.25)
+
+            cmd = mux_episode_av.build_ffmpeg_command(
+                root / "in.mp4", specs, root / "out.mp4", video_duration_s=10.0
+            )
+            self.assertNotIn("-shortest", cmd)
+            joined = " ".join(cmd)
+            self.assertIn("atrim=0:2.000", joined)
+            self.assertIn("apad=whole_dur=10.000", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
