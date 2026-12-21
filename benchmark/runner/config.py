@@ -143,6 +143,9 @@ class BenchmarkConfig:
                     self.latency_mode != "off"
                     or self.action_chunk_s > 0.0
                     or self.barge_in
+                    or self.render_fps != 12.0
+                    or self.min_action_duration_s != 0.5
+                    or self.max_sim_time_s > 0.0
                 )
                 else {}
             ),

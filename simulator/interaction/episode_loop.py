@@ -1725,7 +1725,11 @@ def probe_human(url: str, timeout_s: float = 120.0) -> str:
     r = urllib.request.Request(
         url, data=data, headers={"Content-Type": "application/json"}
     )
-    with urllib.request.urlopen(r, timeout=timeout_s) as resp:
+    from simulator.interaction.assistant_backend import (
+        open_url_bypassing_loopback_proxy,
+    )
+
+    with open_url_bypassing_loopback_proxy(r, timeout_s) as resp:
         out = json.loads(resp.read().decode("utf-8"))
     if not out.get("ok"):
         raise EvalConfigError(

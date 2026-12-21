@@ -769,6 +769,11 @@ class IsaacEnv:
             self.put_verb = self._scene_put_verb()
             with self._timed("open.snapshot"):
                 self.snap = _reset.snapshot(self.scene_obj)
+                self._initial_controller_swing_signs = {
+                    k: float(c["swing_sign"])
+                    for k, c in (self.ctx.get("controllers") or {}).items()
+                    if isinstance(c, dict) and "swing_sign" in c
+                }
             self._fk_clear()
             self._active_walk = None
             self._render_seg_start_poses = None
@@ -800,6 +805,12 @@ class IsaacEnv:
         with self._timed("reset.total"):
             _reset.restore(self.scene_obj, self.snap, start_xy)
             self.scene_obj.egocentric_collision_fallback_used = False
+            for _k, _sign in getattr(
+                self, "_initial_controller_swing_signs", {}
+            ).items():
+                _ctrl = (self.ctx.get("controllers") or {}).get(_k)
+                if isinstance(_ctrl, dict) and "swing_sign" in _ctrl:
+                    _ctrl["swing_sign"] = _sign
             episode_runtime._apply_openable_state(
                 self.ctx["controllers"],
                 episode_runtime._initial_openable_state(self.ctx["controllers"]),
@@ -924,6 +935,11 @@ class IsaacEnv:
             self.put_verb = self._scene_put_verb()
             with self._timed("switch.snapshot"):
                 self.snap = _reset.snapshot(self.scene_obj)
+                self._initial_controller_swing_signs = {
+                    k: float(c["swing_sign"])
+                    for k, c in (self.ctx.get("controllers") or {}).items()
+                    if isinstance(c, dict) and "swing_sign" in c
+                }
             self._clock_started = False
             self._seg_start = None
             self._active_walk = None
@@ -4820,8 +4836,15 @@ class IsaacEnv:
         if cache is None:
             cache = self._dense_render_delivery_cache = {}
         encoded = self._encode_render_rgb(rgb)
-        next_bytes = int(getattr(self, "_dense_render_delivery_bytes", 0)) + len(
-            encoded
+        encoded_tpv = (
+            self._encode_render_rgb(tpv_rgb)
+            if getattr(self, "render_tpv", False) and tpv_rgb is not None
+            else None
+        )
+        next_bytes = (
+            int(getattr(self, "_dense_render_delivery_bytes", 0))
+            + len(encoded)
+            + (len(encoded_tpv) if encoded_tpv is not None else 0)
         )
         if next_bytes > _MAX_DENSE_RENDER_CACHE_BYTES:
             cache.clear()
@@ -4834,11 +4857,7 @@ class IsaacEnv:
             self._copy_eye_pose(self._last_eye),
             str(getattr(frame, "seg", "") or ""),
             getattr(self, "_last_delivered_pose", None),
-            (
-                self._encode_render_rgb(tpv_rgb)
-                if getattr(self, "render_tpv", False) and tpv_rgb is not None
-                else None
-            ),
+            encoded_tpv,
         )
         self._dense_render_delivery_bytes = next_bytes
 
@@ -4924,6 +4943,10 @@ class IsaacEnv:
                 frame_id = entry[0]
                 if index is not None and (
                     index < 0 or index >= len(frames) or frame_id != id(frames[index])
+                ):
+                    return None
+                if getattr(self, "render_tpv", False) and (
+                    len(entry) <= 5 or entry[5] is None
                 ):
                     return None
                 entries.append(entry)
@@ -5178,7 +5201,9 @@ class IsaacEnv:
                         frame=fr,
                         joints=_joints,
                     )
-                    if index in selected:
+                    if index in selected or (
+                        getattr(self, "render_tpv", False) and index == len(frames) - 1
+                    ):
                         self._last_tpv_rgb = self._read_tpv_frame()
                     else:
                         self._last_tpv_rgb = None

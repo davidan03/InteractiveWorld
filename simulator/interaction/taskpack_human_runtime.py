@@ -519,12 +519,16 @@ def _json_world(value: object) -> dict[str, object]:
 def _post_json(
     endpoint: str, payload: Mapping[str, object], timeout_s: float
 ) -> Mapping[str, object]:
+    from simulator.interaction.assistant_backend import (
+        open_url_bypassing_loopback_proxy,
+    )
+
     request = urllib.request.Request(
         endpoint,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=timeout_s) as response:
+    with open_url_bypassing_loopback_proxy(request, timeout_s) as response:
         parsed = json.loads(response.read().decode("utf-8"))
     if not isinstance(parsed, Mapping):
         raise ValueError("human-model response must be a JSON object")

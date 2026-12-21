@@ -220,17 +220,25 @@ class _StreamedHTTPResponse:
             self._raw.decode_content = True
 
     def read(self, amt: int = -1) -> bytes:
-        if amt is None or amt < 0:
-            return self._raw.read()
-        chunks: list[bytes] = []
-        remaining = int(amt)
-        while remaining > 0:
-            chunk = self._raw.read(remaining)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks)
+        try:
+            if amt is None or amt < 0:
+                return self._raw.read()
+            chunks: list[bytes] = []
+            remaining = int(amt)
+            while remaining > 0:
+                chunk = self._raw.read(remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks)
+        except TimeoutError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            name = type(exc).__name__.lower()
+            if "timeout" in name:
+                raise TimeoutError(str(exc)) from exc
+            raise urllib.error.URLError(str(exc)) from exc
 
     def close(self) -> None:
         self._response.close()
@@ -265,17 +273,47 @@ def _reset_requests_session() -> None:
         _HTTP_THREAD_LOCAL.session = None
 
 
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def open_url_bypassing_loopback_proxy(
+    request: urllib.request.Request | str, timeout_s: float
+) -> Any:
+    url = request.full_url if isinstance(request, urllib.request.Request) else str(request)
+    if _is_loopback_url(url):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(request, timeout=timeout_s)
+    return urllib.request.urlopen(request, timeout=timeout_s)
+
+
 def _open_http_request(request: urllib.request.Request, timeout_s: float) -> Any:
+    url = request.full_url
+    is_loopback = _is_loopback_url(url)
     session = _get_requests_session()
     if session is None:
-        opener = urllib.request.build_opener(_SameOriginRedirectHandler())
+        handlers: list[Any] = [_SameOriginRedirectHandler()]
+        if is_loopback:
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
         return opener.open(request, timeout=timeout_s)
     import requests  # type: ignore[import-not-found]
 
-    url = request.full_url
     method = request.get_method()
     headers = dict(request.header_items())
     data = request.data
+    proxies = {"http": None, "https": None} if is_loopback else None
     retried_stale = False
     for _ in range(_MAX_HTTP_REDIRECTS + 1):
         try:
@@ -287,6 +325,7 @@ def _open_http_request(request: urllib.request.Request, timeout_s: float) -> Any
                 timeout=timeout_s,
                 allow_redirects=False,
                 stream=True,
+                proxies=proxies,
             )
         except requests.Timeout as exc:
             raise TimeoutError(str(exc)) from exc
@@ -1259,32 +1298,49 @@ class ProviderClient:
         timeout_s: float | None,
     ) -> Mapping[str, Any]:
         encoded = json.dumps(provider_request, ensure_ascii=False).encode("utf-8")
-        http_request = urllib.request.Request(
-            self.endpoint,
-            data=encoded,
-            headers=self._headers(api_key),
-        )
-        try:
-            with _open_http_request(
-                http_request,
-                _request_timeout(timeout_s, self.timeout_s, self.role),
-            ) as response:
-                payload = json.loads(
-                    _read_http_response(response, "provider response").decode("utf-8")
-                )
-        except urllib.error.HTTPError as exc:
-            self._raise_http_error(exc, api_key)
-        except urllib.error.URLError as exc:
-            reason = _redact_secret(str(exc.reason), api_key)
-            raise AssistantBackendError(
-                f"{self.provider} request failed: {reason[:300]}"
-            ) from exc
-        except TimeoutError as exc:
-            raise AssistantBackendError(f"{self.provider} request timed out") from exc
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise AssistantBackendError(
-                f"{self.provider} response is not valid UTF-8 JSON"
-            ) from exc
+        headers = self._headers(api_key)
+        req_timeout = _request_timeout(timeout_s, self.timeout_s, self.role)
+        max_attempts = 3
+        payload: Any = None
+        for attempt in range(max_attempts):
+            http_request = urllib.request.Request(
+                self.endpoint,
+                data=encoded,
+                headers=headers,
+            )
+            try:
+                with _open_http_request(http_request, req_timeout) as response:
+                    payload = json.loads(
+                        _read_http_response(response, "provider response").decode("utf-8")
+                    )
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
+                    _reset_requests_session()
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                self._raise_http_error(exc, api_key)
+            except urllib.error.URLError as exc:
+                if attempt + 1 < max_attempts:
+                    _reset_requests_session()
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                reason = _redact_secret(str(exc.reason), api_key)
+                raise AssistantBackendError(
+                    f"{self.provider} request failed: {reason[:300]}"
+                ) from exc
+            except TimeoutError as exc:
+                if attempt + 1 < max_attempts:
+                    _reset_requests_session()
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise AssistantBackendError(
+                    f"{self.provider} request timed out"
+                ) from exc
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise AssistantBackendError(
+                    f"{self.provider} response is not valid UTF-8 JSON"
+                ) from exc
         if not isinstance(payload, Mapping):
             raise AssistantBackendError(f"{self.provider} response must be an object")
         if self.provider != "http-json" and payload.get("error") is not None:
@@ -1302,9 +1358,12 @@ class ProviderClient:
         except (UnicodeDecodeError, json.JSONDecodeError):
             error_payload = None
         message = _redact_secret(_response_error_text(error_payload), api_key)
-        raise AssistantBackendError(
+        err = AssistantBackendError(
             f"{self.provider} HTTP {error.code}: {message[:300]}"
-        ) from error
+        )
+        if 400 <= int(getattr(error, "code", 0) or 0) < 500 and error.code != 429:
+            setattr(err, "nonretryable", True)
+        raise err from error
 
     def _normalized_output(
         self,
@@ -1467,6 +1526,8 @@ class HumanProviderGateway:
             }
         except (AssistantBackendError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             response = {"ok": False, "error": str(exc)[:300]}
+            if getattr(exc, "nonretryable", False):
+                response["nonretryable"] = True
         self._write(handler, 200, response)
 
     @staticmethod

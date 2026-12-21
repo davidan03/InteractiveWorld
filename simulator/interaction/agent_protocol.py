@@ -1699,9 +1699,13 @@ class IsaacAgentLoop:
                     data=data,
                     headers={"Content-Type": "application/json"},
                 )
-                with urllib.request.urlopen(
+                from simulator.interaction.assistant_backend import (
+                    open_url_bypassing_loopback_proxy,
+                )
+
+                with open_url_bypassing_loopback_proxy(
                     http_request,
-                    timeout=float(getattr(self, "human_timeout_s", 120.0)),
+                    float(getattr(self, "human_timeout_s", 120.0)),
                 ) as response:
                     output = json.loads(response.read().decode("utf-8"))
                 if isinstance(output, Mapping):
@@ -1753,7 +1757,9 @@ class IsaacAgentLoop:
                         raise ApiBudgetExceededError(
                             str(output.get("error") or "API budget cap exceeded")
                         )
-                    nonretryable = bool(output.get("provider_truncated"))
+                    nonretryable = bool(
+                        output.get("provider_truncated") or output.get("nonretryable")
+                    )
                 error_text = (
                     str(output.get("error"))
                     if isinstance(output, Mapping)

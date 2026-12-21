@@ -625,13 +625,20 @@ def _worker_command(
                 f"--latency-mode={config.latency_mode}",
                 f"--fixed-latency-s={config.fixed_latency_s}",
                 f"--latency-scale={config.latency_scale}",
-                f"--render-fps={config.render_fps}",
-                f"--min-action-duration-s={config.min_action_duration_s}",
-                f"--max-sim-time-s={config.max_sim_time_s}",
             ]
         )
-        if config.barge_in:
-            command.append("--barge-in")
+    if (
+        config.latency_mode != "off"
+        or config.render_fps != 12.0
+        or config.action_chunk_s > 0.0
+    ):
+        command.append(f"--render-fps={config.render_fps}")
+    if config.latency_mode != "off" or config.min_action_duration_s != 0.5:
+        command.append(f"--min-action-duration-s={config.min_action_duration_s}")
+    if config.latency_mode != "off" or config.max_sim_time_s > 0.0:
+        command.append(f"--max-sim-time-s={config.max_sim_time_s}")
+    if config.barge_in:
+        command.append("--barge-in")
     if config.action_chunk_s > 0.0:
         command.append(f"--action-chunk-s={config.action_chunk_s}")
     if config.human_persona:

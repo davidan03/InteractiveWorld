@@ -140,3 +140,71 @@ class HttpJsonBackendTest(unittest.TestCase):
             )
         self.assertEqual(payload.get("reasoning_effort"), "low")
         self.assertNotIn("temperature", payload)
+
+    def test_provider_client_retries_transient_503_and_skips_400_and_loopback(self) -> None:
+        import io
+        import types
+        from simulator.interaction.assistant_backend import (
+            AssistantBackendError,
+            ProviderClient,
+            _StreamedHTTPResponse,
+            _is_loopback_url,
+        )
+
+        self.assertTrue(_is_loopback_url("http://127.0.0.1:8802/generate"))
+        self.assertTrue(_is_loopback_url("http://localhost:8000/v1"))
+        self.assertFalse(_is_loopback_url("https://api.openai.com/v1/chat/completions"))
+
+        client = ProviderClient(
+            "openai-compatible",
+            model="gpt-4.1-mini",
+            base_url="http://127.0.0.1:8802/v1",
+            role="assistant",
+        )
+        attempts = {"n": 0}
+
+        def _flaky_503(_req, timeout_s=0.0):
+            del timeout_s
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise urllib.error.HTTPError(
+                    _req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b'{"error":"busy"}')
+                )
+            return _Response({"choices": [{"message": {"content": "ok"}}]})
+
+        with patch(
+            "simulator.interaction.assistant_backend._open_http_request",
+            side_effect=_flaky_503,
+        ), patch("simulator.interaction.assistant_backend.time.sleep"):
+            out = client.complete({"messages": [{"role": "user", "text": "hi"}]})
+        self.assertTrue(out["ok"])
+        self.assertEqual(attempts["n"], 2)
+
+        bad_attempts = {"n": 0}
+
+        def _perm_400(_req, timeout_s=0.0):
+            del timeout_s
+            bad_attempts["n"] += 1
+            raise urllib.error.HTTPError(
+                _req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"error":"bad"}')
+            )
+
+        with patch(
+            "simulator.interaction.assistant_backend._open_http_request",
+            side_effect=_perm_400,
+        ), patch("simulator.interaction.assistant_backend.time.sleep"):
+            with self.assertRaises(AssistantBackendError) as ctx:
+                client.complete({"messages": [{"role": "user", "text": "hi"}]})
+        self.assertEqual(bad_attempts["n"], 1)
+        self.assertTrue(getattr(ctx.exception, "nonretryable", False))
+
+        class _FakeTimeout(Exception):
+            pass
+
+        class _BadRaw:
+            def read(self, *_a):
+                raise _FakeTimeout("timed out")
+
+        streamed = _StreamedHTTPResponse(types.SimpleNamespace(raw=_BadRaw(), close=lambda: None))
+        with self.assertRaises(TimeoutError):
+            streamed.read()

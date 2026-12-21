@@ -207,6 +207,36 @@ class ApiBudgetTest(unittest.TestCase):
                 finally:
                     gw.close()
 
+    def test_corrupt_ledger_fails_closed_and_nan_budget_ignored(self) -> None:
+        from simulator.interaction import api_budget as bud
+
+        with patch.dict(os.environ, {"INTERACTIVEWORLD_API_BUDGET_USD": "nan"}):
+            self.assertIsNone(bud.configured_budget_usd())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger = Path(tmpdir) / "budget.json"
+            ledger.write_text("{corrupt json", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                bud._read_ledger_unlocked(ledger)
+
+    def test_anthropic_cache_tokens_and_provider_prefix_pricing(self) -> None:
+        from simulator.interaction import api_budget as bud
+
+        # Anthropic input_tokens is uncached-only; cache_read/creation are additive.
+        cost, in_tok, out_tok = bud.estimate_usage_cost_usd(
+            "anthropic/claude-sonnet-4-5",
+            {
+                "input_tokens": 1000,
+                "cache_read_input_tokens": 2000,
+                "cache_creation_input_tokens": 1000,
+                "output_tokens": 500,
+            },
+        )
+        self.assertEqual(in_tok, 4000)
+        self.assertEqual(out_tok, 500)
+        # (1000*3.0 + 2000*0.3 + 1000*3.75 + 500*15.0) / 1e6 = 0.01485
+        self.assertAlmostEqual(cost, 0.01485, places=6)
+        self.assertEqual(bud.pricing_for_model("google/gemini-2.5-flash"), (0.15, 0.0375, 0.60))
+
 
 if __name__ == "__main__":
     unittest.main()

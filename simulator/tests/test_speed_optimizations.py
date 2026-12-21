@@ -726,6 +726,65 @@ class SpeedOptimizationsTest(unittest.TestCase):
                 ],
             )
 
+    def test_sync_env_arm_knobs_and_orchestrator_mode1_passthrough(self) -> None:
+        from benchmark.evaluation import run_arm_matrix as ram
+        from benchmark.evaluation import run_taskpack as rt
+        from benchmark.runner import cli as runner_cli
+        from benchmark.runner import config as runner_config
+        from benchmark.runner import orchestrator as runner_orch
+
+        env = types.SimpleNamespace(action_chunk_s=0.0, render_fps=12.0, render_tpv=False, n_seg_frames=1)
+        args = types.SimpleNamespace(action_chunk_s=1.0, render_fps=24.0, role_mode="wearable_assistant", per_interval=4)
+        ram._sync_env_arm_knobs(env, args)
+        self.assertEqual(env.n_seg_frames, 4)
+        self.assertEqual(env.render_fps, 24.0)
+
+        # persona_audit must demote FIND guard too
+        pa_args = rt._parse_args(
+            [
+                "--task-id",
+                "FIND-101",
+                "--assistant",
+                "oracle-verbal",
+                "--human-policy-mode",
+                "persona_audit",
+            ]
+        )
+        self.assertEqual(pa_args.find_human_control, "prompt-only")
+
+        # orchestrator must forward --render-fps and --barge-in even when latency_mode == "off"
+        parser = runner_cli.build_parser()
+        ns = parser.parse_args(
+            [
+                "--task-id",
+                "WATCH-103004",
+                "--assistant-control",
+                "oracle-verbal",
+                "--latency-mode",
+                "off",
+                "--action-chunk-s",
+                "1.0",
+                "--render-fps",
+                "24",
+                "--barge-in",
+                "--output-dir",
+                "/tmp/iw_orch_pass",
+            ]
+        )
+        cfg = runner_config.resolve_config(ns, {}, "orch_pass")
+        cmd = runner_orch._worker_command(
+            release_root=Path("/tmp/release"),
+            config=cfg,
+            task_manifest=Path("/tmp/manifest.json"),
+            batch_manifest=Path("/tmp/batch.json"),
+            output_dir=Path("/tmp/out"),
+            results_path=Path("/tmp/res.json"),
+            worker_index=0,
+            gpu="0",
+        )
+        self.assertIn("--render-fps=24.0", cmd)
+        self.assertIn("--barge-in", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

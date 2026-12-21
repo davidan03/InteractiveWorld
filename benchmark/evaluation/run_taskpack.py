@@ -2427,6 +2427,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         args.human_policy_mode = "persona_audit"
     if args.human_policy_mode == "persona_audit":
         args.ask_human_control = "prompt-only"
+        args.find_human_control = "prompt-only"
         args.guide_human_turn_guard = "off"
         args.watch_human_turn_guard = "off"
         args.orchestrate_human_turn_guard = "off"

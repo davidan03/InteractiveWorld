@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import tempfile
 import threading
@@ -43,6 +44,17 @@ MODEL_PRICING_PER_1M_USD: dict[str, tuple[float, float, float]] = {
     "gpt-6-astra": (8.00, 0.40, 40.00),
     "gpt-6.2-astra": (8.00, 0.40, 40.00),
     "gpt-6.3-astra": (8.00, 0.40, 40.00),
+    "claude-opus-4": (15.00, 1.50, 75.00),
+    "claude-sonnet-4": (3.00, 0.30, 15.00),
+    "claude-haiku-4": (0.80, 0.08, 4.00),
+    "claude-3-7-sonnet": (3.00, 0.30, 15.00),
+    "claude-3-5-sonnet": (3.00, 0.30, 15.00),
+    "claude-3-5-haiku": (0.80, 0.08, 4.00),
+    "gemini-2.5-pro": (1.25, 0.3125, 10.00),
+    "gemini-2.5-flash": (0.15, 0.0375, 0.60),
+    "gemini-2.0-flash": (0.10, 0.025, 0.40),
+    "gemini-1.5-pro": (1.25, 0.3125, 5.00),
+    "gemini-1.5-flash": (0.075, 0.01875, 0.30),
 }
 
 _MEM_LOCK = threading.Lock()
@@ -87,9 +99,12 @@ def _safe_float(raw: str | None) -> float | None:
     if not text:
         return None
     try:
-        return float(text)
+        val = float(text)
     except ValueError:
         return None
+    if not math.isfinite(val):
+        return None
+    return val
 
 
 def configured_budget_usd() -> float | None:
@@ -119,6 +134,8 @@ def _fallback_pricing() -> tuple[float, float, float]:
 
 def pricing_for_model(model: str) -> tuple[float, float, float]:
     key = (model or "").strip().lower()
+    if "/" in key:
+        key = key.rsplit("/", 1)[-1]
     if key in MODEL_PRICING_PER_1M_USD:
         return MODEL_PRICING_PER_1M_USD[key]
     best_prefix = ""
@@ -130,30 +147,39 @@ def pricing_for_model(model: str) -> tuple[float, float, float]:
     return _fallback_pricing()
 
 
-def _extract_tokens(usage: Mapping[str, object] | None) -> tuple[int, int, int]:
-    """Return (input_tokens, cached_input_tokens, output_tokens)."""
+def _extract_tokens(usage: Mapping[str, object] | None) -> tuple[int, int, int, int]:
+    """Return (uncached_input_tokens, cached_read_tokens, cache_creation_tokens, output_tokens)."""
     if not isinstance(usage, Mapping):
-        return (0, 0, 0)
-    in_tok = _safe_int(
-        usage.get("prompt_tokens")
-        or usage.get("input_tokens")
-        or usage.get("promptTokenCount")
-    )
+        return (0, 0, 0, 0)
     out_tok = _safe_int(
         usage.get("completion_tokens")
         or usage.get("output_tokens")
         or usage.get("candidatesTokenCount")
     )
-    cached_tok = _safe_int(usage.get("cache_read_input_tokens"))
-    if cached_tok == 0:
-        for details_key in ("prompt_tokens_details", "input_tokens_details"):
-            details = usage.get(details_key)
-            if isinstance(details, Mapping):
-                cached_tok = _safe_int(details.get("cached_tokens"))
-                if cached_tok:
-                    break
+    # Anthropic reports uncached `input_tokens` separately from additive
+    # `cache_read_input_tokens` and `cache_creation_input_tokens`.
+    if (
+        "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage
+    ) and "prompt_tokens" not in usage:
+        uncached_tok = _safe_int(usage.get("input_tokens"))
+        cached_tok = _safe_int(usage.get("cache_read_input_tokens"))
+        cache_create_tok = _safe_int(usage.get("cache_creation_input_tokens"))
+        return (uncached_tok, cached_tok, cache_create_tok, out_tok)
+    in_tok = _safe_int(
+        usage.get("prompt_tokens")
+        or usage.get("input_tokens")
+        or usage.get("promptTokenCount")
+    )
+    cached_tok = 0
+    for details_key in ("prompt_tokens_details", "input_tokens_details"):
+        details = usage.get(details_key)
+        if isinstance(details, Mapping):
+            cached_tok = _safe_int(details.get("cached_tokens"))
+            if cached_tok:
+                break
     cached_tok = min(cached_tok, in_tok)
-    return (in_tok, cached_tok, out_tok)
+    uncached_tok = max(0, in_tok - cached_tok)
+    return (uncached_tok, cached_tok, 0, out_tok)
 
 
 def estimate_usage_cost_usd(
@@ -164,15 +190,20 @@ def estimate_usage_cost_usd(
     fallback_output_tokens: int = 0,
 ) -> tuple[float, int, int]:
     """Estimate USD cost and return (cost_usd, input_tokens, output_tokens)."""
-    in_tok, cached_tok, out_tok = _extract_tokens(usage)
+    uncached_tok, cached_tok, cache_create_tok, out_tok = _extract_tokens(usage)
+    in_tok = uncached_tok + cached_tok + cache_create_tok
     if in_tok == 0 and out_tok == 0:
-        in_tok = max(0, int(fallback_input_tokens))
+        uncached_tok = max(0, int(fallback_input_tokens))
+        in_tok = uncached_tok
         out_tok = max(0, int(fallback_output_tokens))
         cached_tok = 0
+        cache_create_tok = 0
     in_rate, cached_rate, out_rate = pricing_for_model(model)
-    uncached_tok = max(0, in_tok - cached_tok)
     cost = (
-        uncached_tok * in_rate + cached_tok * cached_rate + out_tok * out_rate
+        uncached_tok * in_rate
+        + cached_tok * cached_rate
+        + cache_create_tok * (in_rate * 1.25)
+        + out_tok * out_rate
     ) / 1_000_000.0
     return (cost, in_tok, out_tok)
 
@@ -182,10 +213,14 @@ def _read_ledger_unlocked(path: Path) -> dict[str, Any]:
         return _empty_state()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return _empty_state()
-    except (OSError, ValueError):
-        return _empty_state()
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"failed to read existing API budget ledger {path}: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"existing API budget ledger {path} is corrupt (expected JSON object)"
+        )
     state = _empty_state()
     state["total_usd"] = float(data.get("total_usd") or 0.0)
     state["calls"] = _safe_int(data.get("calls"))
