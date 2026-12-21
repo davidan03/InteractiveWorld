@@ -2280,6 +2280,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="optional fixed-duration walk chunk size in seconds for mid-walk preemption (0 disables)",
     )
     parser.add_argument(
+        "--human-persona",
+        default="",
+        help="optional 5-axis IVG-style persona preset for the simulated Human (e.g. classic_novice, speed_demon)",
+    )
+    parser.add_argument(
         "--tts-mode",
         default="off",
         choices=("off", "estimated", "kokoro", "piper", "espeak"),

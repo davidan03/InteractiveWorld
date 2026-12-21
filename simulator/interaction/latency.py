@@ -178,6 +178,7 @@ class SimulationClock:
         self.sim_time_s: float = 0.0
         self.total_idle_wait_s: float = 0.0
         self.total_action_time_s: float = 0.0
+        self.total_human_speech_time_s: float = 0.0
         self.total_actions: int = 0
         self.total_walk_chunks: int = 0
         self.in_flight: InFlightResponse | None = None
@@ -395,6 +396,15 @@ class SimulationClock:
             self.total_idle_wait_s += wait_s
         return wait_s
 
+    def advance_for_human_speech(self, speech_duration_s: float) -> float:
+        """Advance simulation clock by the human's spoken utterance duration."""
+        if not self.enabled:
+            return 0.0
+        dt = max(0.0, float(speech_duration_s))
+        self.sim_time_s += dt
+        self.total_human_speech_time_s += dt
+        return dt
+
     def budget_exceeded(self) -> bool:
         """Return True if a real-time simulation budget is set and exhausted."""
         return (
@@ -412,6 +422,7 @@ class SimulationClock:
             "render_fps": self.config.render_fps,
             "sim_time_s": round(self.sim_time_s, 3),
             "total_action_time_s": round(self.total_action_time_s, 3),
+            "total_human_speech_time_s": round(self.total_human_speech_time_s, 3),
             "total_idle_wait_s": round(self.total_idle_wait_s, 3),
             "total_actions_timed": self.total_actions,
             "total_walk_chunks": self.total_walk_chunks,

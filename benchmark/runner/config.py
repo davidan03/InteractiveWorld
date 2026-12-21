@@ -85,6 +85,7 @@ class BenchmarkConfig:
     max_sim_time_s: float = 0.0
     barge_in: bool = False
     action_chunk_s: float = 0.0
+    human_persona: str = ""
     tts_mode: str = "off"
     audio_tokenizer_mode: str = "off"
     human_tts: bool = False
@@ -184,6 +185,7 @@ _RUNTIME_KEYS = {
     "max_sim_time_s",
     "barge_in",
     "action_chunk_s",
+    "human_persona",
     "tts_mode",
     "audio_tokenizer_mode",
     "human_tts",
@@ -612,6 +614,7 @@ def _runtime_fields(
         "action_chunk_s": _finite_float(
             value("action_chunk_s", 0.0), "action_chunk_s"
         ),
+        "human_persona": _text(value("human_persona", ""), "human_persona"),
         "tts_mode": _text(value("tts_mode", "off"), "tts_mode"),
         "audio_tokenizer_mode": _text(
             value("audio_tokenizer_mode", "off"), "audio_tokenizer_mode"
@@ -918,6 +921,13 @@ def _validate_runtime_types(config: BenchmarkConfig) -> None:
         val = getattr(config, name)
         if type(val) not in {int, float} or not math.isfinite(val) or val < 0:
             raise ConfigError(f"{name} must be non-negative and finite")
+    if config.human_persona:
+        from simulator.interaction.personas import PERSONAS
+
+        if config.human_persona.strip().lower() not in PERSONAS:
+            raise ConfigError(
+                f"human_persona must be one of {sorted(PERSONAS)} (got {config.human_persona!r})"
+            )
 
 
 def _validate_selection_types(config: BenchmarkConfig) -> None:

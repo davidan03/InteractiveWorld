@@ -546,6 +546,9 @@ class IsaacAgentLoop:
                 task_context = str(obs.get("interaction_task_context") or "").strip()
                 if task_context:
                     system = f"{system}\n\nTask context:\n{task_context}"
+            human_persona = getattr(self, "_human_persona", None)
+            if human_persona is not None:
+                system = f"{system}\n\n{human_persona.assistant_block()}"
             return [
                 # The ASSISTANT gets the task stated the way a user would ("put all the cans of soda
                 # into the trash can"); the HUMAN keeps only the vague activity. That asymmetry is the
@@ -1064,6 +1067,14 @@ class IsaacAgentLoop:
                     "action; do not add another. Do not mechanically replay a step the Assistant "
                     "has replaced or reconstruct that old step's prerequisites. "
                 )
+        preempted_walk = str(obs.get("_interaction_preempted_walk") or "").strip()
+        preempted_walk_block = (
+            f'CURRENT ACTION: "{preempted_walk}" — PREEMPTED MID-WALK '
+            "(you stopped midway along the path when the assistant spoke; choose your "
+            "next action from your current position and do not assume the walk finished).\n"
+            if preempted_walk
+            else ""
+        )
         barge_in_partial = str(obs.get("_interaction_barge_in_partial_say") or "").strip()
         barge_in_block = (
             f'ASSISTANT CURRENTLY SPEAKING (in progress, heard so far): "{barge_in_partial}..."\n'
@@ -1084,6 +1095,7 @@ class IsaacAgentLoop:
             + object_block
             + episode_action_memory
             + f"You are holding: {', '.join(held) if held else 'nothing'}.\n"
+            + preempted_walk_block
             + (
                 f'NEW ASSISTANT SPEECH: "{heard}"\n'
                 if heard
@@ -1292,17 +1304,21 @@ class IsaacAgentLoop:
             self._last_human_mode = str(
                 obs.get("interaction_turn_source") or "interaction"
             )
-            return (
-                interaction_human_system(
-                    interaction_family,
-                    opaque_handles=bool(obs.get("interaction_opaque_handles")),
-                    find_human_control=str(
-                        obs.get("interaction_find_human_control") or "dynamic-guarded"
-                    ),
-                    orchestrate_human_turn_guard=bool(
-                        obs.get("interaction_orchestrate_human_turn_guard", True)
-                    ),
+            system = interaction_human_system(
+                interaction_family,
+                opaque_handles=bool(obs.get("interaction_opaque_handles")),
+                find_human_control=str(
+                    obs.get("interaction_find_human_control") or "dynamic-guarded"
                 ),
+                orchestrate_human_turn_guard=bool(
+                    obs.get("interaction_orchestrate_human_turn_guard", True)
+                ),
+            )
+            human_persona = getattr(self, "_human_persona", None)
+            if human_persona is not None:
+                system = f"{system}\n\n{human_persona.human_card()}"
+            return (
+                system,
                 self._interaction_human_user_text(
                     obs, assistant_say, objs, desc, vis_only, held
                 ),
@@ -1318,7 +1334,18 @@ class IsaacAgentLoop:
         self._n[f"human_mode_{mode}"] = self._n.get(f"human_mode_{mode}", 0) + 1
         self._last_human_mode = mode
         system = human_system(task, mode, visible_only=vis_only, described=bool(desc))
+        human_persona = getattr(self, "_human_persona", None)
+        if human_persona is not None:
+            system = f"{system}\n\n{human_persona.human_card()}"
         heard = assistant_say.strip()[:300]
+        preempted_walk = str(obs.get("_interaction_preempted_walk") or "").strip()
+        preempted_walk_block = (
+            f'CURRENT ACTION: "{preempted_walk}" — PREEMPTED MID-WALK '
+            "(you stopped midway along the path when the assistant spoke; choose your "
+            "next action from your current position and do not assume the walk finished).\n"
+            if preempted_walk
+            else ""
+        )
         barge_in_partial = str(obs.get("_interaction_barge_in_partial_say") or "").strip()
         barge_in_block = (
             f'ASSISTANT CURRENTLY SPEAKING (in progress, heard so far): "{barge_in_partial}..."\n'
@@ -1332,6 +1359,7 @@ class IsaacAgentLoop:
         user_text = (
             self._objlist_block(objs, desc, vis_only)
             + f"You are holding: {(', '.join(held) if held else 'nothing')}.\n"
+            + preempted_walk_block
             + (
                 f'The assistant just said: "{heard}"\n'
                 if heard

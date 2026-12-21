@@ -634,6 +634,8 @@ def _worker_command(
             command.append("--barge-in")
     if config.action_chunk_s > 0.0:
         command.append(f"--action-chunk-s={config.action_chunk_s}")
+    if config.human_persona:
+        command.append(f"--human-persona={config.human_persona}")
     if config.tts_mode != "off":
         command.append(f"--tts-mode={config.tts_mode}")
         command.append(f"--audio-tokenizer-mode={config.audio_tokenizer_mode}")

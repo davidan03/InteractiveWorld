@@ -1,0 +1,298 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Unit and integration tests for personas, symmetric human speech clock, and preempted-walk prompts."""
+
+from __future__ import annotations
+
+import collections
+import sys
+import types
+import unittest
+from pathlib import Path
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+_INTERACTION_DIR = str(Path(__file__).resolve().parents[1] / "interaction")
+for _p in (_REPO_ROOT, _INTERACTION_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+if "task_world_builder" not in sys.modules:
+    _twb_stub = types.ModuleType("task_world_builder")
+    _twb_stub.SCENARIO_SPECS = {}
+    sys.modules["task_world_builder"] = _twb_stub
+
+from simulator.interaction.agent_protocol import IsaacAgentLoop
+from simulator.interaction.audio import AudioConfig
+from simulator.interaction.episode_loop import eval_counters, run_episode
+from simulator.interaction.latency import LatencyConfig, SimulationClock
+from simulator.interaction.personas import (
+    BENCH_PERSONAS,
+    PERSONAS,
+    ROSTER,
+    PersonaSpec,
+    resolve_persona,
+)
+from simulator.tests.test_latency import _DummyLogger, _make_args, _MockBackend, _MockEnv, _MockProto
+
+
+class PersonaUnitTest(unittest.TestCase):
+    def test_balanced_9_persona_roster(self) -> None:
+        self.assertEqual(len(ROSTER), 9)
+        self.assertEqual(len(PERSONAS), 9)
+        pairs = {(p.familiarity, p.trust) for p in ROSTER}
+        self.assertEqual(len(pairs), 9)
+        for axis in ("familiarity", "trust", "q1", "q2", "q3"):
+            counts = collections.Counter(getattr(p, axis) for p in ROSTER)
+            self.assertEqual(set(counts.values()), {3}, f"axis {axis} unbalanced: {counts}")
+        voices = [p.kokoro_voice for p in ROSTER]
+        self.assertEqual(len(set(voices)), 9)
+        self.assertNotIn("af_heart", voices)
+        for name in BENCH_PERSONAS:
+            self.assertIn(name, PERSONAS)
+
+    def test_privacy_invariant_and_validation(self) -> None:
+        p = resolve_persona("defiant_novice")
+        assert p is not None
+        card = p.human_card()
+        block = p.assistant_block()
+        self.assertIn("Familiarity with this house (PRIVATE)", card)
+        self.assertIn("Trust in the assistant (PRIVATE)", card)
+        self.assertIn("Speed preference (PUBLIC)", card)
+        self.assertIn("Mistake alerting preference (PUBLIC)", card)
+        self.assertIn("Interruption style (PUBLIC)", card)
+        self.assertIn("USER PREFERENCES", block)
+        self.assertNotIn("level 1 of 3", block)
+        self.assertNotIn("Only you know this", block)
+        self.assertNotIn("(low)", block)
+        self.assertNotIn("(high)", block)
+        self.assertEqual(p.weights(), {"a": p.q1, "b": p.q2, "c": p.q3})
+        self.assertIsNone(resolve_persona(""))
+        with self.assertRaises(ValueError):
+            resolve_persona("nonexistent")
+        with self.assertRaises(ValueError):
+            PersonaSpec("bad", "ultra", "low", 1, 1, 1, "am_adam")
+        with self.assertRaises(ValueError):
+            PersonaSpec("bad", "low", "low", 4, 1, 1, "am_adam")
+        with self.assertRaises(ValueError):
+            PersonaSpec("bad", "low", "low", 1, 1, 1, "am_adam", kokoro_speed=0.0)
+
+    def test_prompt_injection_and_preempted_walk_cue(self) -> None:
+        proto = object.__new__(IsaacAgentLoop)
+        proto._last_cmd_error = ""
+        proto._transcript = []
+        proto._n = {"ticks": 1, "human_calls": 0}
+        proto._error_turn = None
+        proto._error_mode = "normal"
+        proto._human_persona = resolve_persona("classic_expert")
+
+        # Assistant messages include ONLY public questionnaire block
+        msgs = proto._assistant_messages(
+            {"task": "make_coffee", "frames": []}, first=True, frames=[], heard=""
+        )
+        self.assertIn("USER PREFERENCES", msgs[0]["content"])
+        self.assertNotIn("PRIVATE", msgs[0]["content"])
+
+        # Generic Human prompt includes full 5-axis card + preempted walk cue only when set
+        sys_g, user_plain, _ = proto._human_prompt(
+            {"task": "make_coffee"}, "", ["mug_1"], {"mug_1": "mug"}, False, [], "Place"
+        )
+        self.assertIn("== YOUR PERSONA ==", sys_g)
+        self.assertNotIn("PREEMPTED MID-WALK", user_plain)
+
+        _, user_pre, _ = proto._human_prompt(
+            {
+                "task": "make_coffee",
+                "_interaction_preempted_walk": "[Walk] <table_1> (1)",
+            },
+            "",
+            ["mug_1"],
+            {"mug_1": "mug"},
+            False,
+            [],
+            "Place",
+        )
+        self.assertIn('CURRENT ACTION: "[Walk] <table_1> (1)" — PREEMPTED MID-WALK', user_pre)
+
+        # TaskPack Human prompt includes full 5-axis card + preempted walk cue
+        tp_obs = {
+            "task": "make_coffee",
+            "interaction_family": "WATCH",
+            "interaction_task_context": "Make coffee.",
+            "interaction_turn_source": "watch_default",
+            "interaction_active_instruction": "",
+            "interaction_private_plan": "[Grab] <mug> (1)",
+            "_interaction_preempted_walk": "[Walk] <bad_table> (1)",
+        }
+        sys_tp, user_tp, _ = proto._human_prompt(
+            tp_obs, "", ["mug_1"], {"mug_1": "mug"}, False, [], "Place"
+        )
+        self.assertIn("== YOUR PERSONA ==", sys_tp)
+        self.assertIn('CURRENT ACTION: "[Walk] <bad_table> (1)" — PREEMPTED MID-WALK', user_tp)
+
+    def test_audio_config_persona_speed_validation(self) -> None:
+        cfg = AudioConfig(
+            tts_mode="estimated",
+            kokoro_speed=1.0,
+            human_kokoro_voice="am_puck",
+            human_kokoro_speed=1.2,
+        )
+        self.assertEqual(cfg.human_kokoro_voice, "am_puck")
+        self.assertEqual(cfg.human_kokoro_speed, 1.2)
+        with self.assertRaises(ValueError):
+            AudioConfig(tts_mode="estimated", kokoro_speed=0.0)
+        with self.assertRaises(ValueError):
+            AudioConfig(tts_mode="estimated", human_kokoro_speed=-1.0)
+
+
+class SymmetricHumanSpeechAndPreemptionLoopTest(unittest.TestCase):
+    def test_symmetric_human_speech_advances_sim_clock(self) -> None:
+        clock = SimulationClock(LatencyConfig(mode="fixed", fixed_delay_s=0.0))
+        dt = clock.advance_for_human_speech(2.5)
+        self.assertAlmostEqual(dt, 2.5)
+        self.assertAlmostEqual(clock.sim_time_s, 2.5)
+        self.assertAlmostEqual(clock.total_human_speech_time_s, 2.5)
+        self.assertAlmostEqual(clock.summary()["total_human_speech_time_s"], 2.5)
+
+        class _TalkingProto(_MockProto):
+            def _assistant_messages(
+                self,
+                view: dict,
+                *,
+                first: bool,
+                frames: list,
+                heard: str,
+                audio_wav_b64: str = "",
+            ) -> list[dict]:
+                return [{"role": "user", "content": f"heard={heard}"}]
+
+            def _human_command(self, obs: dict, assistant_say: str, frames: list) -> str:
+                if assistant_say and self._human_responses:
+                    self._last_human_say = "Hold on I will grab the red mug."
+                    return self._human_responses.pop(0)
+                return ""
+
+        env = _MockEnv(frames_per_step=12)  # 1.0s action
+        proto = _TalkingProto(max_ticks=4, human_responses=["[Grab] <mug> (1)"])
+        backend = _MockBackend(["$interrupt$Grab the mug.", "$done$"])
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            render_fps=12.0,
+            tts_mode="estimated",
+            human_tts=True,
+            human_persona="speed_demon",
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertGreater(proto._sim_clock.total_human_speech_time_s, 0.0)
+        self.assertAlmostEqual(
+            proto._sim_clock.sim_time_s,
+            proto._sim_clock.total_action_time_s
+            + proto._sim_clock.total_human_speech_time_s
+            + proto._sim_clock.total_idle_wait_s,
+            places=3,
+        )
+        self.assertEqual(proto._audio_channel.config.human_kokoro_voice, "am_puck")
+        self.assertEqual(proto._audio_channel.config.human_kokoro_speed, 1.2)
+        counters = eval_counters(proto, backend)
+        self.assertEqual(counters["persona"]["name"], "speed_demon")
+
+    def test_preempted_walk_cue_reaches_human_command(self) -> None:
+        class _ChunkEnv(_MockEnv):
+            def __init__(self) -> None:
+                super().__init__(frames_per_step=12)
+                self._counters = {"motion_frames_last": 12}
+                self._active = False
+
+            def step(self, cmd: str) -> dict:
+                self.executed.append(cmd)
+                if cmd.startswith("[Walk]"):
+                    self._active = True
+                    return {
+                        "frames": ["f0"],
+                        "held": [],
+                        "outcomes": [],
+                        "score": {"success": False},
+                        "walk_in_progress": True,
+                        "walk_no_motion": None,
+                    }
+                return super().step(cmd)
+
+            def cancel_walk(self) -> None:
+                self._active = False
+
+        seen_preempted: list[str] = []
+
+        class _ObsCaptureProto(_MockProto):
+            def _human_command(self, obs: dict, assistant_say: str, frames: list) -> str:
+                seen_preempted.append(str(obs.get("_interaction_preempted_walk") or ""))
+                if not assistant_say and not self._executed_walk:
+                    self._executed_walk = True
+                    return "[Walk] <table_1> (1)"
+                if assistant_say:
+                    return "[Grab] <cup> (1)"
+                return ""
+
+        env = _ChunkEnv()
+        proto = _ObsCaptureProto(max_ticks=5)
+        proto._executed_walk = False
+        backend = _MockBackend(["$silent$", "$interrupt$Wait grab the cup.", "$done$"])
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            render_fps=12.0,
+            action_chunk_s=1.0,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(seen_preempted, ["", "[Walk] <table_1> (1)"])
+
+    def test_human_persona_cli_and_orchestrator_passthrough(self) -> None:
+        from benchmark.runner import cli, config as runner_config, orchestrator
+
+        parser = cli.build_parser()
+        ns = parser.parse_args(
+            [
+                "--task-id",
+                "WATCH-103004",
+                "--assistant-control",
+                "oracle-verbal",
+                "--human-persona",
+                "classic_expert",
+                "--output-dir",
+                "/tmp/iw_persona_test",
+            ]
+        )
+        cfg = runner_config.resolve_config(ns, {}, "persona_test_run")
+        self.assertEqual(cfg.human_persona, "classic_expert")
+        cmd = orchestrator._worker_command(
+            Path(_REPO_ROOT),
+            cfg,
+            Path("/tmp/manifest.json"),
+            Path("/tmp/batch.json"),
+            Path("/tmp/out"),
+            Path("/tmp/results.jsonl"),
+            0,
+            "0",
+        )
+        self.assertIn("--human-persona=classic_expert", cmd)
+
+
+if __name__ == "__main__":
+    unittest.main()

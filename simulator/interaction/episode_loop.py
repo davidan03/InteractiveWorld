@@ -25,7 +25,10 @@ from .agent_protocol import (
     IsaacAgentLoop,
 )
 from .assistant_backend import select_temporal_image_batches
+from dataclasses import replace as _dc_replace
+
 from .audio import AudioChannel, AudioConfig
+from .personas import resolve_persona
 from .latency import LatencyConfig, SimulationClock
 from .task_runtime import assert_unscored_state
 
@@ -2030,6 +2033,10 @@ def _interaction_human_command(
         human_observation["_interaction_barge_in_partial_say"] = str(
             assistant["partial_prefix"]
         )
+    if observation.get("_interaction_preempted_walk"):
+        human_observation["_interaction_preempted_walk"] = str(
+            observation["_interaction_preempted_walk"]
+        )
     model_transcript_start = len(proto._transcript)
     try:
         command, row = _model_interaction_human_command(
@@ -2674,7 +2681,20 @@ def run_episode(  # noqa: C901
 
     sim_clock = SimulationClock(LatencyConfig.from_namespace(args))
     proto._sim_clock = sim_clock
-    audio_channel = AudioChannel(AudioConfig.from_namespace(args))
+    human_persona = resolve_persona(getattr(args, "human_persona", ""))
+    proto._human_persona = human_persona
+    audio_cfg = AudioConfig.from_namespace(args)
+    if (
+        human_persona is not None
+        and audio_cfg.enabled
+        and not audio_cfg.human_kokoro_voice
+    ):
+        audio_cfg = _dc_replace(
+            audio_cfg,
+            human_kokoro_voice=human_persona.kokoro_voice,
+            human_kokoro_speed=human_persona.kokoro_speed,
+        )
+    audio_channel = AudioChannel(audio_cfg)
     proto._audio_channel = audio_channel
     proto._last_assistant_audio = None
     proto._last_human_audio = None
@@ -2689,6 +2709,7 @@ def run_episode(  # noqa: C901
     active_walk_turn: Any = None
     active_walk_cmd_before_qual: str | None = None
     active_walk_trace: dict[str, object] | None = None
+    preempted_walk_cmd: str = ""
     for tick in range(max_loop_ticks):
         if sim_clock.enabled and sim_clock.budget_exceeded():
             proto._stop_reason = "max_sim_time"
@@ -3049,6 +3070,7 @@ def run_episode(  # noqa: C901
                 if active_walk_trace is not None:
                     active_walk_trace["result"] = "preempted"
                 dlog.marker("walk_preempted", text=active_walk_cmd, ref=f"tick={tick}")
+                preempted_walk_cmd = active_walk_cmd
                 active_walk_cmd = None
                 active_walk_turn = None
                 active_walk_cmd_before_qual = None
@@ -3072,8 +3094,14 @@ def run_episode(  # noqa: C901
             pass
         elif interaction is not None:
             try:
+                turn_obs = (
+                    {**obs, "_interaction_preempted_walk": preempted_walk_cmd}
+                    if preempted_walk_cmd
+                    else obs
+                )
+                preempted_walk_cmd = ""
                 cmd, from_queue, interaction_turn = _interaction_human_command(
-                    proto, interaction, obs, a_out, human_frames
+                    proto, interaction, turn_obs, a_out, human_frames
                 )
             except HumanInvalidAttemptLimitError as exc:
                 if cap is not None:
@@ -3139,6 +3167,12 @@ def run_episode(  # noqa: C901
                             a_out["partial_prefix"]
                         ),
                     }
+                if preempted_walk_cmd:
+                    base_human_obs = {
+                        **base_human_obs,
+                        "_interaction_preempted_walk": preempted_walk_cmd,
+                    }
+                    preempted_walk_cmd = ""
                 cmd = proto._human_command(
                     base_human_obs,
                     proto._merge_carried_say(
@@ -3175,6 +3209,17 @@ def run_episode(  # noqa: C901
                 proto._last_human_audio = human_utt
                 if human_utt is not None and human_utt.asr_text is not None:
                     proto._last_human_say = human_utt.delivered_text()
+                if (
+                    sim_clock.enabled
+                    and human_utt is not None
+                    and human_utt.duration_s > 0.0
+                ):
+                    sim_clock.advance_for_human_speech(human_utt.duration_s)
+                    dlog.marker(
+                        "human_speech_time",
+                        text=f"{human_utt.duration_s:.2f}s",
+                        ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                    )
             dlog.utterance(
                 "human", proto._last_human_say, channel="speech", acted=bool(cmd)
             )
@@ -3639,6 +3684,17 @@ def run_episode(  # noqa: C901
                     if human_utt is not None and human_utt.asr_text is not None:
                         released_human_say = human_utt.delivered_text()
                         proto._last_human_say = released_human_say
+                    if (
+                        sim_clock.enabled
+                        and human_utt is not None
+                        and human_utt.duration_s > 0.0
+                    ):
+                        sim_clock.advance_for_human_speech(human_utt.duration_s)
+                        dlog.marker(
+                            "human_speech_time",
+                            text=f"{human_utt.duration_s:.2f}s",
+                            ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                        )
                 dlog.utterance(
                     "human",
                     released_human_say,
@@ -4065,6 +4121,11 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
             {"audio": proto._audio_channel.summary()}
             if getattr(proto, "_audio_channel", None) is not None
             and proto._audio_channel.enabled
+            else {}
+        ),
+        **(
+            {"persona": proto._human_persona.to_json()}
+            if getattr(proto, "_human_persona", None) is not None
             else {}
         ),
         "eval_valid": (

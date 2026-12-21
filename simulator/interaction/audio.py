@@ -53,6 +53,9 @@ class AudioConfig:
     base_overhead_s: float = DEFAULT_BASE_OVERHEAD_S
     human_tts: bool = False
     kokoro_voice: str = "af_heart"
+    kokoro_speed: float = 1.0
+    human_kokoro_voice: str = ""
+    human_kokoro_speed: float = 1.0
     piper_model: str = ""
     whisper_model: str = "base.en"
     mimi_model: str = "kyutai/mimi"
@@ -75,6 +78,8 @@ class AudioConfig:
             raise ValueError("words_per_second must be > 0")
         if self.base_overhead_s < 0.0:
             raise ValueError("base_overhead_s must be >= 0")
+        if self.kokoro_speed <= 0.0 or self.human_kokoro_speed <= 0.0:
+            raise ValueError("kokoro_speed and human_kokoro_speed must be > 0")
 
     @property
     def enabled(self) -> bool:
@@ -106,6 +111,9 @@ class AudioConfig:
             ),
             human_tts=bool(getattr(args, "human_tts", False)),
             kokoro_voice=str(getattr(args, "kokoro_voice", "af_heart") or "af_heart"),
+            kokoro_speed=float(getattr(args, "kokoro_speed", 1.0) or 1.0),
+            human_kokoro_voice=str(getattr(args, "human_kokoro_voice", "") or ""),
+            human_kokoro_speed=float(getattr(args, "human_kokoro_speed", 1.0) or 1.0),
             piper_model=str(getattr(args, "piper_model", "") or ""),
             whisper_model=str(getattr(args, "whisper_model", "base.en") or "base.en"),
             mimi_model=str(getattr(args, "mimi_model", "kyutai/mimi") or "kyutai/mimi"),
@@ -323,9 +331,19 @@ class KokoroTTSAdapter(TTSAdapter):
         import numpy as np  # type: ignore[import-not-found]
 
         pipeline = self._ensure_pipeline()
+        voice = (
+            (self.config.human_kokoro_voice or self.config.kokoro_voice)
+            if speaker == "human"
+            else self.config.kokoro_voice
+        )
+        speed = (
+            self.config.human_kokoro_speed
+            if speaker == "human"
+            else self.config.kokoro_speed
+        )
         chunks = [
             audio
-            for _, _, audio in pipeline(cleaned, voice=self.config.kokoro_voice)
+            for _, _, audio in pipeline(cleaned, voice=voice, speed=speed)
             if audio is not None
         ]
         if not chunks:
@@ -340,7 +358,7 @@ class KokoroTTSAdapter(TTSAdapter):
             sample_rate=sr,
             duration_s=round(duration_s, 4),
             pcm_bytes=pcm16,
-            metadata={"tts_backend": "kokoro", "voice": self.config.kokoro_voice},
+            metadata={"tts_backend": "kokoro", "voice": voice, "speed": speed},
         )
 
 

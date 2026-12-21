@@ -171,6 +171,10 @@ def _add_runtime_arguments(parser: argparse.ArgumentParser) -> None:
     runtime.add_argument("--min-action-duration-s", type=float)
     runtime.add_argument("--max-sim-time-s", type=float)
     runtime.add_argument("--action-chunk-s", type=float)
+    runtime.add_argument(
+        "--human-persona",
+        help="optional 5-axis IVG-style persona preset for the simulated Human",
+    )
     _add_boolean(
         parser,
         "barge-in",
