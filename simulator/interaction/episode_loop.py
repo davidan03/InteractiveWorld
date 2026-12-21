@@ -1557,10 +1557,10 @@ def _assert_interaction_termination(proto: Any, interaction: Any) -> None:
     if interaction is None:
         return
     stop_reason = str(getattr(proto, "_stop_reason", ""))
-    if stop_reason not in {"assistant_done", "max_ticks"}:
+    if stop_reason not in {"assistant_done", "max_ticks", "max_sim_time"}:
         raise EvalConfigError(
             "TaskPack interaction ended through an unsupported path: "
-            f"{stop_reason!r}; expected Assistant $done$ or the action limit"
+            f"{stop_reason!r}; expected Assistant $done$, the action limit, or max_sim_time"
         )
 
 
@@ -1883,10 +1883,7 @@ def _interaction_human_command(
         proto._pending_cmds = []
         proto._pending_human_say = ""
         proto._carry_say = []
-    if (
-        getattr(proto, "_interaction_human_policy", "model") == "scripted"
-        and turn.source != "watch_speech"
-    ):
+    if getattr(proto, "_interaction_human_policy", "model") == "scripted":
         return _scripted_interaction_human_command(
             proto, interaction, observation, assistant, turn
         )
@@ -2109,12 +2106,72 @@ def _scripted_interaction_human_command(
     turn: Any,
 ) -> tuple[str | None, bool, Any]:
     """Execute the frozen oracle action trace without calling the Human model."""
+    if turn.source == "watch_speech":
+        planned_say = str(getattr(turn, "planned_speech", "") or "").strip()
+        proto._last_human_say = planned_say
+        proto._last_human_scripted = True
+        proto._transcript.append(
+            {
+                "turn": proto._n["ticks"],
+                "assistant_mode": assistant.get("mode", ""),
+                "assistant_say": assistant.get("say", ""),
+                "assistant_raw": proto._last_assistant_raw,
+                "human_mode": "scripted_oracle",
+                "human_model_call": False,
+                "human_reasoning": "(deterministic oracle demonstration)",
+                "human_action": "",
+                "human_queued": list(proto._pending_cmds),
+                "human_say": planned_say,
+                "human_say_deferred": "",
+                "human_raw": "",
+                "human_system_prompt": "",
+                "human_user_prompt": "",
+                "interaction_source": turn.source,
+                "held": sorted(observation.get("held") or ()),
+                "vischeck": proto._last_vischeck,
+            }
+        )
+        interaction.note_model_idle(turn, planned_say)
+        return None, False, turn
     if str(assistant.get("say") or "").strip() and not proto._pending_cmds:
-        commands, completion_say = interaction.scripted_oracle_chunk()
-        proto._pending_cmds = list(commands)
-        proto._pending_human_say = completion_say
-        proto._scripted_human_started = True
+        is_watch_without_window = (
+            getattr(getattr(interaction, "spec", None), "family", "") == "WATCH"
+            and getattr(interaction, "_watch_pending_intervention", None) is None
+        )
+        if not is_watch_without_window:
+            commands, completion_say = interaction.scripted_oracle_chunk()
+            proto._pending_cmds = list(commands)
+            proto._pending_human_say = completion_say
+            proto._scripted_human_started = True
     if not proto._pending_cmds:
+        if turn.source in {"watch_opening", "watch_default"} and getattr(
+            turn, "private_plan", ""
+        ):
+            command = str(turn.private_plan)
+            proto._last_human_say = ""
+            proto._last_human_scripted = True
+            proto._transcript.append(
+                {
+                    "turn": proto._n["ticks"],
+                    "assistant_mode": assistant.get("mode", ""),
+                    "assistant_say": assistant.get("say", ""),
+                    "assistant_raw": proto._last_assistant_raw,
+                    "human_mode": "scripted_oracle",
+                    "human_model_call": False,
+                    "human_reasoning": "(deterministic oracle demonstration)",
+                    "human_action": command,
+                    "human_queued": [],
+                    "human_say": "",
+                    "human_say_deferred": "",
+                    "human_raw": command,
+                    "human_system_prompt": "",
+                    "human_user_prompt": "",
+                    "interaction_source": turn.source,
+                    "held": sorted(observation.get("held") or ()),
+                    "vischeck": proto._last_vischeck,
+                }
+            )
+            return command, False, turn
         proto._last_human_say = ""
         return None, False, turn
     from_queue = turn.source == "queued"

@@ -480,5 +480,200 @@ class EpisodeLoopLatencyIntegrationTest(unittest.TestCase):
         self.assertAlmostEqual(proto._sim_clock.total_action_time_s, 3.0, places=3)
 
 
+class ScriptedOracleTaskPackIntegrationTest(unittest.TestCase):
+    """Real-boundary checks against TaskPackInteractionSession + TaskPackControlAssistant."""
+
+    @staticmethod
+    def _load_taskpack_session(rel_path: str):
+        import json
+
+        from benchmark.evaluation.run_taskpack import TaskPackControlAssistant
+        from simulator.interaction.taskpack_interaction import (
+            adapt_taskpack,
+            TaskPackInteractionSession,
+        )
+
+        repo_root = Path(_REPO_ROOT)
+        openings_path = repo_root / "benchmark/tasks/interaction_openings.json"
+        task_path = repo_root / rel_path
+        if not openings_path.exists() or not task_path.exists():
+            return None, None, None
+        opening_catalog = json.loads(openings_path.read_text())["tasks"]
+        spec = adapt_taskpack(json.loads(task_path.read_text()), opening_catalog)
+        session = TaskPackInteractionSession(spec, human_object_interface="full_ids")
+        backend = TaskPackControlAssistant(
+            "oracle-verbal", spec, human_object_interface="full_ids"
+        )
+        return spec, session, backend
+
+    @staticmethod
+    def _make_taskpack_env(frames_per_step: int, final_cmd: str = ""):
+        class _TaskPackMockEnv(_MockEnv):
+            def __init__(self) -> None:
+                super().__init__(frames_per_step=frames_per_step)
+                self._counters = {"motion_frames_last": 0}
+                self._done = False
+
+            def capture_score_baseline(self) -> None:
+                return None
+
+            def step(self, cmd: str) -> dict:
+                o = super().step(cmd)
+                self._counters["motion_frames_last"] = self.frames_per_step
+                o.setdefault("relations", [])
+                o.setdefault("objects", [])
+                if final_cmd and cmd == final_cmd and len(self.executed) > 8:
+                    self._done = True
+                if self._done:
+                    o["score"] = {"success": True, "n_done": 1, "n_total": 1}
+                return o
+
+        return _TaskPackMockEnv()
+
+    @staticmethod
+    def _make_scripted_proto(max_ticks: int = 30) -> _MockProto:
+        proto = _MockProto(max_ticks=max_ticks)
+        proto._interaction_human_policy = "scripted"
+        proto._pending_human_say = ""
+        proto._scripted_human_started = False
+        proto._last_human_audio = None
+        proto._last_assistant_audio = None
+        return proto
+
+    def test_assert_interaction_termination_allows_max_sim_time(self) -> None:
+        from simulator.interaction.episode_loop import _assert_interaction_termination
+
+        proto = _MockProto()
+        proto._stop_reason = "max_sim_time"
+        _assert_interaction_termination(proto, interaction=object())
+
+    def test_watch_103004_oracle_verbal_latency_off(self) -> None:
+        import contextlib
+        import io
+
+        from simulator.interaction.episode_loop import _assert_interaction_termination
+
+        spec, session, backend = self._load_taskpack_session(
+            "benchmark/tasks/taskpacks/prevention/WATCH-103004.taskpack.json"
+        )
+        if spec is None:
+            self.skipTest("TaskPack fixtures not present")
+        env = self._make_taskpack_env(
+            frames_per_step=24, final_cmd=spec.oracle_commands[-1]
+        )
+        proto = self._make_scripted_proto(max_ticks=30)
+        args = _make_args(latency_mode="off", tts_mode="off", audio_tokenizer_mode="off", barge_in=False)
+        init_obs = {
+            "frames": ["init_0"],
+            "held": [],
+            "score": {"success": False},
+            "relations": [],
+            "objects": [],
+        }
+        with contextlib.redirect_stdout(io.StringIO()):
+            run_episode(
+                env,
+                proto,
+                backend,
+                _DummyLogger(),
+                args,
+                init_obs,
+                task_id="WATCH-103004",
+                interaction=session,
+            )
+        _assert_interaction_termination(proto, session)
+        self.assertEqual(proto._stop_reason, "assistant_done")
+        self.assertEqual(session.counters["watch_opening_mismatches"], 0)
+        self.assertEqual(session.counters["watch_default_mismatches"], 0)
+        self.assertEqual(session.counters["watch_late_interventions"], 0)
+        self.assertEqual(session.counters["watch_missed_interventions"], 0)
+        self.assertEqual(backend.delivered, len(spec.reference_dialogue))
+        for cmd in spec.oracle_commands:
+            self.assertIn(cmd, env.executed)
+
+    def test_watch_103004_oracle_verbal_fixed_latency_causes_missed_intervention(self) -> None:
+        import contextlib
+        import io
+
+        from simulator.interaction.episode_loop import _assert_interaction_termination
+
+        spec, session, backend = self._load_taskpack_session(
+            "benchmark/tasks/taskpacks/prevention/WATCH-103004.taskpack.json"
+        )
+        if spec is None:
+            self.skipTest("TaskPack fixtures not present")
+        env = self._make_taskpack_env(frames_per_step=24)
+        proto = self._make_scripted_proto(max_ticks=30)
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=15.0,
+            render_fps=12.0,
+            tts_mode="off",
+            audio_tokenizer_mode="off",
+            barge_in=False,
+        )
+        init_obs = {
+            "frames": ["init_0"],
+            "held": [],
+            "score": {"success": False},
+            "relations": [],
+            "objects": [],
+        }
+        with contextlib.redirect_stdout(io.StringIO()):
+            run_episode(
+                env,
+                proto,
+                backend,
+                _DummyLogger(),
+                args,
+                init_obs,
+                task_id="WATCH-103004",
+                interaction=session,
+            )
+        _assert_interaction_termination(proto, session)
+        self.assertEqual(session.counters["watch_opening_mismatches"], 0)
+        self.assertEqual(session.counters["watch_default_mismatches"], 0)
+        self.assertGreater(session.counters["watch_missed_interventions"], 0)
+        self.assertGreater(
+            proto._sim_clock.deliveries[0]["actions_elapsed_while_inflight"], 0
+        )
+
+    def test_find_14001_oracle_verbal_regression(self) -> None:
+        import contextlib
+        import io
+
+        from simulator.interaction.episode_loop import _assert_interaction_termination
+
+        spec, session, backend = self._load_taskpack_session(
+            "benchmark/tasks/taskpacks/finding/FIND-14001.taskpack.json"
+        )
+        if spec is None:
+            self.skipTest("TaskPack fixtures not present")
+        env = self._make_taskpack_env(frames_per_step=24)
+        proto = self._make_scripted_proto(max_ticks=40)
+        args = _make_args(latency_mode="off", tts_mode="off", audio_tokenizer_mode="off", barge_in=False)
+        init_obs = {
+            "frames": ["init_0"],
+            "held": [],
+            "score": {"success": False},
+            "relations": [],
+            "objects": [],
+        }
+        with contextlib.redirect_stdout(io.StringIO()):
+            run_episode(
+                env,
+                proto,
+                backend,
+                _DummyLogger(),
+                args,
+                init_obs,
+                task_id="FIND-14001",
+                interaction=session,
+            )
+        _assert_interaction_termination(proto, session)
+        self.assertEqual(backend.delivered, len(spec.reference_dialogue))
+        self.assertGreater(len(env.executed), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
