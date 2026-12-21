@@ -43,13 +43,24 @@ export PATH="/mmfs1/gscratch/krishna/dan29/bin:/mmfs1/sw/miniforge3/25.9.1-0/bin
 export HF_HOME="/mmfs1/gscratch/krishna/dan29/hf"
 export HF_HUB_OFFLINE=1
 export FASTER_WHISPER_CACHE="${FASTER_WHISPER_CACHE:-/mmfs1/gscratch/krishna/dan29/hf/faster-whisper}"
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
-export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
 export no_proxy="127.0.0.1,localhost,${no_proxy:-}"
 export NO_PROXY="${no_proxy}"
 export PYTHONUNBUFFERED=1
 LOCAL_CACHE_DIR="/tmp/iw_mode2_cache_${SLURM_JOB_ID:-$$}"
-mkdir -p "${LOCAL_CACHE_DIR}/xdg"
+CACHE_ROOT="/mmfs1/gscratch/krishna/dan29/cache"
+GPU_ARCH="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]' | tr '.' '_' || true)"
+if [[ -n "${GPU_ARCH}" ]]; then
+  export WARP_CACHE_DIR="${WARP_CACHE_DIR:-${CACHE_ROOT}/warp/sm_${GPU_ARCH}}"
+else
+  export WARP_CACHE_DIR="${WARP_CACHE_DIR:-${LOCAL_CACHE_DIR}/warp}"
+fi
+export ISAAC_SDF_CACHE_DIR="${ISAAC_SDF_CACHE_DIR:-${CACHE_ROOT}/sdf_v1}"
+export INTERACTIVEWORLD_AUTOEXP_CACHE="${INTERACTIVEWORLD_AUTOEXP_CACHE:-${CACHE_ROOT}/autoexp_cache.json}"
+export INTERACTIVEWORLD_GENERATED_LABEL_CACHE="${INTERACTIVEWORLD_GENERATED_LABEL_CACHE:-${CACHE_ROOT}/labels}"
+export INTERACTIVEWORLD_AUDIO_DEVICE="${INTERACTIVEWORLD_AUDIO_DEVICE:-auto}"
+mkdir -p "${LOCAL_CACHE_DIR}/xdg" "${WARP_CACHE_DIR}" "${ISAAC_SDF_CACHE_DIR}" "${INTERACTIVEWORLD_GENERATED_LABEL_CACHE}" "$(dirname "${INTERACTIVEWORLD_AUTOEXP_CACHE}")"
 export XDG_CACHE_HOME="${LOCAL_CACHE_DIR}/xdg"
 source "${ASSETS_ENV}"
 

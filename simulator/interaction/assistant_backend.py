@@ -199,9 +199,113 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, target)
 
 
+_HTTP_THREAD_LOCAL = threading.local()
+_MAX_HTTP_REDIRECTS = 5
+
+
+class _StreamedHTTPResponse:
+    """Context-manager adapter over a keep-alive ``requests.Response``."""
+
+    def __init__(self, response: Any) -> None:
+        self._response = response
+        self._raw = response.raw
+        if hasattr(self._raw, "decode_content"):
+            self._raw.decode_content = True
+
+    def read(self, amt: int = -1) -> bytes:
+        if amt is None or amt < 0:
+            return self._raw.read()
+        chunks: list[bytes] = []
+        remaining = int(amt)
+        while remaining > 0:
+            chunk = self._raw.read(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def close(self) -> None:
+        self._response.close()
+
+    def __enter__(self) -> "_StreamedHTTPResponse":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+
+def _get_requests_session() -> Any | None:
+    session = getattr(_HTTP_THREAD_LOCAL, "session", None)
+    if session is not None:
+        return session
+    try:
+        import requests  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    session = requests.Session()
+    _HTTP_THREAD_LOCAL.session = session
+    return session
+
+
 def _open_http_request(request: urllib.request.Request, timeout_s: float) -> Any:
-    opener = urllib.request.build_opener(_SameOriginRedirectHandler())
-    return opener.open(request, timeout=timeout_s)
+    session = _get_requests_session()
+    if session is None:
+        opener = urllib.request.build_opener(_SameOriginRedirectHandler())
+        return opener.open(request, timeout=timeout_s)
+    import requests  # type: ignore[import-not-found]
+
+    url = request.full_url
+    method = request.get_method()
+    headers = dict(request.header_items())
+    data = request.data
+    for _ in range(_MAX_HTTP_REDIRECTS + 1):
+        try:
+            resp = session.request(
+                method=method,
+                url=url,
+                headers=headers,
+                data=data,
+                timeout=timeout_s,
+                allow_redirects=False,
+                stream=True,
+            )
+        except requests.Timeout as exc:
+            raise TimeoutError(str(exc)) from exc
+        except requests.RequestException as exc:
+            raise urllib.error.URLError(str(exc)) from exc
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location") or ""
+            resp.close()
+            if not location:
+                raise urllib.error.URLError("redirect response missing Location header")
+            target = urllib.parse.urljoin(url, location)
+            _validate_http_transport(target, "provider redirect URL")
+            if _url_origin(url) != _url_origin(target):
+                raise AssistantBackendError(
+                    "provider redirect changed origin or transport security"
+                )
+            if resp.status_code == 303 or (
+                resp.status_code in (301, 302) and method == "POST"
+            ):
+                method = "GET"
+                data = None
+            url = target
+            continue
+        if resp.status_code >= 400:
+            try:
+                body = _StreamedHTTPResponse(resp).read(_MAX_PROVIDER_RESPONSE_BYTES + 1)
+            finally:
+                resp.close()
+            raise urllib.error.HTTPError(
+                url,
+                resp.status_code,
+                resp.reason or "",
+                resp.headers,
+                io.BytesIO(body),
+            )
+        return _StreamedHTTPResponse(resp)
+    raise urllib.error.URLError("too many provider redirects")
 
 
 def _read_http_response(response: Any, label: str) -> bytes:
@@ -223,7 +327,7 @@ def _request_timeout(requested: float | None, default: float, label: str) -> flo
 
 def _pil_to_png_bytes(image: Any) -> bytes:
     buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
+    image.save(buffer, format="PNG", compress_level=1)
     return buffer.getvalue()
 
 

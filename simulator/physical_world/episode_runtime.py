@@ -11910,19 +11910,41 @@ def _expose_cache_get(inputs: dict) -> dict | None:
 
 
 def _expose_cache_put(inputs: dict, result: dict) -> None:
+    import fcntl
     import json
+    import tempfile
 
     path = _expose_cache_path()
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        try:
-            with open(path) as f:
-                db = json.load(f)
-        except (OSError, ValueError):
-            db = {}
-        db[_expose_cache_key(inputs)] = {"inputs": inputs, "result": result}
-        with open(path, "w") as f:
-            f.write(json.dumps(db, indent=2, sort_keys=True) + "\n")
+        cache_dir = os.path.dirname(path) or "."
+        os.makedirs(cache_dir, exist_ok=True)
+        lock_path = f"{path}.lock"
+        with open(lock_path, "a+") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    with open(path) as f:
+                        db = json.load(f)
+                    if not isinstance(db, dict):
+                        db = {}
+                except (OSError, ValueError):
+                    db = {}
+                db[_expose_cache_key(inputs)] = {"inputs": inputs, "result": result}
+                fd, tmp_path = tempfile.mkstemp(
+                    prefix=".autoexp_tmp_", suffix=".json", dir=cache_dir
+                )
+                try:
+                    with os.fdopen(fd, "w") as f:
+                        f.write(json.dumps(db, indent=2, sort_keys=True) + "\n")
+                    os.replace(tmp_path, path)
+                except BaseException:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
         print(f"[autoexp] cached -> {path}")
     except OSError as exc:
         print(f"[autoexp] cache write failed ({exc})")
@@ -15163,7 +15185,7 @@ def _settle_fpv_bootstrap(
     )
 
 
-def make_fpv_products(ctx: dict) -> dict:
+def make_fpv_products(ctx: dict, *, include_tpv: bool = True) -> dict:
     """RL-rollout counterpart of run_render's FPV/TPV camera+products setup (see run_render):
     given an already-open episode ``ctx`` (from setup_episode), create the FPV (+TPV) camera, the rgb
     render products/annotators, and the timeline, PRIME the readback once (settle_and_validate), and stash
@@ -15191,7 +15213,7 @@ def make_fpv_products(ctx: dict) -> dict:
     fpv_core.add_lighting(stage, app_cfg)  # must precede setup_products
     render_runtime._boost_lights(stage)
     rp_f, rp_t, a_f, a_t = fpv_render.setup_products(
-        "/World/FpvCam", "/World/TpvCam", rcfg, W, Hh
+        "/World/FpvCam", "/World/TpvCam", rcfg, W, Hh, include_tpv=include_tpv
     )
     tl = fpv_core.start_timeline(rcfg.playback_fps)
     start_frame = make_start_frame(ctx)

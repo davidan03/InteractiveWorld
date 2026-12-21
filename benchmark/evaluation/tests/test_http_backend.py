@@ -20,7 +20,8 @@ from simulator.interaction.assistant_backend import (
 
 
 class _Image:
-    def save(self, stream, *, format: str) -> None:
+    def save(self, stream, *, format: str, compress_level: int = 1) -> None:
+        del compress_level
         if format != "PNG":
             raise AssertionError(f"unexpected format: {format}")
         stream.write(b"portable-png")

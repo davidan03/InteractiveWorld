@@ -3709,6 +3709,10 @@ def run_episode(  # noqa: C901
             raise exc
         sc = obs.get("score", {}) or {}
         _outs, bad = _step_outcomes_and_failures(obs)
+        if is_chunk_step:
+            proto._n["walk_chunks_emitted"] = (
+                proto._n.get("walk_chunks_emitted", 0) + 1
+            )
         if walk_in_progress:
             active_walk_cmd = cmd
             active_walk_turn = interaction_turn
@@ -3720,9 +3724,6 @@ def run_episode(  # noqa: C901
                 0, recovery_budget.semantic_ticks - 1
             )
             proto._n["semantic_ticks"] = recovery_budget.semantic_ticks
-            proto._n["walk_chunks_emitted"] = (
-                proto._n.get("walk_chunks_emitted", 0) + 1
-            )
             dlog.marker(
                 "walk_chunk",
                 text=cmd,
@@ -4276,6 +4277,11 @@ def _open_or_switch(env: Any, scene: str, args: argparse.Namespace) -> tuple[Any
         supervisor_view = (
             str(getattr(args, "supervisor_view", "tpv") or "tpv").strip().lower()
         )
+        render_tpv = (
+            role_mode == "embodied_assistant"
+            and supervisor_view in {"tpv", "both"}
+        )
+        include_tpv = getattr(args, "_include_tpv", None)
         env = IsaacEnv(
             scene,
             seed=int(args.seed),
@@ -4283,10 +4289,8 @@ def _open_or_switch(env: Any, scene: str, args: argparse.Namespace) -> tuple[Any
             active_gpu=int(args.active_gpu),
             action_chunk_s=float(getattr(args, "action_chunk_s", 0.0) or 0.0),
             render_fps=float(getattr(args, "render_fps", 12.0) or 12.0),
-            render_tpv=(
-                role_mode == "embodied_assistant"
-                and supervisor_view in {"tpv", "both"}
-            ),
+            render_tpv=render_tpv,
+            include_tpv=(render_tpv if include_tpv is None else bool(include_tpv)),
         )
         return env, env.open()
     return env, env.switch_scene(scene, int(args.seed))
@@ -4566,6 +4570,7 @@ def _run_embodied_assistant_episode(
         is_chunk_step = False
         a_say = ""
         a_done = False
+        a_decision_raw = ""
         new_obs: dict | None = None
         if active_walk_cmd is not None:
             try:
@@ -4611,6 +4616,7 @@ def _run_embodied_assistant_episode(
                 proto._tk["t_gen_s"].append(round(gen_s, 3))
                 decision_fn = getattr(backend, "decision_text", None)
                 decision_raw = decision_fn(raw) if decision_fn is not None else raw
+                a_decision_raw = str(decision_raw or "")
                 cmds, a_say, a_done = proto._parse_embodied_assistant(
                     decision_raw, obs
                 )
@@ -4697,18 +4703,19 @@ def _run_embodied_assistant_episode(
         if not (is_chunk_step and active_walk_cmd is not None):
             semantic_ticks += 1
         proto._n["n_semantic_ticks"] = semantic_ticks
-        proto._transcript.append(
-            {
-                "tick": tick,
-                "semantic_tick": semantic_ticks,
-                "role_mode": "embodied_assistant",
-                "assistant_action": executed_cmd,
-                "assistant_say": a_say,
-                "is_chunk": is_chunk_step,
-                "walk_in_progress": active_walk_cmd is not None,
-                "sim_time_s": round(sim_clock.sim_time_s, 3),
-            }
-        )
+        entry = {
+            "tick": tick,
+            "semantic_tick": semantic_ticks,
+            "role_mode": "embodied_assistant",
+            "assistant_action": executed_cmd,
+            "assistant_say": a_say,
+            "is_chunk": is_chunk_step,
+            "walk_in_progress": active_walk_cmd is not None,
+            "sim_time_s": round(sim_clock.sim_time_s, 3),
+        }
+        if not executed_cmd and a_decision_raw:
+            entry["assistant_raw"] = a_decision_raw[:500]
+        proto._transcript.append(entry)
 
     if not proto._stop_reason:
         proto._stop_reason = "max_ticks"

@@ -340,6 +340,25 @@ class EstimatedTTSAdapter(TTSAdapter):
         )
 
 
+def _resolve_audio_device(min_free_gb: float = 1.5) -> str:
+    configured = os.environ.get("INTERACTIVEWORLD_AUDIO_DEVICE", "auto").strip().lower()
+    if configured in ("cpu", "cuda"):
+        return configured
+    try:
+        import torch  # type: ignore[import-not-found]
+    except ImportError:
+        return "cpu"
+    if not torch.cuda.is_available():
+        return "cpu"
+    try:
+        free_bytes, _total_bytes = torch.cuda.mem_get_info()
+        if free_bytes >= int(min_free_gb * 1e9):
+            return "cuda"
+    except Exception:
+        return "cpu"
+    return "cpu"
+
+
 class KokoroTTSAdapter(TTSAdapter):
     """Local neural TTS backed by Kokoro-82M (lazy-imported)."""
 
@@ -357,11 +376,14 @@ class KokoroTTSAdapter(TTSAdapter):
                 raise RuntimeError(
                     "Kokoro TTS requires the 'kokoro' package (pip install kokoro soundfile)"
                 ) from exc
+            params = inspect.signature(KPipeline.__init__).parameters
             kwargs: dict[str, Any] = {"lang_code": "a"}
+            if "repo_id" in params:
+                kwargs["repo_id"] = "hexgrad/Kokoro-82M"
             device = ""
-            if "device" in inspect.signature(KPipeline.__init__).parameters:
-                kwargs["device"] = "cpu"
-                device = "cpu"
+            if "device" in params:
+                device = _resolve_audio_device()
+                kwargs["device"] = device
             cache_key = ("a", device)
             if cache_key not in _KOKORO_PIPELINE_CACHE:
                 _KOKORO_PIPELINE_CACHE[cache_key] = KPipeline(**kwargs)
@@ -620,14 +642,24 @@ class WhisperTokenizerAdapter(AudioTokenizerAdapter):
                 "faster-whisper",
             )
             local_only = os.environ.get("HF_HUB_OFFLINE") == "1"
+            device = _resolve_audio_device()
+            compute_type = "float16" if device == "cuda" else "int8"
+            params = inspect.signature(WhisperModel.__init__).parameters
             kwargs: dict[str, Any] = {
-                "device": "cpu",
-                "compute_type": "int8",
+                "device": device,
+                "compute_type": compute_type,
                 "download_root": download_root,
             }
-            if "local_files_only" in inspect.signature(WhisperModel.__init__).parameters:
+            if device == "cpu" and "cpu_threads" in params:
+                try:
+                    kwargs["cpu_threads"] = max(
+                        1, int(os.environ.get("OMP_NUM_THREADS") or 4)
+                    )
+                except ValueError:
+                    kwargs["cpu_threads"] = 4
+            if "local_files_only" in params:
                 kwargs["local_files_only"] = local_only
-            cache_key = (self.config.whisper_model, download_root, local_only)
+            cache_key = (self.config.whisper_model, download_root, local_only, device)
             if cache_key not in _WHISPER_MODEL_CACHE:
                 _WHISPER_MODEL_CACHE[cache_key] = WhisperModel(
                     self.config.whisper_model, **kwargs
@@ -640,15 +672,39 @@ class WhisperTokenizerAdapter(AudioTokenizerAdapter):
             utterance.asr_text = ""
             return utterance
         model = self._ensure_model()
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            tmp_path = Path(tmp.name)
         try:
-            utterance.write_wav(tmp_path)
-            segments, _ = model.transcribe(str(tmp_path))
+            import numpy as np  # type: ignore[import-not-found]
+        except ImportError:
+            np = None
+        if np is not None:
+            wav = (
+                np.frombuffer(utterance.pcm_bytes, dtype=np.int16).astype(np.float32)
+                / 32768.0
+            )
+            sr = int(utterance.sample_rate or DEFAULT_SAMPLE_RATE)
+            if sr != 16000 and wav.size > 0:
+                try:
+                    from scipy.signal import resample_poly  # type: ignore[import-not-found]
+
+                    g = math.gcd(16000, sr)
+                    wav = resample_poly(wav, 16000 // g, sr // g).astype(np.float32)
+                except ImportError:
+                    n_out = max(1, int(round(wav.size * 16000.0 / float(sr))))
+                    x_old = np.linspace(0.0, 1.0, num=wav.size, endpoint=False)
+                    x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
+                    wav = np.interp(x_new, x_old, wav).astype(np.float32)
+            segments, _ = model.transcribe(wav)
             utterance.asr_text = " ".join(s.text.strip() for s in segments).strip()
-        finally:
-            tmp_path.unlink(missing_ok=True)
-            utterance.wav_path = ""
+        else:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+            try:
+                utterance.write_wav(tmp_path)
+                segments, _ = model.transcribe(str(tmp_path))
+                utterance.asr_text = " ".join(s.text.strip() for s in segments).strip()
+            finally:
+                tmp_path.unlink(missing_ok=True)
+                utterance.wav_path = ""
         utterance.metadata["tokenizer_backend"] = "whisper"
         return utterance
 

@@ -36,6 +36,7 @@ HUMAN_POLICY_MODE="${HUMAN_POLICY_MODE:-persona_audit}"
 ACTION_CHUNK_S="${ACTION_CHUNK_S:-1.0}"
 VIDEO_MODE="${VIDEO_MODE:-failures}"
 SEED="${SEED:-0}"
+WARM_MATRIX="${WARM_MATRIX:-1}"
 OUT_ROOT="${OUT_ROOT:-/mmfs1/gscratch/krishna/dan29/runs/persona_sweep_${STAMP}_${GIT_SHA}_job${SLURM_JOB_ID:-local}}"
 EXTRA_ARGS=("$@")
 
@@ -43,13 +44,24 @@ export PATH="/mmfs1/gscratch/krishna/dan29/bin:/mmfs1/sw/miniforge3/25.9.1-0/bin
 export HF_HOME="/mmfs1/gscratch/krishna/dan29/hf"
 export HF_HUB_OFFLINE=1
 export FASTER_WHISPER_CACHE="${FASTER_WHISPER_CACHE:-/mmfs1/gscratch/krishna/dan29/hf/faster-whisper}"
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
-export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
 export no_proxy="127.0.0.1,localhost,${no_proxy:-}"
 export NO_PROXY="${no_proxy}"
 export PYTHONUNBUFFERED=1
 LOCAL_CACHE_DIR="/tmp/iw_persona_cache_${SLURM_JOB_ID:-$$}"
-mkdir -p "${LOCAL_CACHE_DIR}/xdg"
+CACHE_ROOT="/mmfs1/gscratch/krishna/dan29/cache"
+GPU_ARCH="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]' | tr '.' '_' || true)"
+if [[ -n "${GPU_ARCH}" ]]; then
+  export WARP_CACHE_DIR="${WARP_CACHE_DIR:-${CACHE_ROOT}/warp/sm_${GPU_ARCH}}"
+else
+  export WARP_CACHE_DIR="${WARP_CACHE_DIR:-${LOCAL_CACHE_DIR}/warp}"
+fi
+export ISAAC_SDF_CACHE_DIR="${ISAAC_SDF_CACHE_DIR:-${CACHE_ROOT}/sdf_v1}"
+export INTERACTIVEWORLD_AUTOEXP_CACHE="${INTERACTIVEWORLD_AUTOEXP_CACHE:-${CACHE_ROOT}/autoexp_cache.json}"
+export INTERACTIVEWORLD_GENERATED_LABEL_CACHE="${INTERACTIVEWORLD_GENERATED_LABEL_CACHE:-${CACHE_ROOT}/labels}"
+export INTERACTIVEWORLD_AUDIO_DEVICE="${INTERACTIVEWORLD_AUDIO_DEVICE:-auto}"
+mkdir -p "${LOCAL_CACHE_DIR}/xdg" "${WARP_CACHE_DIR}" "${ISAAC_SDF_CACHE_DIR}" "${INTERACTIVEWORLD_GENERATED_LABEL_CACHE}" "$(dirname "${INTERACTIVEWORLD_AUTOEXP_CACHE}")"
 export XDG_CACHE_HOME="${LOCAL_CACHE_DIR}/xdg"
 source "${ASSETS_ENV}"
 
@@ -106,14 +118,85 @@ echo "git_commit=${GIT_SHA} assistant=${ASSISTANT_MODEL} human=${HUMAN_MODEL} pe
   > "${OUT_ROOT}/run_metadata_${SLURM_JOB_ID:-local}.txt"
 
 cd "${REPO_ROOT}"
-IFS=',' read -r -a _persona_arr <<< "${PERSONAS}"
-_idx=1
-for _persona in "${_persona_arr[@]}"; do
-  [[ -z "${_persona}" ]] && continue
-  _arm="$(printf "%02d_%s" "${_idx}" "${_persona}")"
-  run_arm "${_arm}" "${_persona}"
-  _idx=$((_idx + 1))
-done
+if [[ "${WARM_MATRIX}" == "1" ]]; then
+  IS_DRY_RUN=0
+  MATRIX_EXTRA=()
+  for _arg in "${EXTRA_ARGS[@]}"; do
+    if [[ "${_arg}" == "--dry-run" ]]; then
+      IS_DRY_RUN=1
+    else
+      MATRIX_EXTRA+=("${_arg}")
+    fi
+  done
+  MATRIX_JSON="${OUT_ROOT}/arm_matrix.json"
+  /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 - \
+    "${MATRIX_JSON}" "${OUT_ROOT}" "${TASK_IDS}" "${PERSONAS}" "${STAMP}" \
+    "${ASSISTANT_MODEL}" "${HUMAN_MODEL}" "${HUMAN_POLICY_MODE}" \
+    "${ACTION_CHUNK_S}" "${SEED}" -- "${MATRIX_EXTRA[@]}" <<'PY'
+import json, sys
+argv = sys.argv[1:]
+sep = argv.index("--")
+fixed, extra = argv[:sep], argv[sep + 1:]
+matrix_json, out_root, task_ids_s, personas_s, stamp, a_model, h_model, policy_mode, chunk_s, seed = fixed
+task_ids = [t for t in task_ids_s.split(",") if t]
+personas = [p for p in personas_s.split(",") if p]
+arms = []
+for idx, persona in enumerate(personas, start=1):
+    arm_name = f"{idx:02d}_{persona}"
+    arms.append({
+        "name": arm_name,
+        "extra_argv": [
+            "--human-persona", persona,
+            "--save-audio-dir", f"{out_root}/{arm_name}/audio",
+            "--tag-prefix", f"IW_persona_sweep_{stamp}_{arm_name}_w0",
+        ],
+    })
+spec = {
+    "output_root": out_root,
+    "task_ids": task_ids,
+    "common_argv": [
+        "--assistant", "model",
+        "--assistant-provider", "openai",
+        "--assistant-model", a_model,
+        "--assistant-tokens", "0",
+        "--human-provider", "openai",
+        "--human-model", h_model,
+        "--human-tokens", "2048",
+        "--latency-mode", "measured",
+        "--tts-mode", "kokoro",
+        "--audio-tokenizer-mode", "whisper",
+        "--human-tts",
+        "--barge-in",
+        "--action-chunk-s", chunk_s,
+        "--human-policy-mode", policy_mode,
+        "--active-gpu", "0",
+        "--seed", seed,
+        *extra,
+    ],
+    "arms": arms,
+}
+with open(matrix_json, "w", encoding="utf-8") as fh:
+    json.dump(spec, fh, indent=2)
+    fh.write("\n")
+PY
+  if [[ "${IS_DRY_RUN}" == "1" ]]; then
+    /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 "${REPO_ROOT}/benchmark/evaluation/run_arm_matrix.py" \
+      --matrix "${MATRIX_JSON}" --dry-run
+    exit 0
+  fi
+  env -u CUDA_VISIBLE_DEVICES /mmfs1/gscratch/krishna/dan29/bin/isaac-python-5.1 \
+    "${REPO_ROOT}/benchmark/evaluation/run_arm_matrix.py" \
+    --matrix "${MATRIX_JSON}" --hard-exit || OVERALL_RC=$?
+else
+  IFS=',' read -r -a _persona_arr <<< "${PERSONAS}"
+  _idx=1
+  for _persona in "${_persona_arr[@]}"; do
+    [[ -z "${_persona}" ]] && continue
+    _arm="$(printf "%02d_%s" "${_idx}" "${_persona}")"
+    run_arm "${_arm}" "${_persona}"
+    _idx=$((_idx + 1))
+  done
+fi
 
 echo ""
 echo "=== Persona Sweep Summary ==="

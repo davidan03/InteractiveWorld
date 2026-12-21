@@ -279,6 +279,7 @@ class IsaacEnv:
         action_chunk_s: float = 0.0,
         render_fps: float = 12.0,
         render_tpv: bool = False,
+        include_tpv: bool | None = None,
     ) -> None:
         self.scene = scene
         self.builder_spec_digest: str | None = None
@@ -290,6 +291,7 @@ class IsaacEnv:
         self.action_chunk_s = max(0.0, float(action_chunk_s))
         self.render_fps = max(1e-3, float(render_fps))
         self.render_tpv = bool(render_tpv)
+        self._include_tpv = bool(self.render_tpv if include_tpv is None else include_tpv)
         self._tpv_frames: list = []
         self._last_tpv_rgb = None
         self._tpv_cam_state: dict = {}
@@ -726,6 +728,10 @@ class IsaacEnv:
         s3._scene_builders = builders
         undo.append((s3, "_scene_builders", orig))
 
+    @property
+    def has_active_walk(self) -> bool:
+        return self._active_walk is not None
+
     def open(self) -> dict:
         """Boot + build + settle + validate the scene ONCE, then snapshot the pristine start state."""
         import episode_runtime  # heavy (pulls torch + the whole render stack); import at call time
@@ -750,7 +756,12 @@ class IsaacEnv:
                 # FPV camera + rgb annotator + timeline (+ one-time readback prime) for render_fpv(). Additive
                 # episode_runtime helper; the full-render path makes its own identically.
                 with self._timed("open.make_fpv_products"):
-                    episode_runtime.make_fpv_products(self.ctx)
+                    episode_runtime.make_fpv_products(
+                        self.ctx,
+                        include_tpv=bool(
+                            getattr(self, "_include_tpv", self.render_tpv)
+                        ),
+                    )
                 self._body_authored = bool(self.ctx.get("body_authored"))
             if self.goal_override:
                 self._apply_goal_override(self.goal_override)
@@ -803,6 +814,12 @@ class IsaacEnv:
             self._tpv_frames = []
             self._last_tpv_rgb = None
             self._tpv_cam_state = {}
+            self._render_delivery_cache = {}
+            self._dense_render_delivery_cache = {}
+            self._dense_render_delivery_bytes = 0
+            self._dense_render_delivery_complete = True
+            self._rendered_dense_key = None
+            self._last_dense_render_delivery = None
             self._render_seg_start_poses = None
             self._temporal_reset_pending = True
             self._dynamic_owned_paths.clear()
@@ -891,7 +908,12 @@ class IsaacEnv:
                 # were already detached+destroyed by _teardown_fpv_products() at the top of this method, so
                 # render products do not leak across switches.
                 with self._timed("switch.make_fpv_products"):
-                    episode_runtime.make_fpv_products(self.ctx)
+                    episode_runtime.make_fpv_products(
+                        self.ctx,
+                        include_tpv=bool(
+                            getattr(self, "_include_tpv", self.render_tpv)
+                        ),
+                    )
                 self._body_authored = bool(self.ctx.get("body_authored"))
             if self.goal_override:
                 self._apply_goal_override(self.goal_override)
@@ -905,6 +927,12 @@ class IsaacEnv:
             self._tpv_frames = []
             self._last_tpv_rgb = None
             self._tpv_cam_state = {}
+            self._render_delivery_cache = {}
+            self._dense_render_delivery_cache = {}
+            self._dense_render_delivery_bytes = 0
+            self._dense_render_delivery_complete = True
+            self._rendered_dense_key = None
+            self._last_dense_render_delivery = None
             self._render_seg_start_poses = None
             self._temporal_reset_pending = True
             self._dynamic_render_proxy = None

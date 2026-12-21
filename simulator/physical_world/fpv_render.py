@@ -83,31 +83,33 @@ def setup_products(
     cfg: "RenderCfg",
     width: int,
     height: int,
+    *,
+    include_tpv: bool = True,
 ) -> tuple[object, object, object, object]:
-    """Create two render products (FPV primary + TPV verification) + rgb annotators.
+    """Create render products (FPV primary + optional TPV verification) + rgb annotators.
 
-    Disables capture-on-play, creates both render products, gets two ``rgb`` annotators and
-    attaches them BEFORE the first step. Returns (rp_fpv, rp_tpv, a_fpv, a_tpv). No device
-    kwarg on the annotator path (not supported by the targeted Isaac Sim version).
+    Disables capture-on-play, creates render products, gets ``rgb`` annotators and attaches
+    them BEFORE the first step. Returns (rp_fpv, rp_tpv, a_fpv, a_tpv); when ``include_tpv``
+    is False, ``rp_tpv`` and ``a_tpv`` are ``None`` so Replicator skips raytracing TPV.
     """
     import omni.replicator.core as rep
 
     rep.orchestrator.set_capture_on_play(False)
 
     rp_fpv = rep.create.render_product(fpv_cam_path, (int(width), int(height)))
-    rp_tpv = rep.create.render_product(tpv_cam_path, (int(width), int(height)))
-
-    # Annotator getter + attach form. The PROVEN form (verified in working render runs) is
-    # rep.AnnotatorRegistry.get_annotator('rgb') + .attach([rp]) (LIST). The
-    # rep.annotators.get('rgb') + .attach(rp) (scalar) form exists in some Isaac builds but is
-    # less exercised, so prefer the proven path and fall back.
     a_fpv = _get_rgb_annotator(rep)
-    a_tpv = _get_rgb_annotator(rep)
     _attach_annotator(a_fpv, rp_fpv)
-    _attach_annotator(a_tpv, rp_tpv)
+
+    rp_tpv = None
+    a_tpv = None
+    if include_tpv:
+        rp_tpv = rep.create.render_product(tpv_cam_path, (int(width), int(height)))
+        a_tpv = _get_rgb_annotator(rep)
+        _attach_annotator(a_tpv, rp_tpv)
 
     LOG.info(
-        "Render products created (FPV+TPV) at %dx%d; rgb annotators attached",
+        "Render products created (%s) at %dx%d; rgb annotators attached",
+        "FPV+TPV" if include_tpv else "FPV-only",
         width,
         height,
     )

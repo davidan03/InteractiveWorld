@@ -25,8 +25,17 @@ def runtime_output_root() -> Path:
     return root.resolve()
 
 
+_AUTOEXP_CACHE_ENV = "INTERACTIVEWORLD_AUTOEXP_CACHE"
+
+
 def autoexposure_cache_path() -> Path:
-    """Return the cache path beneath the configured worker/run output."""
+    """Return the autoexposure cache path (shared override or worker output)."""
+    configured = os.environ.get(_AUTOEXP_CACHE_ENV, "").strip()
+    if configured:
+        path = Path(configured).expanduser()
+        if not path.is_absolute():
+            raise RuntimeError(f"{_AUTOEXP_CACHE_ENV} must be an absolute file path")
+        return path.resolve()
     return runtime_output_root() / "fpv_outputs" / "autoexp_cache.json"
 
 

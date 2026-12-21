@@ -2618,6 +2618,8 @@ def _run_one_task(
     assistant: AssistantBackend,
     env: Any,
     out_dir: str,
+    *,
+    preloaded_observation: dict | None = None,
 ) -> tuple[Any, dict[str, object]]:
     from simulator.interaction import episode_loop as bel
 
@@ -2685,7 +2687,10 @@ def _run_one_task(
     backend_snapshot = _backend_snapshot(assistant)
     try:
         reset_task_artifacts(out_dir, tag)
-        env, observation = _open_taskpack_scene(env, scene, args, frozen)
+        if preloaded_observation is not None:
+            observation = preloaded_observation
+        else:
+            env, observation = _open_taskpack_scene(env, scene, args, frozen)
         from simulator.physical_world import dialogue_log
 
         dlog = dialogue_log.DialogueLog.beside_manifest(

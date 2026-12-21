@@ -23,7 +23,7 @@ if [[ -z "${OPENAI_API_KEY:-}" ]]; then
   exit 1
 fi
 
-REPO_ROOT="/mmfs1/gscratch/krishna/dan29/interaction-models"
+REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 ASSETS_ENV="/mmfs1/gscratch/krishna/dan29/interactiveworld-assets/env.sh"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
@@ -35,6 +35,7 @@ ARMS="${ARMS:-01_vanilla,02_full_duplex}"
 PERSONA="${PERSONA:-speed_demon}"
 VIDEO_MODE="${VIDEO_MODE:-all}"
 SEED="${SEED:-0}"
+WARM_MATRIX="${WARM_MATRIX:-1}"
 OUT_ROOT="${OUT_ROOT:-/mmfs1/gscratch/krishna/dan29/runs/openai_canary_${STAMP}_${GIT_SHA}_job${SLURM_JOB_ID:-local}}"
 EXTRA_ARGS=("$@")
 
@@ -42,13 +43,24 @@ export PATH="/mmfs1/gscratch/krishna/dan29/bin:/mmfs1/sw/miniforge3/25.9.1-0/bin
 export HF_HOME="/mmfs1/gscratch/krishna/dan29/hf"
 export HF_HUB_OFFLINE=1
 export FASTER_WHISPER_CACHE="${FASTER_WHISPER_CACHE:-/mmfs1/gscratch/krishna/dan29/hf/faster-whisper}"
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
-export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
 export no_proxy="127.0.0.1,localhost,${no_proxy:-}"
 export NO_PROXY="${no_proxy}"
 export PYTHONUNBUFFERED=1
 LOCAL_CACHE_DIR="/tmp/iw_openai_cache_${SLURM_JOB_ID:-$$}"
-mkdir -p "${LOCAL_CACHE_DIR}/xdg"
+CACHE_ROOT="/mmfs1/gscratch/krishna/dan29/cache"
+GPU_ARCH="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]' | tr '.' '_' || true)"
+if [[ -n "${GPU_ARCH}" ]]; then
+  export WARP_CACHE_DIR="${WARP_CACHE_DIR:-${CACHE_ROOT}/warp/sm_${GPU_ARCH}}"
+else
+  export WARP_CACHE_DIR="${WARP_CACHE_DIR:-${LOCAL_CACHE_DIR}/warp}"
+fi
+export ISAAC_SDF_CACHE_DIR="${ISAAC_SDF_CACHE_DIR:-${CACHE_ROOT}/sdf_v1}"
+export INTERACTIVEWORLD_AUTOEXP_CACHE="${INTERACTIVEWORLD_AUTOEXP_CACHE:-${CACHE_ROOT}/autoexp_cache.json}"
+export INTERACTIVEWORLD_GENERATED_LABEL_CACHE="${INTERACTIVEWORLD_GENERATED_LABEL_CACHE:-${CACHE_ROOT}/labels}"
+export INTERACTIVEWORLD_AUDIO_DEVICE="${INTERACTIVEWORLD_AUDIO_DEVICE:-auto}"
+mkdir -p "${LOCAL_CACHE_DIR}/xdg" "${WARP_CACHE_DIR}" "${ISAAC_SDF_CACHE_DIR}" "${INTERACTIVEWORLD_GENERATED_LABEL_CACHE}" "$(dirname "${INTERACTIVEWORLD_AUTOEXP_CACHE}")"
 export XDG_CACHE_HOME="${LOCAL_CACHE_DIR}/xdg"
 source "${ASSETS_ENV}"
 
@@ -97,29 +109,104 @@ echo "git_commit=${GIT_SHA} assistant=${ASSISTANT_MODEL} human=${HUMAN_MODEL} pe
   > "${OUT_ROOT}/run_metadata_${SLURM_JOB_ID:-local}.txt"
 
 cd "${REPO_ROOT}"
-IFS=',' read -r -a _arm_arr <<< "${ARMS}"
-for _arm in "${_arm_arr[@]}"; do
-  case "${_arm}" in
-    01_vanilla)
-      run_arm "01_vanilla" --latency-mode off --tts-mode off
-      ;;
-    02_full_duplex)
-      run_arm "02_full_duplex" \
-        --latency-mode measured \
-        --tts-mode kokoro \
-        --audio-tokenizer-mode whisper \
-        --human-tts \
-        --barge-in \
-        --action-chunk-s 1.0 \
-        --human-persona "${PERSONA}" \
-        --save-audio-dir "${OUT_ROOT}/02_full_duplex/audio"
-      ;;
-    *)
-      echo "ERROR: unknown arm '${_arm}'" >&2
-      exit 2
-      ;;
-  esac
-done
+if [[ "${WARM_MATRIX}" == "1" ]]; then
+  IS_DRY_RUN=0
+  MATRIX_EXTRA=()
+  for _arg in "${EXTRA_ARGS[@]}"; do
+    if [[ "${_arg}" == "--dry-run" ]]; then
+      IS_DRY_RUN=1
+    else
+      MATRIX_EXTRA+=("${_arg}")
+    fi
+  done
+  MATRIX_JSON="${OUT_ROOT}/arm_matrix.json"
+  /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 - \
+    "${MATRIX_JSON}" "${OUT_ROOT}" "${TASK_IDS}" "${ARMS}" "${STAMP}" \
+    "${ASSISTANT_MODEL}" "${HUMAN_MODEL}" "${PERSONA}" "${SEED}" \
+    -- "${MATRIX_EXTRA[@]}" <<'PY'
+import json, sys
+argv = sys.argv[1:]
+sep = argv.index("--")
+fixed, extra = argv[:sep], argv[sep + 1:]
+matrix_json, out_root, task_ids_s, arms_s, stamp, a_model, h_model, persona, seed = fixed
+arm_defs = {
+    "01_vanilla": ["--latency-mode", "off", "--tts-mode", "off"],
+    "02_full_duplex": [
+        "--latency-mode", "measured",
+        "--tts-mode", "kokoro",
+        "--audio-tokenizer-mode", "whisper",
+        "--human-tts",
+        "--barge-in",
+        "--action-chunk-s", "1.0",
+        "--human-persona", persona,
+        "--save-audio-dir", f"{out_root}/02_full_duplex/audio",
+    ],
+}
+arms = []
+for name in [a for a in arms_s.split(",") if a]:
+    if name not in arm_defs:
+        raise SystemExit(f"ERROR: unknown arm {name!r}")
+    arms.append({
+        "name": name,
+        "extra_argv": [
+            *arm_defs[name],
+            "--tag-prefix", f"IW_openai_canary_{stamp}_{name}_w0",
+        ],
+    })
+spec = {
+    "output_root": out_root,
+    "task_ids": [t for t in task_ids_s.split(",") if t],
+    "common_argv": [
+        "--assistant", "model",
+        "--assistant-provider", "openai",
+        "--assistant-model", a_model,
+        "--assistant-tokens", "0",
+        "--human-provider", "openai",
+        "--human-model", h_model,
+        "--human-tokens", "2048",
+        "--active-gpu", "0",
+        "--seed", seed,
+        *extra,
+    ],
+    "arms": arms,
+}
+with open(matrix_json, "w", encoding="utf-8") as fh:
+    json.dump(spec, fh, indent=2)
+    fh.write("\n")
+PY
+  if [[ "${IS_DRY_RUN}" == "1" ]]; then
+    /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 "${REPO_ROOT}/benchmark/evaluation/run_arm_matrix.py" \
+      --matrix "${MATRIX_JSON}" --dry-run
+    exit 0
+  fi
+  env -u CUDA_VISIBLE_DEVICES /mmfs1/gscratch/krishna/dan29/bin/isaac-python-5.1 \
+    "${REPO_ROOT}/benchmark/evaluation/run_arm_matrix.py" \
+    --matrix "${MATRIX_JSON}" --hard-exit || OVERALL_RC=$?
+else
+  IFS=',' read -r -a _arm_arr <<< "${ARMS}"
+  for _arm in "${_arm_arr[@]}"; do
+    case "${_arm}" in
+      01_vanilla)
+        run_arm "01_vanilla" --latency-mode off --tts-mode off
+        ;;
+      02_full_duplex)
+        run_arm "02_full_duplex" \
+          --latency-mode measured \
+          --tts-mode kokoro \
+          --audio-tokenizer-mode whisper \
+          --human-tts \
+          --barge-in \
+          --action-chunk-s 1.0 \
+          --human-persona "${PERSONA}" \
+          --save-audio-dir "${OUT_ROOT}/02_full_duplex/audio"
+        ;;
+      *)
+        echo "ERROR: unknown arm '${_arm}'" >&2
+        exit 2
+        ;;
+    esac
+  done
+fi
 
 echo ""
 echo "=== OpenAI Canary Summary ==="
