@@ -59,6 +59,7 @@ _MAX_PROVIDER_RESPONSE_BYTES = 4 * 1024 * 1024
 _MAX_API_KEY_BYTES = 8 * 1024
 _MAX_URL_CHARS = 8 * 1024
 _PROVIDERS = ("http-json", "openai-compatible", "anthropic", "gemini")
+_OPENAI_FIXED_TEMP_RE = re.compile(r"^(?:o[134]|gpt-[56])(?:$|[.-])", re.IGNORECASE)
 _T = TypeVar("_T")
 _LOG: logging.Logger = logging.getLogger(__name__)
 
@@ -417,7 +418,7 @@ class HttpJsonAssistant(AssistantBackend):
         request = {
             "system": "Reply with the single word OK.",
             "messages": [{"role": "user", "text": "Say OK."}],
-            "max_new_tokens": 8,
+            "max_new_tokens": 256,
             "temperature": 0.0,
             "do_sample": False,
         }
@@ -807,6 +808,10 @@ def _temperature(request: Mapping[str, object]) -> float:
     return float(value)
 
 
+def _openai_omits_temperature(model: str) -> bool:
+    return bool(_OPENAI_FIXED_TEMP_RE.match(model.strip()))
+
+
 def _request_for_provider(
     provider: str,
     model: str,
@@ -829,8 +834,9 @@ def _request_for_provider(
         payload = {
             "model": model,
             "messages": messages,
-            "temperature": _temperature(request),
         }
+        if not (official_api and _openai_omits_temperature(model)):
+            payload["temperature"] = _temperature(request)
         if token_limit is not None:
             token_field = "max_completion_tokens" if official_api else "max_tokens"
             payload[token_field] = token_limit

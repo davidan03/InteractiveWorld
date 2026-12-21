@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=iw_openai_canary
+#SBATCH --account=krishna
+#SBATCH --partition=ckpt-all
+#SBATCH --gres=gpu:1
+#SBATCH --constraint=l40s|l40|a40
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=48G
+#SBATCH --time=01:30:00
+#SBATCH --output=/mmfs1/gscratch/krishna/dan29/logs/iw_openai_canary_%j.log
+
+# Runs a 2-task OpenAI canary (no local vLLM required) comparing vanilla vs.
+# full-duplex (measured latency, kokoro TTS, whisper ASR, human TTS, barge-in,
+# mid-walk chunking, and persona).
+
+set -euo pipefail
+
+set +u
+source ~/.bashrc >/dev/null 2>&1 || true
+set -u
+if [[ -z "${OPENAI_API_KEY:-}" ]]; then
+  echo "ERROR: OPENAI_API_KEY is unset after sourcing ~/.bashrc" >&2
+  exit 1
+fi
+
+REPO_ROOT="/mmfs1/gscratch/krishna/dan29/interaction-models"
+ASSETS_ENV="/mmfs1/gscratch/krishna/dan29/interactiveworld-assets/env.sh"
+STAMP="$(date +%Y%m%d_%H%M%S)"
+GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
+
+ASSISTANT_MODEL="${ASSISTANT_MODEL:-gpt-6-luna}"
+HUMAN_MODEL="${HUMAN_MODEL:-gpt-6-luna}"
+TASK_IDS="${TASK_IDS:-WATCH-103004,WATCH-106002}"
+ARMS="${ARMS:-01_vanilla,02_full_duplex}"
+PERSONA="${PERSONA:-speed_demon}"
+VIDEO_MODE="${VIDEO_MODE:-all}"
+SEED="${SEED:-0}"
+OUT_ROOT="${OUT_ROOT:-/mmfs1/gscratch/krishna/dan29/runs/openai_canary_${STAMP}_${GIT_SHA}_job${SLURM_JOB_ID:-local}}"
+EXTRA_ARGS=("$@")
+
+export PATH="/mmfs1/gscratch/krishna/dan29/bin:/mmfs1/sw/miniforge3/25.9.1-0/bin:${PATH}"
+export HF_HOME="/mmfs1/gscratch/krishna/dan29/hf"
+export HF_HUB_OFFLINE=1
+export FASTER_WHISPER_CACHE="${FASTER_WHISPER_CACHE:-/mmfs1/gscratch/krishna/dan29/hf/faster-whisper}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
+export no_proxy="127.0.0.1,localhost,${no_proxy:-}"
+export NO_PROXY="${no_proxy}"
+export PYTHONUNBUFFERED=1
+LOCAL_CACHE_DIR="/tmp/iw_openai_cache_${SLURM_JOB_ID:-$$}"
+mkdir -p "${LOCAL_CACHE_DIR}/xdg"
+export XDG_CACHE_HOME="${LOCAL_CACHE_DIR}/xdg"
+source "${ASSETS_ENV}"
+
+TASKS=()
+IFS=',' read -r -a _task_arr <<< "${TASK_IDS}"
+for _tid in "${_task_arr[@]}"; do
+  [[ -n "${_tid}" ]] && TASKS+=(--task-id "${_tid}")
+done
+
+COMMON_ARGS=(
+  --assistant-provider openai
+  --assistant-model "${ASSISTANT_MODEL}"
+  --assistant-tokens 0
+  --human-provider openai
+  --human-model "${HUMAN_MODEL}"
+  --human-tokens 2048
+  --gpus 0
+  --seed "${SEED}"
+  --video "${VIDEO_MODE}"
+  --skip-release-preflight
+  "${TASKS[@]}"
+)
+
+run_arm() {
+  local arm="$1"
+  shift
+  local out_dir="${OUT_ROOT}/${arm}"
+  echo "=== [${arm}] git=${GIT_SHA} assistant=${ASSISTANT_MODEL} human=${HUMAN_MODEL} persona=${PERSONA} seed=${SEED} out=${out_dir} ==="
+  local rc=0
+  env -u CUDA_VISIBLE_DEVICES "${REPO_ROOT}/launch/interactiveworld.sh" \
+    "${COMMON_ARGS[@]}" \
+    --run-id "openai_canary_${STAMP}_${arm}" \
+    --output-dir "${out_dir}" \
+    "$@" \
+    "${EXTRA_ARGS[@]}" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "WARN: [${arm}] exited ${rc} (continuing remaining arms)" >&2
+  fi
+}
+
+mkdir -p "${OUT_ROOT}"
+echo "git_commit=${GIT_SHA} assistant=${ASSISTANT_MODEL} human=${HUMAN_MODEL} persona=${PERSONA} seed=${SEED} tasks=${TASK_IDS} arms=${ARMS} video=${VIDEO_MODE}" \
+  > "${OUT_ROOT}/run_metadata_${SLURM_JOB_ID:-local}.txt"
+
+cd "${REPO_ROOT}"
+IFS=',' read -r -a _arm_arr <<< "${ARMS}"
+for _arm in "${_arm_arr[@]}"; do
+  case "${_arm}" in
+    01_vanilla)
+      run_arm "01_vanilla" --latency-mode off --tts-mode off
+      ;;
+    02_full_duplex)
+      run_arm "02_full_duplex" \
+        --latency-mode measured \
+        --tts-mode kokoro \
+        --audio-tokenizer-mode whisper \
+        --human-tts \
+        --barge-in \
+        --action-chunk-s 1.0 \
+        --human-persona "${PERSONA}" \
+        --save-audio-dir "${OUT_ROOT}/02_full_duplex/audio"
+      ;;
+    *)
+      echo "ERROR: unknown arm '${_arm}'" >&2
+      exit 2
+      ;;
+  esac
+done
+
+echo ""
+echo "=== OpenAI Canary Summary ==="
+/mmfs1/sw/miniforge3/25.9.1-0/bin/python3 "${REPO_ROOT}/scripts/summarize_ablation.py" \
+  "${OUT_ROOT}" --per-family --per-task | tee "${OUT_ROOT}/summary_${SLURM_JOB_ID:-local}.md"

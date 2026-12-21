@@ -1676,7 +1676,7 @@ def probe_human(url: str, timeout_s: float = 120.0) -> str:
     req = {
         "system": "Reply with the single word OK.",
         "messages": [{"role": "user", "text": "Say OK."}],
-        "max_new_tokens": 8,
+        "max_new_tokens": 256,
         "temperature": 0.0,
         "do_sample": False,
     }

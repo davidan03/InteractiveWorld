@@ -332,6 +332,38 @@ class ModelProviderTest(unittest.TestCase):
         self.assertNotIn("max_completion_tokens", openai_payload)
         self.assertEqual(1024, anthropic_payload["max_tokens"])
 
+    def test_openai_omits_temperature_only_for_fixed_temp_official_models(
+        self,
+    ) -> None:
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "openai-key"}, clear=True):
+            cases = (
+                ("gpt-6-luna", "https://api.openai.com/v1", False),
+                ("gpt-5.4-mini", "https://api.openai.com/v1", False),
+                ("o3-mini", "https://api.openai.com/v1", False),
+                ("gpt-4.1", "https://api.openai.com/v1", True),
+                ("gpt-6-luna", "http://127.0.0.1:8000/v1", True),
+            )
+            for model, base_url, expect_temperature in cases:
+                with self.subTest(model=model, base_url=base_url):
+                    client = ProviderClient(
+                        "openai-compatible",
+                        model=model,
+                        base_url=base_url,
+                        role="assistant",
+                    )
+                    with patch(
+                        "simulator.interaction.assistant_backend._open_http_request",
+                        return_value=_Response(
+                            {"choices": [{"message": {"content": "ok"}}]}
+                        ),
+                    ) as urlopen:
+                        client.complete(_request())
+                    payload = json.loads(urlopen.call_args.args[0].data.decode("utf-8"))
+                    if expect_temperature:
+                        self.assertIn("temperature", payload)
+                    else:
+                        self.assertNotIn("temperature", payload)
+
     def test_unsafe_url_credentials_and_cleartext_remote_are_rejected(self) -> None:
         invalid_urls = (
             "https://user:secret@example.com/v1",
