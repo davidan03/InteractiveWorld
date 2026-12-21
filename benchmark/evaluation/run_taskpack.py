@@ -2806,6 +2806,8 @@ def _run_one_task(
         verify_run_evidence_sha256(out_dir, tag, run_evidence_sha256)
     # Preserve one invalid row and continue the shard.
     except Exception as exc:  # noqa: BLE001
+        from simulator.interaction.api_budget import ApiBudgetExceededError
+
         traceback.print_exc()
         _error_record(
             record,
@@ -2829,6 +2831,8 @@ def _run_one_task(
             except Exception:  # noqa: BLE001 - failure artifact is best effort
                 pass
         _write_error_artifacts(out_dir, tag, record)
+        if isinstance(exc, ApiBudgetExceededError):
+            raise
     record["wall_s"] = round(time.time() - started, 1)
     return env, record
 
@@ -3008,7 +3012,19 @@ def main(argv: list[str] | None = None) -> int:
             if index and args.assistant != "model":
                 assistant.close()
                 assistant = _make_assistant(args, frozen)
-            env, record = _run_one_task(args, frozen, proto, assistant, env, out_dir)
+            try:
+                env, record = _run_one_task(args, frozen, proto, assistant, env, out_dir)
+            except Exception as exc:
+                from simulator.interaction.api_budget import ApiBudgetExceededError
+
+                if isinstance(exc, ApiBudgetExceededError):
+                    print(
+                        f"[taskpack_eval] HARD API BUDGET CAP REACHED: {exc}",
+                        flush=True,
+                    )
+                    rc = 2
+                    break
+                raise
             with open(results, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, ensure_ascii=False) + "\n")
             print(

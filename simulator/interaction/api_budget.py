@@ -1,0 +1,341 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Cross-process hard USD budget guard for hosted LLM/VLM API calls."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any, Mapping
+
+_BUDGET_ENV = "INTERACTIVEWORLD_API_BUDGET_USD"
+_LEDGER_ENV = "INTERACTIVEWORLD_API_BUDGET_LEDGER"
+_FALLBACK_IN_ENV = "INTERACTIVEWORLD_API_FALLBACK_IN_PER_1M"
+_FALLBACK_OUT_ENV = "INTERACTIVEWORLD_API_FALLBACK_OUT_PER_1M"
+
+# Conservative per-1M-token USD pricing: (input_usd, cached_input_usd, output_usd).
+MODEL_PRICING_PER_1M_USD: dict[str, tuple[float, float, float]] = {
+    "gpt-4.1-mini": (0.40, 0.10, 1.60),
+    "gpt-4.1-nano": (0.10, 0.025, 0.40),
+    "gpt-4.1": (2.00, 0.50, 8.00),
+    "gpt-4o-mini": (0.15, 0.075, 0.60),
+    "gpt-4o": (2.50, 1.25, 10.00),
+    "gpt-5-mini": (0.25, 0.025, 2.00),
+    "gpt-5-nano": (0.05, 0.005, 0.40),
+    "gpt-5": (1.25, 0.125, 10.00),
+    "o4-mini": (1.10, 0.275, 4.40),
+    "gpt-6-luna": (0.25, 0.0625, 2.00),
+    "gpt-6.1-terra": (0.50, 0.125, 4.00),
+}
+
+_MEM_LOCK = threading.Lock()
+_MEM_STATE: dict[str, Any] = {
+    "total_usd": 0.0,
+    "calls": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "by_model": {},
+    "by_role": {},
+}
+
+
+class ApiBudgetExceededError(RuntimeError):
+    """Raised when a configured hard USD API budget cap is reached."""
+
+
+def _empty_state() -> dict[str, Any]:
+    return {
+        "total_usd": 0.0,
+        "calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "by_model": {},
+        "by_role": {},
+    }
+
+
+def _safe_int(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _safe_float(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def configured_budget_usd() -> float | None:
+    value = _safe_float(os.environ.get(_BUDGET_ENV))
+    if value is None or value <= 0.0:
+        return None
+    return value
+
+
+def _ledger_path() -> Path | None:
+    raw = os.environ.get(_LEDGER_ENV, "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise RuntimeError(f"{_LEDGER_ENV} must be an absolute file path")
+    return path.resolve()
+
+
+def _fallback_pricing() -> tuple[float, float, float]:
+    in_usd = _safe_float(os.environ.get(_FALLBACK_IN_ENV))
+    out_usd = _safe_float(os.environ.get(_FALLBACK_OUT_ENV))
+    input_rate = 2.50 if in_usd is None or in_usd < 0 else in_usd
+    output_rate = 10.00 if out_usd is None or out_usd < 0 else out_usd
+    return (input_rate, input_rate * 0.25, output_rate)
+
+
+def pricing_for_model(model: str) -> tuple[float, float, float]:
+    key = (model or "").strip().lower()
+    if key in MODEL_PRICING_PER_1M_USD:
+        return MODEL_PRICING_PER_1M_USD[key]
+    best_prefix = ""
+    for prefix in MODEL_PRICING_PER_1M_USD:
+        if key.startswith(prefix) and len(prefix) > len(best_prefix):
+            best_prefix = prefix
+    if best_prefix:
+        return MODEL_PRICING_PER_1M_USD[best_prefix]
+    return _fallback_pricing()
+
+
+def _extract_tokens(usage: Mapping[str, object] | None) -> tuple[int, int, int]:
+    """Return (input_tokens, cached_input_tokens, output_tokens)."""
+    if not isinstance(usage, Mapping):
+        return (0, 0, 0)
+    in_tok = _safe_int(
+        usage.get("prompt_tokens")
+        or usage.get("input_tokens")
+        or usage.get("promptTokenCount")
+    )
+    out_tok = _safe_int(
+        usage.get("completion_tokens")
+        or usage.get("output_tokens")
+        or usage.get("candidatesTokenCount")
+    )
+    cached_tok = _safe_int(usage.get("cache_read_input_tokens"))
+    if cached_tok == 0:
+        for details_key in ("prompt_tokens_details", "input_tokens_details"):
+            details = usage.get(details_key)
+            if isinstance(details, Mapping):
+                cached_tok = _safe_int(details.get("cached_tokens"))
+                if cached_tok:
+                    break
+    cached_tok = min(cached_tok, in_tok)
+    return (in_tok, cached_tok, out_tok)
+
+
+def estimate_usage_cost_usd(
+    model: str,
+    usage: Mapping[str, object] | None,
+    *,
+    fallback_input_tokens: int = 0,
+    fallback_output_tokens: int = 0,
+) -> tuple[float, int, int]:
+    """Estimate USD cost and return (cost_usd, input_tokens, output_tokens)."""
+    in_tok, cached_tok, out_tok = _extract_tokens(usage)
+    if in_tok == 0 and out_tok == 0:
+        in_tok = max(0, int(fallback_input_tokens))
+        out_tok = max(0, int(fallback_output_tokens))
+        cached_tok = 0
+    in_rate, cached_rate, out_rate = pricing_for_model(model)
+    uncached_tok = max(0, in_tok - cached_tok)
+    cost = (
+        uncached_tok * in_rate + cached_tok * cached_rate + out_tok * out_rate
+    ) / 1_000_000.0
+    return (cost, in_tok, out_tok)
+
+
+def _read_ledger_unlocked(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return _empty_state()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return _empty_state()
+    except (OSError, ValueError):
+        return _empty_state()
+    state = _empty_state()
+    state["total_usd"] = float(data.get("total_usd") or 0.0)
+    state["calls"] = _safe_int(data.get("calls"))
+    state["input_tokens"] = _safe_int(data.get("input_tokens"))
+    state["output_tokens"] = _safe_int(data.get("output_tokens"))
+    if isinstance(data.get("by_model"), dict):
+        state["by_model"] = dict(data["by_model"])
+    if isinstance(data.get("by_role"), dict):
+        state["by_role"] = dict(data["by_role"])
+    return state
+
+
+def _write_ledger_unlocked(path: Path, state: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".api_budget_tmp_", suffix=".json", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _update_state(
+    state: dict[str, Any],
+    *,
+    model: str,
+    role: str,
+    cost_usd: float,
+    in_tok: int,
+    out_tok: int,
+) -> dict[str, Any]:
+    state["total_usd"] = round(float(state.get("total_usd") or 0.0) + cost_usd, 8)
+    state["calls"] = _safe_int(state.get("calls")) + 1
+    state["input_tokens"] = _safe_int(state.get("input_tokens")) + in_tok
+    state["output_tokens"] = _safe_int(state.get("output_tokens")) + out_tok
+
+    by_model = state.setdefault("by_model", {})
+    m_key = (model or "unknown").strip() or "unknown"
+    m_entry = dict(by_model.get(m_key) or {})
+    m_entry["usd"] = round(float(m_entry.get("usd") or 0.0) + cost_usd, 8)
+    m_entry["calls"] = _safe_int(m_entry.get("calls")) + 1
+    m_entry["input_tokens"] = _safe_int(m_entry.get("input_tokens")) + in_tok
+    m_entry["output_tokens"] = _safe_int(m_entry.get("output_tokens")) + out_tok
+    by_model[m_key] = m_entry
+
+    by_role = state.setdefault("by_role", {})
+    r_key = (role or "unknown").strip() or "unknown"
+    r_entry = dict(by_role.get(r_key) or {})
+    r_entry["usd"] = round(float(r_entry.get("usd") or 0.0) + cost_usd, 8)
+    r_entry["calls"] = _safe_int(r_entry.get("calls")) + 1
+    r_entry["input_tokens"] = _safe_int(r_entry.get("input_tokens")) + in_tok
+    r_entry["output_tokens"] = _safe_int(r_entry.get("output_tokens")) + out_tok
+    by_role[r_key] = r_entry
+    return state
+
+
+def current_budget_snapshot() -> dict[str, object]:
+    ledger = _ledger_path()
+    budget = configured_budget_usd()
+    if ledger is not None:
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = Path(f"{ledger}.lock")
+        with open(lock_path, "a+", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_SH)
+            try:
+                state = _read_ledger_unlocked(ledger)
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    else:
+        with _MEM_LOCK:
+            state = dict(_MEM_STATE)
+            state["by_model"] = dict(_MEM_STATE.get("by_model") or {})
+            state["by_role"] = dict(_MEM_STATE.get("by_role") or {})
+    state["budget_usd"] = budget
+    if ledger is not None:
+        state["ledger_path"] = str(ledger)
+    return state
+
+
+def check_budget_before_call(*, model: str, role: str) -> None:
+    budget = configured_budget_usd()
+    if budget is None:
+        return
+    snap = current_budget_snapshot()
+    total_usd = float(snap.get("total_usd") or 0.0)
+    if total_usd >= budget:
+        raise ApiBudgetExceededError(
+            f"API budget cap reached before {role} call to {model}: "
+            f"${total_usd:.4f} >= ${budget:.4f}"
+        )
+
+
+def record_api_usage(
+    *,
+    model: str,
+    role: str,
+    usage: Mapping[str, object] | None,
+    fallback_input_tokens: int = 0,
+    fallback_output_tokens: int = 0,
+) -> dict[str, object]:
+    cost_usd, in_tok, out_tok = estimate_usage_cost_usd(
+        model,
+        usage,
+        fallback_input_tokens=fallback_input_tokens,
+        fallback_output_tokens=fallback_output_tokens,
+    )
+    budget = configured_budget_usd()
+    ledger = _ledger_path()
+    if ledger is not None:
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = Path(f"{ledger}.lock")
+        with open(lock_path, "a+", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+            try:
+                state = _read_ledger_unlocked(ledger)
+                _update_state(
+                    state,
+                    model=model,
+                    role=role,
+                    cost_usd=cost_usd,
+                    in_tok=in_tok,
+                    out_tok=out_tok,
+                )
+                state["budget_usd"] = budget
+                _write_ledger_unlocked(ledger, state)
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        state["ledger_path"] = str(ledger)
+    else:
+        with _MEM_LOCK:
+            _update_state(
+                _MEM_STATE,
+                model=model,
+                role=role,
+                cost_usd=cost_usd,
+                in_tok=in_tok,
+                out_tok=out_tok,
+            )
+            state = dict(_MEM_STATE)
+            state["by_model"] = dict(_MEM_STATE.get("by_model") or {})
+            state["by_role"] = dict(_MEM_STATE.get("by_role") or {})
+            state["budget_usd"] = budget
+    total_usd = float(state.get("total_usd") or 0.0)
+    if budget is not None and total_usd >= budget:
+        raise ApiBudgetExceededError(
+            f"API budget cap exceeded after {role} call to {model}: "
+            f"${total_usd:.4f} >= ${budget:.4f}"
+        )
+    return state
+
+
+def reset_in_memory_budget() -> None:
+    with _MEM_LOCK:
+        _MEM_STATE.clear()
+        _MEM_STATE.update(_empty_state())

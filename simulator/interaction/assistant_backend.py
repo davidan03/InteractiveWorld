@@ -52,6 +52,13 @@ from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, NoReturn, TypeVar
 
+from simulator.interaction.api_budget import (
+    ApiBudgetExceededError,
+    check_budget_before_call,
+    current_budget_snapshot,
+    record_api_usage,
+)
+
 _RECENT_IMAGE_BATCHES = 2
 _ANTHROPIC_DEFAULT_MAX_TOKENS = 1024
 _MAX_GATEWAY_BODY_BYTES = 128 * 1024 * 1024
@@ -665,6 +672,8 @@ class HttpJsonAssistant(AssistantBackend):
         self._bump("calls")
         try:
             response = self._post(request)
+        except ApiBudgetExceededError:
+            raise
         except Exception as exc:  # noqa: BLE001 - transport failure voids the run
             self._bump("http_fail")
             error = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -1137,6 +1146,11 @@ class ProviderClient:
     ) -> dict[str, object]:
         """Send one completion. The secret is read only while building headers."""
         api_key = self._api_key()
+        meter = _official_provider_host(self.provider, self.endpoint) or (
+            os.environ.get("INTERACTIVEWORLD_API_BUDGET_ENFORCE_ALL") == "1"
+        )
+        if meter:
+            check_budget_before_call(model=self.model, role=self.role)
         provider_request = _request_for_provider(
             self.provider,
             self.model,
@@ -1144,7 +1158,26 @@ class ProviderClient:
             official_api=_official_provider_host(self.provider, self.endpoint),
         )
         payload = self._post_provider(provider_request, api_key, timeout_s)
-        return self._normalized_output(payload, request, api_key)
+        output = self._normalized_output(payload, request, api_key)
+        if meter:
+            system_text = str(request.get("system") or "")
+            messages = request.get("messages")
+            msg_chars = len(system_text)
+            if isinstance(messages, list):
+                for m in messages:
+                    if isinstance(m, Mapping):
+                        msg_chars += len(str(m.get("text") or ""))
+            fallback_in = msg_chars // 4 + 1000 * _request_frame_count(request)
+            fallback_out = max(1, len(str(output.get("text") or "")) // 4)
+            snap = record_api_usage(
+                model=self.model,
+                role=self.role,
+                usage=output.get("provider_usage") if isinstance(output.get("provider_usage"), Mapping) else None,
+                fallback_input_tokens=fallback_in,
+                fallback_output_tokens=fallback_out,
+            )
+            output["budget_total_usd"] = snap.get("total_usd")
+        return output
 
     def _api_key(self) -> str:
         api_key = os.environ.get(self.api_key_env, "") if self.api_key_env else ""
@@ -1361,6 +1394,12 @@ class HumanProviderGateway:
             if self.max_new_tokens is not None:
                 provider_request["max_new_tokens"] = self.max_new_tokens
             response = self.client.complete(provider_request)
+        except ApiBudgetExceededError as exc:
+            response = {
+                "ok": False,
+                "error": str(exc)[:300],
+                "budget_exceeded": True,
+            }
         except (AssistantBackendError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             response = {"ok": False, "error": str(exc)[:300]}
         self._write(handler, 200, response)

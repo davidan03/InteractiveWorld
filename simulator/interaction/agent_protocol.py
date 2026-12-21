@@ -22,6 +22,7 @@ from typing import Any, Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     from PIL import Image
 
+from .api_budget import ApiBudgetExceededError
 from .interaction_profiles import (
     ASK_HUMAN_PER_TURN_GATE,
     assistant_system as interaction_assistant_system,
@@ -1726,6 +1727,10 @@ class IsaacAgentLoop:
                         )
                     if output.get("ok"):
                         return output
+                    if output.get("budget_exceeded"):
+                        raise ApiBudgetExceededError(
+                            str(output.get("error") or "API budget cap exceeded")
+                        )
                     nonretryable = bool(output.get("provider_truncated"))
                 error_text = (
                     str(output.get("error"))
@@ -1733,6 +1738,8 @@ class IsaacAgentLoop:
                     else "malformed response"
                 )
                 last_failure = f"NOT-OK: {error_text[:200]}"
+            except ApiBudgetExceededError:
+                raise
             except Exception as error:  # noqa: BLE001 - bounded retry before hard failure
                 last_failure = f"{type(error).__name__}: {str(error)[:160]}"
             self._n["human_http_attempt_failures"] = (

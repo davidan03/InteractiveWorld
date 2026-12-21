@@ -28,6 +28,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from benchmark.evaluation import run_taskpack as rt
+from simulator.interaction.api_budget import ApiBudgetExceededError
 from simulator.interaction.assistant_backend import make_human_gateway
 
 
@@ -309,6 +310,7 @@ def run_matrix(
             except Exception as exc:  # noqa: BLE001
                 open_exc = exc
 
+            budget_aborted = False
             for arm_idx, arm in enumerate(runtimes):
                 if task_idx > 0 and arm.args.assistant != "model":
                     arm.assistant.close()
@@ -340,15 +342,24 @@ def run_matrix(
                             )
                             rc = max(rc, 1)
                             continue
-                    env, record = rt._run_one_task(
-                        arm.args,
-                        frozen,
-                        arm.proto,
-                        arm.assistant,
-                        env,
-                        arm.worker_out_dir,
-                        preloaded_observation=obs,
-                    )
+                    try:
+                        env, record = rt._run_one_task(
+                            arm.args,
+                            frozen,
+                            arm.proto,
+                            arm.assistant,
+                            env,
+                            arm.worker_out_dir,
+                            preloaded_observation=obs,
+                        )
+                    except ApiBudgetExceededError as exc:
+                        print(
+                            f"[arm_matrix] HARD API BUDGET CAP REACHED: {exc}",
+                            flush=True,
+                        )
+                        rc = 2
+                        budget_aborted = True
+                        break
                 with open(arm.results_path, "a", encoding="utf-8") as handle:
                     handle.write(json.dumps(record, ensure_ascii=False) + "\n")
                 print(
@@ -357,6 +368,8 @@ def run_matrix(
                     flush=True,
                 )
                 rc = max(rc, 1 if record.get("error") else 0)
+            if budget_aborted:
+                break
     finally:
         for arm in runtimes:
             try:

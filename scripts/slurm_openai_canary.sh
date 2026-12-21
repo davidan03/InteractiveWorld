@@ -48,6 +48,11 @@ export MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
 export no_proxy="127.0.0.1,localhost,${no_proxy:-}"
 export NO_PROXY="${no_proxy}"
 export PYTHONUNBUFFERED=1
+export INTERACTIVEWORLD_API_BUDGET_USD="${API_BUDGET_USD:-2.00}"
+if [[ -n "${API_BUDGET_LEDGER:-}" ]]; then
+  mkdir -p "$(dirname "${API_BUDGET_LEDGER}")"
+  export INTERACTIVEWORLD_API_BUDGET_LEDGER="${API_BUDGET_LEDGER}"
+fi
 LOCAL_CACHE_DIR="/tmp/iw_openai_cache_${SLURM_JOB_ID:-$$}"
 CACHE_ROOT="/mmfs1/gscratch/krishna/dan29/cache"
 GPU_ARCH="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]' | tr '.' '_' || true)"
