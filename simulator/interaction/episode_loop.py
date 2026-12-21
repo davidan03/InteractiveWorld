@@ -31,6 +31,7 @@ from .audio import AudioChannel, AudioConfig
 from .personas import resolve_persona
 from .latency import LatencyConfig, SimulationClock
 from .task_runtime import assert_unscored_state
+from .taskpack_interaction import HumanTurnContext
 
 # A step rejection the tick can absorb: the engine refused this command while leaving the environment
 # unchanged, so the episode can continue on the next tick. Match both the exception type and message;
@@ -987,6 +988,7 @@ def build_protocol(args: argparse.Namespace) -> IsaacAgentLoop:
     proto._error_turn = None
     proto._error_mode = "normal"
     proto._role_mode = "wearable_assistant"
+    proto._supervisor_history = []
     return proto
 
 
@@ -1007,6 +1009,7 @@ def reset_protocol(proto: IsaacAgentLoop) -> None:
     proto._error_turn = None
     proto._error_mode = "normal"
     proto._role_mode = "wearable_assistant"
+    proto._supervisor_history = []
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -4464,6 +4467,7 @@ def _run_embodied_assistant_episode(
     )
     proto._role_mode = "embodied_assistant"
     proto._supervisor_view = supervisor_view
+    proto._supervisor_history = []
     proto._human_policy_mode = str(
         getattr(args, "human_policy_mode", "persona_audit") or "persona_audit"
     )
@@ -4504,6 +4508,7 @@ def _run_embodied_assistant_episode(
     if interaction is not None:
         assert_unscored_state(obs, "TaskPack episode start")
     fpv_fb.add_interval(proto._obs_frames(obs), _obs_frame_segs(obs))
+    dlog.set_frame(len(proto._obs_frames(obs)))
     ledger.note(fpv_fb, "start_state", obs)
     supervisor_fb.add_interval(
         _select_mode2_supervisor_frames(proto, obs, supervisor_view), []
@@ -4524,7 +4529,9 @@ def _run_embodied_assistant_episode(
     try:
         for pc in cmds:
             obs = env.step(pc)
-            fpv_fb.add_interval(proto._obs_frames(obs), _obs_frame_segs(obs))
+            _pc_frames = proto._obs_frames(obs)
+            fpv_fb.add_interval(_pc_frames, _obs_frame_segs(obs))
+            dlog.advance_frames(len(_pc_frames))
             ledger.note(fpv_fb, f"prologue:{pc}", obs)
             supervisor_fb.add_interval(
                 _select_mode2_supervisor_frames(proto, obs, supervisor_view), []
@@ -4693,6 +4700,13 @@ def _run_embodied_assistant_episode(
             assistant_spoke_this_turn = False
             if sup_out.get("done"):
                 proto._stop_reason = "supervisor_done"
+                if interaction is not None and hasattr(interaction, "note_assistant_turn"):
+                    interaction.note_assistant_turn(
+                        mode="done",
+                        say="",
+                        done=True,
+                        goal_success=bool((obs.get("score") or {}).get("success")),
+                    )
                 proto._transcript.append(
                     {
                         "tick": tick,
@@ -4743,6 +4757,7 @@ def _run_embodied_assistant_episode(
         a_decision_raw = ""
         new_obs: dict | None = None
         a_turn_captured = False
+        assistant_queried_this_turn = False
         if active_walk_cmd is not None:
             try:
                 new_obs = env.resume_walk()
@@ -4758,7 +4773,25 @@ def _run_embodied_assistant_episode(
                     refused=True,
                     error=proto._last_cmd_error,
                 )
+                failed_walk = active_walk_cmd
                 active_walk_cmd = None
+                if interaction is not None and hasattr(interaction, "note_step"):
+                    interaction.note_step(
+                        HumanTurnContext(
+                            source="queued",
+                            new_assistant_speech="",
+                            active_instruction=last_assistant_say,
+                            private_plan="",
+                            receives_frames=True,
+                            expected_watch_command="",
+                        ),
+                        failed_walk,
+                        succeeded=False,
+                        human_say="",
+                        action_sequence_complete=not bool(proto._pending_cmds),
+                        observation=None,
+                        human_command=failed_walk,
+                    )
             else:
                 executed_cmd = active_walk_cmd
                 still_walking = bool(new_obs.get("walk_in_progress"))
@@ -4786,6 +4819,23 @@ def _run_embodied_assistant_episode(
                 if not still_walking:
                     proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
                     active_walk_cmd = None
+                    if interaction is not None and hasattr(interaction, "note_step"):
+                        interaction.note_step(
+                            HumanTurnContext(
+                                source="queued",
+                                new_assistant_speech="",
+                                active_instruction=last_assistant_say,
+                                private_plan="",
+                                receives_frames=True,
+                                expected_watch_command="",
+                            ),
+                            executed_cmd,
+                            succeeded=not bool(bad_r),
+                            human_say="",
+                            action_sequence_complete=not bool(proto._pending_cmds),
+                            observation=new_obs,
+                            human_command=executed_cmd,
+                        )
         else:
             if not proto._pending_cmds or just_interrupted:
                 if first_assistant_turn:
@@ -4832,6 +4882,7 @@ def _run_embodied_assistant_episode(
                     )
                 t0 = time.perf_counter()
                 raw = backend.generate(msgs)
+                assistant_queried_this_turn = True
                 gen_s = proto._tadd("t_gen_s", t0)
                 proto._tk["t_gen_s"].append(round(gen_s, 3))
                 decision_fn = getattr(backend, "decision_text", None)
@@ -4840,6 +4891,13 @@ def _run_embodied_assistant_episode(
                 cmds, a_say, a_done = proto._parse_embodied_assistant(
                     decision_raw, obs
                 )
+                if interaction is not None and hasattr(interaction, "note_assistant_turn"):
+                    interaction.note_assistant_turn(
+                        mode="done" if a_done else ("speak" if a_say else "silence"),
+                        say=a_say,
+                        done=bool(a_done),
+                        goal_success=bool((obs.get("score") or {}).get("success")),
+                    )
                 if a_say:
                     a_utt = audio_channel.process_utterance(
                         a_say, speaker="assistant", tick=tick
@@ -4886,6 +4944,23 @@ def _run_embodied_assistant_episode(
                         refused=True,
                         error=proto._last_cmd_error,
                     )
+                    if interaction is not None and hasattr(interaction, "note_step"):
+                        interaction.note_step(
+                            HumanTurnContext(
+                                source="assistant_new" if assistant_queried_this_turn else "queued",
+                                new_assistant_speech=a_say if assistant_queried_this_turn else "",
+                                active_instruction=last_assistant_say,
+                                private_plan="",
+                                receives_frames=True,
+                                expected_watch_command="",
+                            ),
+                            cmd,
+                            succeeded=False,
+                            human_say="",
+                            action_sequence_complete=not bool(proto._pending_cmds),
+                            observation=None,
+                            human_command=cmd,
+                        )
                 else:
                     executed_cmd = cmd
                     proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
@@ -4915,6 +4990,23 @@ def _run_embodied_assistant_episode(
                         proto._n["walk_chunks_emitted"] = (
                             proto._n.get("walk_chunks_emitted", 0) + 1
                         )
+                    elif interaction is not None and hasattr(interaction, "note_step"):
+                        interaction.note_step(
+                            HumanTurnContext(
+                                source="assistant_new" if assistant_queried_this_turn else "queued",
+                                new_assistant_speech=a_say if assistant_queried_this_turn else "",
+                                active_instruction=last_assistant_say,
+                                private_plan="",
+                                receives_frames=True,
+                                expected_watch_command="",
+                            ),
+                            cmd,
+                            succeeded=not bool(bad_s),
+                            human_say="",
+                            action_sequence_complete=not bool(proto._pending_cmds),
+                            observation=new_obs,
+                            human_command=cmd,
+                        )
             elif sim_clock.enabled and sim_clock.has_in_flight:
                 sim_clock.advance_for_idle_wait()
                 proto._n["latency_idle_wait_ticks"] = (
@@ -4937,7 +5029,9 @@ def _run_embodied_assistant_episode(
                     n_frames, command=executed_cmd, is_chunk=is_chunk_step
                 )
             _fpv_before = len(fpv_fb.intervals)
-            fpv_fb.add_interval(proto._obs_frames(obs), _obs_frame_segs(obs))
+            _new_fpv_frames = proto._obs_frames(obs)
+            fpv_fb.add_interval(_new_fpv_frames, _obs_frame_segs(obs))
+            dlog.advance_frames(len(_new_fpv_frames))
             if len(fpv_fb.intervals) > _fpv_before:
                 fpv_pending_intervals += 1
             ledger.note(fpv_fb, executed_cmd or "step", obs)

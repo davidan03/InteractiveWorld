@@ -600,9 +600,10 @@ class EmbodiedAssistantTest(unittest.TestCase):
             self.assertGreaterEqual(len(srv.requests), 2)
             for req in srv.requests:
                 self.assertIn(_COMMON_SUPERVISOR_NOTE, req["system"])
-                self.assertNotIn("<fridge_1>", req["messages"][0]["text"])
-                self.assertNotIn("_visible_object_keys_full", req["messages"][0]["text"])
-                self.assertEqual(req["messages"][0]["images_b64"], [tpv_b64])
+                for msg in req["messages"]:
+                    self.assertNotIn("<fridge_1>", msg["text"])
+                    self.assertNotIn("_visible_object_keys_full", msg["text"])
+                self.assertEqual(req["messages"][-1]["images_b64"], [tpv_b64])
 
             # Verify Assistant got preempted walk notice + supervisor correction
             second_turn_text = " ".join(
@@ -832,6 +833,12 @@ class EmbodiedAssistantTest(unittest.TestCase):
             def set_tick(self, _t: int) -> None:
                 pass
 
+            def set_frame(self, _n: int | None) -> None:
+                pass
+
+            def advance_frames(self, _n: int) -> None:
+                pass
+
             def marker(self, *a, **kw) -> None:
                 pass
 
@@ -968,6 +975,12 @@ class EmbodiedAssistantTest(unittest.TestCase):
 
         class _Log:
             def set_tick(self, _t: int) -> None:
+                pass
+
+            def set_frame(self, _n: int | None) -> None:
+                pass
+
+            def advance_frames(self, _n: int) -> None:
                 pass
 
             def marker(self, *a, **kw) -> None:
@@ -1328,6 +1341,330 @@ class EmbodiedAssistantTest(unittest.TestCase):
         self.assertEqual(seen_sup_say.count("Checking cup."), 1)
         # Safe goal_text propagated to both agents
         self.assertTrue(all(g == "Tidy the kitchen counter." for g in seen_goal_texts))
+
+    def test_mode2_supervisor_done_accepted_only_in_embodied_mode(self) -> None:
+        from benchmark.evaluation import run_taskpack as rt
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for role_mode, expected_done in (
+                ("embodied_assistant", True),
+                ("wearable_assistant", False),
+            ):
+                class _DummyEnv:
+                    ctx = {
+                        "render_episode_valid": True,
+                        "task_id": "T1",
+                        "scene": "s",
+                        "seed": 0,
+                    }
+
+                    def score(self) -> dict:
+                        return {"success": True, "n_done": 1, "n_total": 1}
+
+                class _DummyInteraction:
+                    counters: dict = {}
+                    score_requires_assistant_done = True
+                    spec = types.SimpleNamespace(
+                        family="WATCH",
+                        public_task_context="",
+                        human_task_context="",
+                        authored_tick_budget=10,
+                        completion_contract={},
+                        human_command_qualifiers=(),
+                        opening=types.SimpleNamespace(
+                            actions=(),
+                            prelude_say="",
+                            handoff_say="",
+                            utterances=(),
+                            watch_utterances=(),
+                            frame_policy="",
+                            recent_intervals=2,
+                        ),
+                        public_information_contract=None,
+                        required_spoken_cues=(),
+                        opening_evidence_fact_ids=(),
+                        reference_dialogue=(),
+                        reference_dialogue_action_indices=(),
+                        scripted_human_replies=(),
+                        opening_evidence_action_indices=(),
+                    )
+
+                    def metrics(self) -> dict:
+                        return {}
+
+                    def process_requirements_met(self) -> bool:
+                        return True
+
+                    def verification_results(self, score, obs):
+                        del score, obs
+                        return []
+
+                proto = types.SimpleNamespace(
+                    _role_mode=role_mode,
+                    _stop_reason="supervisor_done",
+                    _n={},
+                    _t={},
+                    _tk={"t_gen_s": []},
+                    _transcript=[],
+                    _human_policy_state={},
+                    _assistant_turn_trace=[],
+                    _human_action_trace=[],
+                    _last_cmd_error="",
+                    _last_human_say="",
+                    max_ticks=10,
+                )
+                args = types.SimpleNamespace(
+                    seed=0,
+                    per_interval=4,
+                    max_frames=32,
+                    assistant_frame_cap=32,
+                    human_frame_policy="all",
+                    human_frame_cap=32,
+                    human_timeout_s=30.0,
+                    human_http_attempt_limit=3,
+                    human_http_retry_backoff_s=0.25,
+                    human_invalid_attempt_limit=3,
+                    watch_preassistant_recovery_allowance=0,
+                    progress_line="off",
+                    assistant_tokens=96,
+                    human_tokens=96,
+                    human_base_url="http://127.0.0.1:1",
+                    human_backend="mock",
+                    human_object_interface="full_ids",
+                    find_human_control="dynamic-guarded",
+                    ask_human_control="strict",
+                    watch_human_turn_guard="on",
+                    human_policy="model",
+                    human_policy_mode="strict",
+                    role_mode=role_mode,
+                    supervisor_view="tpv",
+                    io_capture="off",
+                    assistant="model",
+                    assistant_backend="mock",
+                    assistant_model="m",
+                    human_model="h",
+                    latency_mode="off",
+                    tts_mode="off",
+                    human_persona="",
+                )
+                frozen = types.SimpleNamespace(
+                    pack={"task_id": "T1", "executable_spec": {"meta": {"scene": "s"}}},
+                    taskpack_file_sha256="sha256:0",
+                    taskpack_digest="sha256:0",
+                    builder_spec_digest="sha256:0",
+                    taskpack_path="t.json",
+                )
+                dlog = DialogueLog(
+                    str(Path(tmpdir) / f"d_{role_mode}.json"),
+                    task_id="T1",
+                    scene="s",
+                    seed=0,
+                    arm=role_mode,
+                )
+                out_dir = Path(tmpdir) / role_mode
+                out_dir.mkdir(parents=True, exist_ok=True)
+                fake_s3 = types.SimpleNamespace(_write_episode_manifest=lambda *a, **k: None)
+                with (
+                    patch.dict(sys.modules, {"simulator.physical_world.episode_runtime": fake_s3}),
+                    patch.object(rt, "_release_validity_evidence", return_value={}),
+                    patch.object(rt, "_process_metrics", return_value={}),
+                    patch.object(rt, "_reference_dialogue_text", return_value=""),
+                    patch.object(rt, "_assistant_output_protocol_metadata", return_value={}),
+                    patch.object(rt, "task_index", return_value={}),
+                    patch.object(rt, "load_rubric", return_value={}),
+                    patch("simulator.interaction.episode_loop.eval_counters", return_value={}),
+                ):
+                    rt._write_artifacts(
+                        _DummyEnv(),
+                        proto,
+                        types.SimpleNamespace(name="fake", capture=None, stats=lambda: {}),
+                        dlog,
+                        args,
+                        frozen,
+                        str(out_dir),
+                        "tag",
+                        0.0,
+                        {},
+                        _DummyInteraction(),
+                        {"score": {"success": True}},
+                    )
+                payload = json.loads((out_dir / "tag_eval.json").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    payload["task_goal"]["assistant_declared_done"], expected_done
+                )
+                self.assertEqual(payload["task_goal"]["met"], expected_done)
+
+    def test_mode2_wires_dlog_frames_and_interaction_note_hooks(self) -> None:
+        noted_steps: list[tuple[str, bool, str]] = []
+        noted_assistant_turns: list[tuple[str, str, bool]] = []
+        frame_calls: list[tuple[str, int]] = []
+
+        class _StepEnv:
+            action_chunk_s = 0.0
+            _counters = {"motion_frames_last": 12}
+
+            def capture_score_baseline(self) -> dict:
+                return {"success": False}
+
+            def step(self, cmd: str) -> dict:
+                del cmd
+                return {
+                    "frames": ["f1", "f2"],
+                    "tpv_frames": ["t1"],
+                    "objects": ["cup"],
+                    "held": [],
+                    "walk_in_progress": False,
+                    "score": {"success": True},
+                }
+
+        class _SpyInteraction:
+            opening = types.SimpleNamespace(
+                continuous_watch=False, actions=["[Walk] <table_1> (1)"]
+            )
+
+            def note_assistant_turn(self, *, mode, say, done, goal_success) -> None:
+                del goal_success
+                noted_assistant_turns.append((mode, say, done))
+
+            def note_step(self, turn, cmd, *, succeeded, **kw) -> None:
+                del kw
+                noted_steps.append((cmd, succeeded, turn.source))
+
+        class _SpyDlog:
+            def __init__(self) -> None:
+                self.events: list[str] = []
+
+            def set_frame(self, n: int | None) -> None:
+                frame_calls.append(("set_frame", int(n or 0)))
+
+            def advance_frames(self, n: int) -> None:
+                frame_calls.append(("advance_frames", int(n)))
+
+            def set_tick(self, tick: int) -> None:
+                del tick
+
+            def marker(self, *a, **k) -> None:
+                del a, k
+
+            def silence(self, *a, **k) -> None:
+                del a, k
+
+            def utterance(self, *a, **k) -> None:
+                del a, k
+
+        class _Proto:
+            per_interval = 4
+            max_frames = 32
+            max_ticks = 4
+            _n: dict = {}
+            _tk: dict = {"t_gen_s": []}
+            _transcript: list = []
+
+            def _obs_frames(self, obs: dict) -> list:
+                return list(obs.get("frames") or [])
+
+            def _supervisor_turn(self, obs, assistant_say, sup_frames, **kw) -> dict:
+                del obs, assistant_say, sup_frames, kw
+                return {"mode": "silence", "say": "", "done": False, "raw": "$silent$"}
+
+            def _embodied_assistant_messages(self, *a, **kw) -> list[dict]:
+                del a, kw
+                return [{"role": "user", "content": "act"}]
+
+            def _parse_embodied_assistant(self, raw: str, obs: dict):
+                del obs
+                if "Grab" in raw:
+                    return (["[Grab] <cup> (1)"], "Grabbing cup.", False)
+                return ([], "", True)
+
+            def _tadd(self, key: str, t0: float) -> float:
+                import time
+
+                dt = time.perf_counter() - t0
+                self._n[key] = self._n.get(key, 0.0) + dt
+                return dt
+
+        proto = _Proto()
+        proto._n = {}
+        proto._tk = {"t_gen_s": []}
+        proto._transcript = []
+        args = types.SimpleNamespace(
+            role_mode="embodied_assistant",
+            supervisor_view="tpv",
+            latency_mode="off",
+            fixed_latency_s=0.0,
+            latency_scale=1.0,
+            render_fps=12.0,
+            min_action_duration_s=0.5,
+            max_sim_time_s=0.0,
+            barge_in=True,
+            action_chunk_s=0.0,
+            tts_mode="off",
+            audio_tokenizer_mode="off",
+            tts_words_per_second=2.5,
+            human_tts=False,
+            save_audio_dir="",
+            human_persona="",
+            human_policy_mode="persona_audit",
+            assistant_frame_cap=32,
+            human_frame_cap=32,
+        )
+        bel.run_episode(
+            _StepEnv(),
+            proto,
+            _FakeAssistantBackend(
+                ["<action>[Grab] <cup> (1)</action><speak>Grabbing cup.</speak>", "<action>$done$</action>"]
+            ),
+            _SpyDlog(),
+            args,
+            {"frames": ["f0"], "tpv_frames": ["t0"], "objects": ["cup"], "held": [], "score": {"success": False}},
+            interaction=_SpyInteraction(),
+            goal_text="Grab the cup.",
+            task_id="",
+        )
+        self.assertEqual(frame_calls[0], ("set_frame", 1))
+        self.assertGreaterEqual(
+            sum(1 for k, _ in frame_calls if k == "advance_frames"), 2
+        )
+        self.assertEqual(noted_steps, [("[Grab] <cup> (1)", True, "assistant_new")])
+        self.assertEqual(
+            noted_assistant_turns,
+            [("speak", "Grabbing cup.", False), ("done", "", True)],
+        )
+
+    def test_supervisor_turn_keeps_multiturn_history_and_caps_images(self) -> None:
+        captured_requests: list[dict] = []
+        proto = object.__new__(IsaacAgentLoop)
+        proto._n = {}
+        proto._supervisor_history = []
+        proto._human_persona = None
+        proto._humanize_task = lambda t: t or "task"
+        proto._frame_b64 = lambda x: str(x)
+        proto._obs_frames = lambda obs: list(obs.get("frames") or [])
+
+        def _fake_req(req, assistant_say, n_frames):
+            del assistant_say, n_frames
+            captured_requests.append(json.loads(json.dumps(req)))
+            return {"text": "$silent$"}
+
+        proto._request_human_completion = _fake_req
+        for i in range(4):
+            proto._supervisor_turn(
+                {"task": "tidy", "goal": []},
+                f"update {i}",
+                [f"img_{i}"],
+                goal_text="Tidy the table.",
+            )
+        last_msgs = captured_requests[-1]["messages"]
+        # 3 prior turns (6 msgs) + current user msg = 7 messages
+        self.assertEqual(len(last_msgs), 7)
+        user_msgs = [m for m in last_msgs if m["role"] == "user"]
+        self.assertEqual(len(user_msgs), 4)
+        # Images kept ONLY on the newest 2 user turns
+        self.assertNotIn("images_b64", user_msgs[0])
+        self.assertNotIn("images_b64", user_msgs[1])
+        self.assertEqual(user_msgs[2]["images_b64"], ["img_2"])
+        self.assertEqual(user_msgs[3]["images_b64"], ["img_3"])
 
 
 if __name__ == "__main__":

@@ -1012,7 +1012,10 @@ def _write_artifacts(
     score = env.score()
     task_goal = _task_goal(score, str(frozen.pack["task_id"]))
     physical_goal_met = bool(task_goal["met"])
-    assistant_declared_done = proto._stop_reason == "assistant_done"
+    role_mode = str(getattr(proto, "_role_mode", "wearable_assistant")).strip().lower()
+    assistant_declared_done = proto._stop_reason == "assistant_done" or (
+        role_mode == "embodied_assistant" and proto._stop_reason == "supervisor_done"
+    )
     process_requirements_met = interaction.process_requirements_met()
     verification_points = interaction.verification_results(score, final_observation)
     verification_points_met = all(

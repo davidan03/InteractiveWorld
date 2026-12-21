@@ -2568,9 +2568,25 @@ class IsaacAgentLoop:
         )
         if frames:
             msg["images_b64"] = frames
+        history = list(getattr(self, "_supervisor_history", None) or [])
+        max_history_msgs = 24
+        if len(history) > max_history_msgs:
+            history = history[-max_history_msgs:]
+        combined = history + [msg]
+        user_indices = [i for i, m in enumerate(combined) if m.get("role") == "user"]
+        keep_img_indices = set(user_indices[-2:])
+        wire_messages: list[dict[str, Any]] = []
+        for idx, entry in enumerate(combined):
+            copied: dict[str, Any] = {
+                "role": entry.get("role", "user"),
+                "text": str(entry.get("text") or ""),
+            }
+            if idx in keep_img_indices and entry.get("images_b64"):
+                copied["images_b64"] = list(entry["images_b64"])
+            wire_messages.append(copied)
         req = {
             "system": system,
-            "messages": [msg],
+            "messages": wire_messages,
             "max_new_tokens": int(os.getenv("ISAAC_HUMAN_MAX_TOK", "320")),
             "temperature": 0.0,
             "do_sample": False,
@@ -2580,6 +2596,19 @@ class IsaacAgentLoop:
         if out is None:
             return {"mode": "silence", "say": "", "done": False, "raw": ""}
         raw = str(out.get("text") or "").strip()
+        history_entry_user = dict(msg)
+        updated_history = (
+            history + [history_entry_user, {"role": "assistant", "text": raw}]
+        )[-max_history_msgs:]
+        # Keep images only on the last 2 stored user turns to bound memory.
+        stored_user_idx = [
+            i for i, m in enumerate(updated_history) if m.get("role") == "user"
+        ]
+        drop_img_before = set(stored_user_idx[:-2])
+        self._supervisor_history = [
+            {k: v for k, v in m.items() if not (k == "images_b64" and i in drop_img_before)}
+            for i, m in enumerate(updated_history)
+        ]
         cleaned = re.sub(
             r"<reasoning>.*?</reasoning>", "", raw, flags=re.I | re.S
         ).strip()
