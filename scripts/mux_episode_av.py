@@ -260,58 +260,85 @@ def collect_timed_clip_specs(
     specs: list[ClipSpec] = []
     fallback_t = 0.0
     prev_end_s = -min_gap_s
-    for wav in sorted(audio_dir.glob("tick*.wav")):
-        wav_tick, speaker = _parse_wav_tick_speaker(wav)
+    wav_files = sorted(audio_dir.glob("tick*.wav"))
+    parsed_wavs = [(wav, *_parse_wav_tick_speaker(wav)) for wav in wav_files]
+    for idx_wav, (wav, wav_tick, speaker) in enumerate(parsed_wavs):
         dur_s = _wav_duration_s(wav)
+        if dur_s <= 0.0:
+            continue
         delivered_tick: int | None = None
         trim_s: float | None = None
         is_barged = False
+        next_same_speaker_tick: int | None = None
+        for _, next_tick, next_spk in parsed_wavs[idx_wav + 1 :]:
+            if next_spk == speaker and next_tick > wav_tick:
+                next_same_speaker_tick = next_tick
+                break
 
-        if dlg is not None:
+        if speaker == "assistant" and wav_tick in barge_in_by_dispatch_tick:
+            frac = barge_in_by_dispatch_tick[wav_tick]
+            if dlg is not None:
+                _, barge_ins = dlg
+                for i, bi in enumerate(barge_ins):
+                    if i not in used_bi_idx and bi["tick"] >= wav_tick:
+                        used_bi_idx.add(i)
+                        delivered_tick = bi["tick"]
+                        break
+            if frac <= 0.0:
+                continue
+            if frac < 1.0:
+                trim_s = max(0.05, dur_s * frac)
+                is_barged = True
+        elif dlg is not None:
             utterances, barge_ins = dlg
-            # Match chronologically to next delivered utterance from same speaker at tick >= wav_tick
             matched_utt_i: int | None = None
             for i, u in enumerate(utterances):
                 if i in used_utt_idx:
                     continue
                 if u["speaker"] == speaker and u["tick"] >= wav_tick:
+                    if (
+                        next_same_speaker_tick is not None
+                        and u["tick"] >= next_same_speaker_tick
+                    ):
+                        break
                     matched_utt_i = i
                     break
-            if matched_utt_i is not None:
-                used_utt_idx.add(matched_utt_i)
-                delivered_tick = utterances[matched_utt_i]["tick"]
-            elif speaker == "assistant":
-                matched_bi_i: int | None = None
+            matched_bi_i: int | None = None
+            if speaker == "assistant":
                 for i, bi in enumerate(barge_ins):
                     if i in used_bi_idx:
                         continue
                     if bi["tick"] >= wav_tick:
+                        if (
+                            next_same_speaker_tick is not None
+                            and bi["tick"] > next_same_speaker_tick
+                        ):
+                            break
                         matched_bi_i = i
                         break
-                if matched_bi_i is not None:
-                    used_bi_idx.add(matched_bi_i)
-                    frac = float(barge_ins[matched_bi_i]["played_fraction"])
-                    if frac <= 0.0:
-                        # Canceled during thinking before any audio played
-                        continue
-                    delivered_tick = barge_ins[matched_bi_i]["tick"]
-                    if frac < 1.0 and dur_s > 0.0:
-                        trim_s = max(0.05, dur_s * frac)
-                        is_barged = True
-                else:
-                    # Undelivered in-flight clip (e.g., episode ended before delivery)
-                    continue
-            else:
-                # Undelivered human clip
-                continue
-        else:
-            if speaker == "assistant" and wav_tick in barge_in_by_dispatch_tick:
-                frac = barge_in_by_dispatch_tick[wav_tick]
+            # Pick whichever unused event occurred earlier so a barged-in WAV never
+            # steals a later delivered utterance.
+            choose_bi = False
+            if matched_bi_i is not None and matched_utt_i is not None:
+                if barge_ins[matched_bi_i]["tick"] <= utterances[matched_utt_i]["tick"]:
+                    choose_bi = True
+            elif matched_bi_i is not None:
+                choose_bi = True
+
+            if choose_bi and matched_bi_i is not None:
+                used_bi_idx.add(matched_bi_i)
+                frac = float(barge_ins[matched_bi_i]["played_fraction"])
                 if frac <= 0.0:
                     continue
-                if frac < 1.0 and dur_s > 0.0:
+                delivered_tick = barge_ins[matched_bi_i]["tick"]
+                if frac < 1.0:
                     trim_s = max(0.05, dur_s * frac)
                     is_barged = True
+            elif matched_utt_i is not None:
+                used_utt_idx.add(matched_utt_i)
+                delivered_tick = utterances[matched_utt_i]["tick"]
+            else:
+                continue
 
         mapped_t: float | None = None
         if tick_to_video_t:
@@ -324,7 +351,7 @@ def collect_timed_clip_specs(
                 mapped_t = fallback_t
 
         start_s = max(0.0, float(mapped_t))
-        if not is_barged and specs and start_s < prev_end_s + min_gap_s:
+        if specs and start_s < prev_end_s + min_gap_s:
             start_s = prev_end_s + min_gap_s
         effective_dur = trim_s if trim_s is not None else dur_s
         specs.append(
@@ -373,9 +400,17 @@ def build_ffmpeg_command(
     if not clips:
         raise ValueError("no WAV clips found to mux")
     specs: list[ClipSpec] = [
-        c if isinstance(c, ClipSpec) else ClipSpec(start_s=c[0], path=c[1], duration_s=_wav_duration_s(c[1]))
-        for c in clips
+        spec
+        for spec in (
+            c
+            if isinstance(c, ClipSpec)
+            else ClipSpec(start_s=c[0], path=c[1], duration_s=_wav_duration_s(c[1]))
+            for c in clips
+        )
+        if spec.duration_s > 0.0
     ]
+    if not specs:
+        raise ValueError("no valid non-empty WAV clips found to mux")
     cmd = [ffmpeg_bin, "-y", "-i", str(video_in)]
     filter_parts: list[str] = []
     mix_labels: list[str] = []

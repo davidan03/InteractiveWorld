@@ -1517,6 +1517,101 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
             self.assertIn("atrim=0:2.000", joined)
             self.assertIn("apad=whole_dur=10.000", joined)
 
+    def test_barge_in_truncation_updates_audio_channel_summary(self) -> None:
+        ch = AudioChannel(AudioConfig(tts_mode="estimated", tokenizer_mode="off"))
+        ch.process_utterance("one two three four", speaker="assistant", tick=1)
+        ch.process_utterance("five six seven eight", speaker="assistant", tick=2)
+        orig_dur = ch.records[0]["duration_s"]
+        ch.note_barge_in_truncation(tick=1, speaker="assistant", played_fraction=0.5)
+        ch.note_barge_in_truncation(tick=2, speaker="assistant", played_fraction=0.0)
+        summary = ch.summary()
+        self.assertEqual(summary["assistant_utterances"], 1)
+        self.assertEqual(summary["cancelled_assistant_utterances"], 1)
+        self.assertAlmostEqual(
+            summary["total_assistant_speech_s"], round(orig_dur * 0.5, 3), places=2
+        )
+        self.assertGreater(
+            summary["total_assistant_synthesized_s"],
+            summary["total_assistant_speech_s"],
+        )
+
+    def test_estimated_tts_rejects_real_whisper_asr(self) -> None:
+        with self.assertRaises(ValueError):
+            AudioChannel(AudioConfig(tts_mode="estimated", tokenizer_mode="whisper"))
+
+    def test_passthrough_audio_guards_anthropic_and_non_audio_openai(self) -> None:
+        from simulator.interaction.assistant_backend import (
+            AssistantBackendError,
+            _request_for_provider,
+        )
+
+        req = {
+            "messages": [
+                {"role": "user", "text": "hello", "audio_wav_b64": ["AAAA"]},
+            ]
+        }
+        with self.assertRaises(AssistantBackendError):
+            _request_for_provider("anthropic", "claude-sonnet-4-5", req, official_api=True)
+        with self.assertRaises(AssistantBackendError):
+            _request_for_provider("openai-compatible", "gpt-5.4", req, official_api=True)
+        # Audio-capable OpenAI model and local custom servers remain allowed.
+        ok_openai = _request_for_provider(
+            "openai-compatible", "gpt-4o-audio-preview", req, official_api=True
+        )
+        self.assertIn("messages", ok_openai)
+        ok_local = _request_for_provider(
+            "openai-compatible", "Qwen2.5-Omni-7B", req, official_api=False
+        )
+        self.assertIn("messages", ok_local)
+
+    def test_mux_barge_in_order_overlap_and_empty_wav_safety(self) -> None:
+        import json
+        from scripts import mux_episode_av
+
+        def _write_wav(path: Path, dur_s: float) -> None:
+            import wave
+
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00" * int(16000 * dur_s))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio_dir = root / "audio" / "T1"
+            _write_wav(audio_dir / "tick0000_human.wav", 4.0)
+            # Empty/corrupt WAV must be skipped, not crash ffmpeg
+            (audio_dir / "tick0000_assistant.wav").write_bytes(b"")
+            # Barged-in at tick 2 (played=0.0 -> must NOT steal tick 4 utterance!)
+            _write_wav(audio_dir / "tick0001_assistant.wav", 3.0)
+            # Genuinely delivered at tick 4
+            _write_wav(audio_dir / "tick0003_assistant.wav", 2.0)
+
+            dlg_path = root / "T1_dialogue.json"
+            dlg_path.write_text(
+                json.dumps(
+                    {
+                        "events": [
+                            {"tick": 0, "speaker": "human", "kind": "utterance", "text": "Hi", "meta": {}},
+                            {"tick": 2, "speaker": "assistant", "kind": "marker", "marker": "assistant_barge_in", "text": "phase=thinking, played=0.00", "meta": {}},
+                            {"tick": 4, "speaker": "assistant", "kind": "utterance", "text": "Go left.", "meta": {}},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            specs = mux_episode_av.collect_timed_clip_specs(
+                audio_dir, dialogue_json=dlg_path, video_fps=4.0
+            )
+            self.assertEqual(
+                [s.path.name for s in specs],
+                ["tick0000_human.wav", "tick0003_assistant.wav"],
+            )
+            # No overlap with prior 4.0s human clip
+            self.assertGreaterEqual(specs[1].start_s, 4.25)
+
 
 if __name__ == "__main__":
     unittest.main()

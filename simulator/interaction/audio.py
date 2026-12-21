@@ -578,9 +578,10 @@ class MimiTokenizerAdapter(AudioTokenizerAdapter):
             / 32768.0
         )
         src_sr = int(utterance.sample_rate or DEFAULT_SAMPLE_RATE)
-        wav = _resample_float32_audio(wav, src_sr, 24000)
+        target_sr = int(getattr(extractor, "sampling_rate", 24000) or 24000)
+        wav = _resample_float32_audio(wav, src_sr, target_sr)
         inputs = extractor(
-            raw_audio=wav, sampling_rate=24000, return_tensors="pt"
+            raw_audio=wav, sampling_rate=target_sr, return_tensors="pt"
         )
         with torch.no_grad():
             codes = model.encode(inputs["input_values"]).audio_codes
@@ -626,9 +627,14 @@ class EncodecTokenizerAdapter(AudioTokenizerAdapter):
             / 32768.0
         )
         src_sr = int(utterance.sample_rate or DEFAULT_SAMPLE_RATE)
-        wav = _resample_float32_audio(wav, src_sr, 24000)
+        target_sr = int(
+            getattr(processor, "sampling_rate", None)
+            or getattr(getattr(processor, "feature_extractor", None), "sampling_rate", 24000)
+            or 24000
+        )
+        wav = _resample_float32_audio(wav, src_sr, target_sr)
         inputs = processor(
-            raw_audio=wav, sampling_rate=24000, return_tensors="pt"
+            raw_audio=wav, sampling_rate=target_sr, return_tensors="pt"
         )
         with torch.no_grad():
             encoded = model.encode(inputs["input_values"], inputs.get("padding_mask"))
@@ -768,6 +774,14 @@ class AudioChannel:
         self.tokenizer: AudioTokenizerAdapter = tokenizer or build_audio_tokenizer(
             self.config
         )
+        if isinstance(self.tts, EstimatedTTSAdapter) and isinstance(
+            self.tokenizer, WhisperTokenizerAdapter
+        ):
+            raise ValueError(
+                "tts_mode='estimated' generates silence and cannot be paired with "
+                "real Whisper ASR (tokenizer_mode='whisper'); use a real TTS backend "
+                "(e.g. kokoro or piper)"
+            )
         self.task_id: str = str(task_id or "")
         self._written_counts: dict[tuple[int, str], int] = {}
         self._save_dir: Path | None = None
@@ -817,15 +831,39 @@ class AudioChannel:
         self.records.append(record)
         return utt
 
+    def note_barge_in_truncation(
+        self,
+        *,
+        tick: int,
+        speaker: str,
+        played_fraction: float,
+        cancelled: bool = False,
+    ) -> None:
+        """Update the matching audio record when an in-flight utterance is truncated or cancelled."""
+        frac = max(0.0, min(1.0, float(played_fraction)))
+        for rec in reversed(self.records):
+            if int(rec.get("tick", -1)) == int(tick) and rec.get("speaker") == speaker:
+                orig_dur = float(rec.get("duration_s", 0.0) or 0.0)
+                rec["played_fraction"] = round(frac, 4)
+                rec["played_duration_s"] = round(orig_dur * frac, 3)
+                rec["truncated_by_barge_in"] = not cancelled and frac < 1.0
+                if cancelled or frac <= 0.0:
+                    rec["cancelled_before_playback"] = True
+                return
+
     def summary(self) -> dict[str, Any]:
         asst = [r for r in self.records if r["speaker"] == "assistant"]
+        played_asst = [r for r in asst if not r.get("cancelled_before_playback")]
         hum = [r for r in self.records if r["speaker"] == "human"]
-        total_asst_s = sum(r["duration_s"] for r in asst)
-        total_hum_s = sum(r["duration_s"] for r in hum)
+        total_asst_s = sum(
+            float(r.get("played_duration_s", r["duration_s"])) for r in played_asst
+        )
+        total_asst_synth_s = sum(float(r["duration_s"]) for r in asst)
+        total_hum_s = sum(float(r["duration_s"]) for r in hum)
         wer_vals = [
             compute_word_error_rate(str(r.get("text") or ""), str(r["asr_text"]))
             for r in self.records
-            if r.get("asr_text") is not None
+            if r.get("asr_text") is not None and not r.get("cancelled_before_playback")
         ]
         out: dict[str, Any] = {
             "tts_mode": self.config.tts_mode,
@@ -835,14 +873,21 @@ class AudioChannel:
                 if self.records and "sample_rate" in self.records[0]
                 else self.config.sample_rate
             ),
-            "assistant_utterances": len(asst),
+            "assistant_utterances": len(played_asst),
             "total_assistant_speech_s": round(total_asst_s, 3),
             "mean_assistant_speech_s": (
-                round(total_asst_s / len(asst), 3) if asst else 0.0
+                round(total_asst_s / len(played_asst), 3) if played_asst else 0.0
             ),
             "human_utterances": len(hum),
             "total_human_speech_s": round(total_hum_s, 3),
         }
+        cancelled_asst = len(asst) - len(played_asst)
+        if any(
+            r.get("truncated_by_barge_in") or r.get("cancelled_before_playback")
+            for r in asst
+        ):
+            out["total_assistant_synthesized_s"] = round(total_asst_synth_s, 3)
+            out["cancelled_assistant_utterances"] = cancelled_asst
         if wer_vals:
             out["mean_asr_wer"] = round(sum(wer_vals) / len(wer_vals), 4)
         return out

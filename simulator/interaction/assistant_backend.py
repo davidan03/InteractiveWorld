@@ -924,6 +924,10 @@ def _openai_content(row: Mapping[str, object]) -> str | list[dict[str, object]]:
 
 
 def _anthropic_content(row: Mapping[str, object]) -> list[dict[str, object]]:
+    if row.get("audio_wav_b64"):
+        raise AssistantBackendError(
+            "Anthropic provider does not support input_audio passthrough"
+        )
     blocks: list[dict[str, object]] = []
     text = str(row.get("text") or "")
     if text:
@@ -989,6 +993,15 @@ def _request_for_provider(
     if provider == "http-json":
         return dict(request)
     if provider == "openai-compatible":
+        if (
+            official_api
+            and any(row.get("audio_wav_b64") for row in rows)
+            and "audio" not in model.lower()
+        ):
+            raise AssistantBackendError(
+                f"OpenAI model {model!r} does not support input_audio passthrough; "
+                "use an audio-capable model or audio_tokenizer_mode='whisper'"
+            )
         messages: list[dict[str, object]] = []
         if system:
             messages.append({"role": "system", "content": system})

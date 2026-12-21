@@ -2792,6 +2792,12 @@ def run_episode(  # noqa: C901
         last_barge_in_human_say = str(raw_say or "")
         proto._n["barge_in_count"] = proto._n.get("barge_in_count", 0) + 1
         proto._last_assistant_audio = barge_rec["truncated_audio"]
+        if audio_channel.enabled:
+            audio_channel.note_barge_in_truncation(
+                tick=int(barge_rec.get("dispatched_at_tick", cur_tick)),
+                speaker="assistant",
+                played_fraction=float(barge_rec.get("played_fraction", 0.0)),
+            )
         dlog.marker(
             "assistant_barge_in",
             text=f"phase={barge_rec['phase']}, played={barge_rec['played_fraction']:.2f}",
@@ -4083,6 +4089,13 @@ def run_episode(  # noqa: C901
         ):
             active_walk_trace["result"] = "cancelled_on_exit"
         active_walk_cmd = None
+    if sim_clock.enabled and sim_clock.in_flight is not None and audio_channel.enabled:
+        audio_channel.note_barge_in_truncation(
+            tick=int(sim_clock.in_flight.dispatched_at_tick),
+            speaker="assistant",
+            played_fraction=0.0,
+            cancelled=True,
+        )
     recovery_budget.finish_episode()
     recovery_budget.publish(proto._n)
     hard_invalid_human_abort = proto._stop_reason == _HUMAN_INVALID_ATTEMPT_STOP_REASON
