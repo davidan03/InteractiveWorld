@@ -30,6 +30,12 @@ export HF_HUB_OFFLINE=1
 export no_proxy="127.0.0.1,localhost,${no_proxy:-}"
 export NO_PROXY="${no_proxy}"
 export PYTHONUNBUFFERED=1
+LOCAL_CACHE_DIR="/tmp/iw_oracle_cache_${SLURM_JOB_ID:-$$}"
+mkdir -p "${LOCAL_CACHE_DIR}/xdg"
+export XDG_CACHE_HOME="${LOCAL_CACHE_DIR}/xdg"
+export FASTER_WHISPER_CACHE="${FASTER_WHISPER_CACHE:-/mmfs1/gscratch/krishna/dan29/hf/faster-whisper}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
 source "${ASSETS_ENV}"
 
 TASKS=()
