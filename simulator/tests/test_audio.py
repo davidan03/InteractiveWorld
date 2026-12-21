@@ -1375,6 +1375,65 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
                 "bad_audio_2",
             )
 
+    def test_whisper_asr_mode_omits_raw_audio_wav_b64(self) -> None:
+        from simulator.interaction import audio as audio_mod
+
+        class _FakeASRTokenizer(audio_mod.AudioTokenizerAdapter):
+            def encode(self, utterance: AudioUtterance) -> AudioUtterance:
+                utterance.asr_text = f"ASR:{utterance.text}"
+                return utterance
+
+        class _CaptureProto(_MockProto):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self.seen_audio_b64: list[str] = []
+                self.seen_heard: list[str] = []
+
+            def _assistant_messages(
+                self,
+                view: dict,
+                *,
+                first: bool,
+                frames: list,
+                heard: str,
+                audio_wav_b64: str = "",
+            ) -> list[dict]:
+                self.seen_audio_b64.append(audio_wav_b64)
+                self.seen_heard.append(heard)
+                return [{"role": "user", "content": f"heard={heard}"}]
+
+            def _human_command(self, obs: dict, assistant_say: str, frames: list) -> str:
+                if assistant_say and self._human_responses:
+                    self._last_human_say = "Grabbing the mug now."
+                    return self._human_responses.pop(0)
+                return ""
+
+        env = _MockEnv(frames_per_step=12)
+        proto = _CaptureProto(max_ticks=4, human_responses=["[Grab] <mug> (1)"])
+        backend = _MockBackend(["$interrupt$Grab the mug.", "$done$"])
+        args = _make_args(
+            latency_mode="off",
+            tts_mode="estimated",
+            audio_tokenizer_mode="whisper",
+            human_tts=True,
+        )
+        orig_builder = audio_mod.build_audio_tokenizer
+        audio_mod.build_audio_tokenizer = lambda cfg: _FakeASRTokenizer(cfg)
+        try:
+            run_episode(
+                env,
+                proto,
+                backend,
+                _DummyLogger(),
+                args,
+                {"frame": "f0", "frames": ["f0"], "objects": ["mug"], "held": [], "at": [], "relations": set(), "score": {"success": False}},
+                task_id="",
+            )
+        finally:
+            audio_mod.build_audio_tokenizer = orig_builder
+        self.assertTrue(any("ASR:Grabbing the mug now." in h for h in proto.seen_heard))
+        self.assertTrue(all(b == "" for b in proto.seen_audio_b64))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2923,6 +2923,7 @@ def run_episode(  # noqa: C901
             human_audio_b64 = (
                 human_audio_utt.to_wav_b64()
                 if human_audio_utt is not None
+                and audio_channel.config.tokenizer_mode == "passthrough"
                 and getattr(human_audio_utt, "pcm_bytes", b"")
                 else ""
             )
