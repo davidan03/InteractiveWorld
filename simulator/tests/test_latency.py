@@ -1798,6 +1798,45 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         # Must stop at max_ticks (~5 calls), NOT spin to max_loop_ticks (60+ calls)
         self.assertLessEqual(backend.calls, 6)
 
+    def test_queued_cmd_during_in_flight_does_not_reprocess_buffered_human_say(self) -> None:
+        class _QueuedSayProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=5)
+                self._step = 0
+                self._last_vischeck = {}
+
+            def _repair_one_arg_put(self, cmd: str, held: list) -> str:
+                del held
+                return cmd
+
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                self._step += 1
+                if self._step == 1:
+                    self._last_human_say = "Checking the counter."
+                    self._pending_cmds = ["[Wait]"]
+                    return "[Walk] <kitchen> (1)"
+                self._last_human_say = ""
+                return None
+
+        proto = _QueuedSayProto()
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=3.0,
+            render_fps=12.0,
+            barge_in=False,
+        )
+        run_episode(
+            _MockEnv(frames_per_step=12),
+            proto,
+            _MockBackend(["$reply$Got it.", "$done$"]),
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        # Human spoke exactly once; queued [Wait] must NOT double-count human_spoke
+        self.assertEqual(proto._n.get("human_spoke", 0), 1)
+
     def test_completed_chunked_walk_does_not_double_count_env_steps(self) -> None:
         class _OneWalkProto(_MockProto):
             def __init__(self) -> None:

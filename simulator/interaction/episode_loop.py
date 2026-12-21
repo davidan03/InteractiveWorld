@@ -2057,6 +2057,7 @@ def _interaction_human_command(
         and turn.source == "idle"
         and not assistant.get("partial_say")
     ):
+        proto._last_human_say = ""
         return None, False, turn
     human_frames = frames if turn.receives_frames else []
     human_observation = interaction.human_observation(
@@ -3425,6 +3426,7 @@ def run_episode(  # noqa: C901
             if proto._pending_cmds:
                 held_now = sorted(obs.get("held", []))
                 cmd = proto._repair_one_arg_put(proto._pending_cmds.pop(0), held_now)
+                proto._last_human_say = ""
                 proto._n["queue_played"] += 1
                 if a_out.get("say"):
                     proto._carry_say.append(a_out["say"].strip())
