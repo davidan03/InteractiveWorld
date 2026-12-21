@@ -2487,47 +2487,54 @@ def run_episode(  # noqa: C901
             if not ("@BANK" in c and not anchor)
         ]
     n_rendered = 0
-    for index, pc in enumerate(cmds):
-        try:
-            opening_speech: tuple[str, ...] = ()
-            if interaction is not None:
-                opening_speech = interaction.opening_utterances_before(index)
-                for speech in opening_speech:
-                    dlog.utterance(
-                        "human",
-                        speech,
-                        channel="opening",
-                        phase="before_setup_action",
-                        opening_action_index=index,
-                    )
-            obs = env.step(pc)
-            if interaction is not None:
-                failures = [
-                    str(value)
-                    for value in (obs.get("reasons") or ())
-                    if value and str(value) != "OK"
-                ]
-                if failures:
-                    raise EvalConfigError(
-                        f"TaskPack setup command {pc!r} failed: {'; '.join(failures)}"
-                    )
-            raw = proto._obs_frames(obs)
-            n_rendered += len(raw)
-            dlog.advance_frames(len(raw))
-            if interaction is None or interaction.keep_opening_frame(
-                pc, index, len(cmds)
-            ):
-                fb.add_interval(raw, _obs_frame_segs(obs))
-                ledger.note(fb, f"prologue:{pc}", obs)
-            proto._n["prologue_steps"] = proto._n.get("prologue_steps", 0) + 1
-            dlog.marker("prologue_step", text=pc)
-        except Exception as exc:  # noqa: BLE001 - see docstring
-            if interaction is not None:
-                raise
-            proto._n["prologue_skipped"] = proto._n.get("prologue_skipped", 0) + 1
-            print(
-                f"[bench_eval][prologue] skipped {pc!r}: {str(exc)[:120]}", flush=True
-            )
+    _saved_prologue_chunk_s = getattr(env, "action_chunk_s", None)
+    if _saved_prologue_chunk_s is not None:
+        env.action_chunk_s = 0.0
+    try:
+        for index, pc in enumerate(cmds):
+            try:
+                opening_speech: tuple[str, ...] = ()
+                if interaction is not None:
+                    opening_speech = interaction.opening_utterances_before(index)
+                    for speech in opening_speech:
+                        dlog.utterance(
+                            "human",
+                            speech,
+                            channel="opening",
+                            phase="before_setup_action",
+                            opening_action_index=index,
+                        )
+                obs = env.step(pc)
+                if interaction is not None:
+                    failures = [
+                        str(value)
+                        for value in (obs.get("reasons") or ())
+                        if value and str(value) != "OK"
+                    ]
+                    if failures:
+                        raise EvalConfigError(
+                            f"TaskPack setup command {pc!r} failed: {'; '.join(failures)}"
+                        )
+                raw = proto._obs_frames(obs)
+                n_rendered += len(raw)
+                dlog.advance_frames(len(raw))
+                if interaction is None or interaction.keep_opening_frame(
+                    pc, index, len(cmds)
+                ):
+                    fb.add_interval(raw, _obs_frame_segs(obs))
+                    ledger.note(fb, f"prologue:{pc}", obs)
+                proto._n["prologue_steps"] = proto._n.get("prologue_steps", 0) + 1
+                dlog.marker("prologue_step", text=pc)
+            except Exception as exc:  # noqa: BLE001 - see docstring
+                if interaction is not None:
+                    raise
+                proto._n["prologue_skipped"] = proto._n.get("prologue_skipped", 0) + 1
+                print(
+                    f"[bench_eval][prologue] skipped {pc!r}: {str(exc)[:120]}", flush=True
+                )
+    finally:
+        if _saved_prologue_chunk_s is not None:
+            env.action_chunk_s = _saved_prologue_chunk_s
     # A temporal-memory opening may intentionally reach and later undo a scored
     # predicate before asking the model (for example, refrigerate a bottle and then
     # leave it in another room). It may also turn an initially true absence-derived
@@ -3094,8 +3101,8 @@ def run_episode(  # noqa: C901
         proto._last_human_scripted = False
         resuming_walk = False
         assistant_spoke_this_tick = bool(
-            a_out.get("mode") != "silence"
-            and (a_out.get("say") or a_out.get("partial_say"))
+            (a_out.get("mode") != "silence" and a_out.get("say"))
+            or a_out.get("partial_say")
         )
         if active_walk_cmd is not None:
             if assistant_spoke_this_tick:
@@ -3128,12 +3135,20 @@ def run_episode(  # noqa: C901
             pass
         elif interaction is not None:
             try:
+                pass_preempted = bool(
+                    preempted_walk_cmd
+                    and not (
+                        bool(a_out.get("_in_flight_wait"))
+                        and not a_out.get("partial_say")
+                    )
+                )
                 turn_obs = (
                     {**obs, "_interaction_preempted_walk": preempted_walk_cmd}
-                    if preempted_walk_cmd
+                    if pass_preempted
                     else obs
                 )
-                preempted_walk_cmd = ""
+                if pass_preempted:
+                    preempted_walk_cmd = ""
                 cmd, from_queue, interaction_turn = _interaction_human_command(
                     proto, interaction, turn_obs, a_out, human_frames
                 )
@@ -3546,7 +3561,7 @@ def run_episode(  # noqa: C901
         action_dt_s = sim_clock.advance_for_action(
             step_frame_count, command=cmd, is_chunk=is_chunk_step
         )
-        if resuming_walk and not walk_in_progress:
+        if resuming_walk and not walk_in_progress and step_exc is None:
             sim_clock.total_actions += 1
             if sim_clock.in_flight is not None:
                 sim_clock.in_flight.actions_elapsed_while_inflight += 1
@@ -3573,6 +3588,15 @@ def run_episode(  # noqa: C901
         if step_exc is not None:
             exc = step_exc
             if is_recoverable_step_error(exc):
+                if resuming_walk or active_walk_cmd is not None:
+                    if getattr(env, "has_active_walk", False) and hasattr(
+                        env, "cancel_walk"
+                    ):
+                        env.cancel_walk()
+                    active_walk_cmd = None
+                    active_walk_turn = None
+                    active_walk_cmd_before_qual = None
+                    active_walk_trace = None
                 proto._last_cmd_error = (
                     f"Your last command {cmd!r} was REJECTED: "
                     f"{str(exc).splitlines()[0][:160]}. Re-issue it correctly this turn."
@@ -3638,7 +3662,7 @@ def run_episode(  # noqa: C901
                         env_action_attempts=public_attempts,
                     )
                 continue
-            raise
+            raise exc
         sc = obs.get("score", {}) or {}
         _outs, bad = _step_outcomes_and_failures(obs)
         if walk_in_progress:

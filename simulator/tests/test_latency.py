@@ -1012,6 +1012,195 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             with self.subTest(bad_chunk=bad), self.assertRaises(ValueError):
                 LatencyConfig(mode="fixed", action_chunk_s=bad)
 
+    def test_prologue_disables_walk_chunking_temporarily(self) -> None:
+        seen_chunk_s: list[float] = []
+
+        class _PrologueEnv(self._ChunkingMockEnv):
+            def __init__(self) -> None:
+                super().__init__({"[Walk] <table_1> (1)": 36}, chunk_frames=12)
+                self.action_chunk_s = 1.0
+
+            def step(self, cmd: str) -> dict:
+                seen_chunk_s.append(self.action_chunk_s)
+                return super().step(cmd)
+
+        env = _PrologueEnv()
+        proto = _MockProto(max_ticks=2)
+        proto._interaction_prologue = ["[Walk] <table_1> (1)"]
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            render_fps=12.0,
+            action_chunk_s=1.0,
+        )
+        run_episode(
+            env,
+            proto,
+            _MockBackend(["$done$"]),
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(env.action_chunk_s, 1.0)
+        if seen_chunk_s:
+            self.assertEqual(seen_chunk_s[0], 0.0)
+
+    def test_resume_walk_recoverable_error_clears_state_and_does_not_double_count(self) -> None:
+        class _FailResumeEnv(self._ChunkingMockEnv):
+            def resume_walk(self) -> dict:
+                self._remaining = 0
+                raise ValueError("VisibilityError: target not visible during resume")
+
+        class _WalkThenStopProto(_MockProto):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self._step_idx = 0
+
+            def _human_command(self, obs, say, frames):
+                self._step_idx += 1
+                self._last_human_say = ""
+                if self._step_idx == 1:
+                    return "[Walk] <kitchen> (1)"
+                return None
+
+        env = _FailResumeEnv({"[Walk] <kitchen> (1)": 36}, chunk_frames=12)
+        proto = _WalkThenStopProto(max_ticks=4)
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            render_fps=12.0,
+            action_chunk_s=1.0,
+        )
+        run_episode(
+            env,
+            proto,
+            _MockBackend(["$silent$", "$silent$", "$done$"]),
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        # Intermediate chunk 1 is in progress (total_actions=0); failed resume MUST NOT bump it
+        self.assertEqual(proto._sim_clock.total_actions, 0)
+        self.assertEqual(proto._n.get("bad_command", 0), 1)
+        self.assertEqual(proto._stop_reason, "assistant_done")
+
+    def test_partial_say_mid_tts_preempts_active_walk(self) -> None:
+        from simulator.interaction.audio import AudioUtterance
+
+        class _SpeakTTS:
+            def synthesize(self, text: str, *, speaker: str):
+                return AudioUtterance(
+                    speaker=speaker,
+                    text=text,
+                    sample_rate=16000,
+                    duration_s=4.0,
+                    pcm_bytes=b"\x00\x00" * 160,
+                )
+
+        class _WalkProto(_MockProto):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self._calls = 0
+
+            def _human_command(self, obs, say, frames):
+                self._calls += 1
+                self._last_human_say = ""
+                if self._calls == 1:
+                    return "[Walk] <kitchen> (1)"
+                return None
+
+        env = self._ChunkingMockEnv({"[Walk] <kitchen> (1)": 36}, chunk_frames=12)
+        proto = _WalkProto(max_ticks=5)
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.5,
+            tts_mode="estimated",
+            barge_in=True,
+            render_fps=12.0,
+            action_chunk_s=1.0,
+        )
+        from simulator.interaction import audio as audio_mod
+
+        orig_tts = audio_mod.build_tts_adapter
+        audio_mod.build_tts_adapter = lambda cfg: _SpeakTTS()
+        try:
+            run_episode(
+                env,
+                proto,
+                _MockBackend(["$interrupt$Wait stop walk right now please.", "$done$"]),
+                _DummyLogger(),
+                args,
+                {"frames": ["init_0"], "held": [], "score": {"success": False}},
+            )
+        finally:
+            audio_mod.build_tts_adapter = orig_tts
+
+        self.assertEqual(env.cancelled, ["[Walk] <kitchen> (1)"])
+
+    def test_runner_config_public_dict_and_resume_roundtrip(self) -> None:
+        from benchmark.runner import cli, config as runner_config
+
+        parser = cli.build_parser()
+        base_ns = parser.parse_args(
+            [
+                "--task-id",
+                "WATCH-103004",
+                "--assistant-control",
+                "oracle-verbal",
+                "--output-dir",
+                "/tmp/iw_cfg_base",
+            ]
+        )
+        base_cfg = runner_config.resolve_config(base_ns, {}, "cfg_base")
+        base_dict = base_cfg.public_dict()
+        self.assertNotIn("latency", base_dict)
+        self.assertNotIn("audio", base_dict)
+        self.assertNotIn("human_persona", base_dict)
+
+        mod_ns = parser.parse_args(
+            [
+                "--task-id",
+                "WATCH-103004",
+                "--assistant-control",
+                "oracle-verbal",
+                "--latency-mode",
+                "off",
+                "--action-chunk-s",
+                "1.0",
+                "--barge-in",
+                "--tts-mode",
+                "kokoro",
+                "--audio-tokenizer-mode",
+                "whisper",
+                "--human-tts",
+                "--human-persona",
+                "speed_demon",
+                "--output-dir",
+                "/tmp/iw_cfg_mod",
+            ]
+        )
+        mod_cfg = runner_config.resolve_config(mod_ns, {}, "cfg_mod")
+        mod_dict = mod_cfg.public_dict()
+        self.assertIn("latency", mod_dict)
+        self.assertEqual(mod_dict["latency"]["action_chunk_s"], 1.0)
+        self.assertTrue(mod_dict["latency"]["barge_in"])
+        self.assertEqual(mod_dict["audio"]["tts_mode"], "kokoro")
+        self.assertEqual(mod_dict["audio"]["audio_tokenizer_mode"], "whisper")
+        self.assertTrue(mod_dict["audio"]["human_tts"])
+        self.assertEqual(mod_dict["human_persona"], "speed_demon")
+        self.assertNotEqual(base_dict, mod_dict)
+
+        restored = runner_config._manifest_configuration_defaults(
+            {"configuration": mod_dict}
+        )["runtime"]
+        self.assertEqual(restored["latency_mode"], "off")
+        self.assertEqual(restored["action_chunk_s"], 1.0)
+        self.assertTrue(restored["barge_in"])
+        self.assertEqual(restored["tts_mode"], "kokoro")
+        self.assertEqual(restored["audio_tokenizer_mode"], "whisper")
+        self.assertTrue(restored["human_tts"])
+        self.assertEqual(restored["human_persona"], "speed_demon")
+
 
 if __name__ == "__main__":
     unittest.main()

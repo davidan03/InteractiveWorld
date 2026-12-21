@@ -133,9 +133,36 @@ class BenchmarkConfig:
                         "min_action_duration_s": self.min_action_duration_s,
                         "max_sim_time_s": self.max_sim_time_s,
                         "action_chunk_s": self.action_chunk_s,
+                        "barge_in": self.barge_in,
                     }
                 }
-                if self.latency_mode != "off"
+                if (
+                    self.latency_mode != "off"
+                    or self.action_chunk_s > 0.0
+                    or self.barge_in
+                )
+                else {}
+            ),
+            **(
+                {
+                    "audio": {
+                        "tts_mode": self.tts_mode,
+                        "audio_tokenizer_mode": self.audio_tokenizer_mode,
+                        "human_tts": self.human_tts,
+                        "save_audio_dir": self.save_audio_dir,
+                    }
+                }
+                if (
+                    self.tts_mode != "off"
+                    or self.audio_tokenizer_mode != "off"
+                    or self.human_tts
+                    or self.save_audio_dir
+                )
+                else {}
+            ),
+            **(
+                {"human_persona": self.human_persona}
+                if self.human_persona
                 else {}
             ),
         }
@@ -729,6 +756,26 @@ def _manifest_configuration_defaults(manifest: dict[str, Any]) -> dict[str, Any]
     config = _object(manifest.get("configuration"), "existing configuration")
     runtime_names = _RUNTIME_KEYS - {"num_gpus"}
     runtime = {name: config[name] for name in runtime_names if name in config}
+    latency = config.get("latency")
+    if isinstance(latency, dict):
+        if "mode" in latency:
+            runtime.setdefault("latency_mode", latency["mode"])
+        for name in (
+            "fixed_latency_s",
+            "latency_scale",
+            "render_fps",
+            "min_action_duration_s",
+            "max_sim_time_s",
+            "action_chunk_s",
+            "barge_in",
+        ):
+            if name in latency:
+                runtime.setdefault(name, latency[name])
+    audio = config.get("audio")
+    if isinstance(audio, dict):
+        for name in ("tts_mode", "audio_tokenizer_mode", "human_tts", "save_audio_dir"):
+            if name in audio:
+                runtime.setdefault(name, audio[name])
     defaults: dict[str, Any] = {"runtime": runtime}
     for name in ("tasks", "assistant", "human"):
         if name in config:

@@ -1373,6 +1373,22 @@ class IsaacEnv:
                         frame_start = len(self.env.motion.frames)
                         g.meta["_camera_frame_offset"] = frame_start
                         state_before = self.env._capture_goal_state(g)
+                        st_snap = None
+                        if self.env.st is not None:
+                            _s0 = self.env.st
+                            st_snap = (
+                                _s0.root_xy,
+                                _s0.root_yaw,
+                                getattr(_s0, "walk_end_yaw", None),
+                                _s0.last_pose156.copy()
+                                if getattr(_s0, "last_pose156", None) is not None
+                                else None,
+                                getattr(_s0, "last_seg", None),
+                                getattr(_s0, "gait_cum_dist", 0.0),
+                                getattr(_s0, "crouch_owner", None),
+                                float(getattr(_s0, "crouch_fraction", 0.0) or 0.0),
+                                getattr(_s0, "crouch_root_z", None),
+                            )
                         frames, reason, detail = _se.step_one(
                             self.env.rig,
                             self.env.g,
@@ -1386,6 +1402,7 @@ class IsaacEnv:
                         _buf["detail"] = detail
                         _buf["state_before"] = state_before
                         _buf["frame_start"] = frame_start
+                        _buf["st_snap"] = st_snap
                         return (
                             None,
                             False,
@@ -1465,7 +1482,31 @@ class IsaacEnv:
                                 preflight_goal_indices=preflight_goal_indices,
                                 goal_index=goal_index,
                             )
-                            return self._emit_walk_chunk(command_grammar)
+                            try:
+                                return self._emit_walk_chunk(command_grammar)
+                            except Exception:
+                                if (
+                                    self._active_walk is not None
+                                    and self._active_walk.cursor == 0
+                                ):
+                                    snap = buffered.get("st_snap")
+                                    if snap is not None and self.env.st is not None:
+                                        _st = self.env.st
+                                        (
+                                            _st.root_xy,
+                                            _st.root_yaw,
+                                            _st.walk_end_yaw,
+                                            _st.last_pose156,
+                                            _st.last_seg,
+                                            _st.gait_cum_dist,
+                                            _st.crouch_owner,
+                                            _st.crouch_fraction,
+                                            _st.crouch_root_z,
+                                        ) = snap
+                                        if hasattr(self.scene_obj, "note_body_state"):
+                                            self.scene_obj.note_body_state(_st)
+                                    self._active_walk = None
+                                raise
                         if nav_frames:
                             self.env.motion.frames.extend(nav_frames)
                         self.env._record(goal, reason, detail)
@@ -1547,7 +1588,7 @@ class IsaacEnv:
         st.root_yaw = float(last_frame.yaw)
         st.walk_end_yaw = float(last_frame.yaw)
         pose = last_frame.pose156.copy()
-        if st.held is not None and "navigation_arm" in st.held:
+        if st.held is not None and ("navigation_arm" in st.held or "grasp_arm" in st.held):
             try:
                 import nav_planner as _np
                 import semantic_executor as _se

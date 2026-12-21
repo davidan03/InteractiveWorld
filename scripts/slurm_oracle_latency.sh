@@ -53,6 +53,8 @@ COMMON_ARGS=(
   "${TASKS[@]}"
 )
 
+OVERALL_RC=0
+
 run_arm() {
   local arm="$1"
   shift
@@ -67,6 +69,7 @@ run_arm() {
     "${EXTRA_ARGS[@]}" || rc=$?
   if [[ "${rc}" -ne 0 ]]; then
     echo "WARN: [${arm}] exited ${rc} (continuing remaining arms)" >&2
+    OVERALL_RC=1
   fi
 }
 
@@ -112,3 +115,4 @@ echo ""
 echo "=== Oracle Latency Summary ==="
 /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 "${REPO_ROOT}/scripts/summarize_ablation.py" \
   "${OUT_ROOT}" --per-family --per-task | tee "${OUT_ROOT}/summary_${SLURM_JOB_ID:-local}.md"
+exit "${OVERALL_RC}"
