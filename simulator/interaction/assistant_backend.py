@@ -34,7 +34,9 @@ restricted to loopback.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import inspect
 import io
 import ipaddress
 import json
@@ -48,6 +50,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from typing import Any, NoReturn, TypeVar
@@ -65,7 +68,7 @@ _MAX_GATEWAY_BODY_BYTES = 128 * 1024 * 1024
 _MAX_PROVIDER_RESPONSE_BYTES = 4 * 1024 * 1024
 _MAX_API_KEY_BYTES = 8 * 1024
 _MAX_URL_CHARS = 8 * 1024
-_PROVIDERS = ("http-json", "openai-compatible", "anthropic", "gemini")
+_PROVIDERS = ("http-json", "openai-compatible", "openai-realtime", "anthropic", "gemini")
 _OPENAI_FIXED_TEMP_RE = re.compile(r"^(?:o\d+|gpt-[56])(?:$|[.-])", re.IGNORECASE)
 _T = TypeVar("_T")
 _LOG: logging.Logger = logging.getLogger(__name__)
@@ -157,6 +160,39 @@ def _parse_http_url(url: str, label: str) -> tuple[urllib.parse.SplitResult, str
             f"{label} must not contain a query string; use headers for credentials"
         )
     return parsed, hostname
+
+
+def _validate_ws_transport(url: str, label: str) -> None:
+    if len(url) > 4096 or any(
+        character.isspace() or ord(character) < 32 or ord(character) == 127
+        for character in url
+    ):
+        raise AssistantBackendError(f"{label} contains unsupported characters")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise AssistantBackendError(f"{label} is not a valid URL") from exc
+    if parsed.scheme not in {"http", "https", "ws", "wss"} or not hostname:
+        raise AssistantBackendError(f"{label} must be an http(s) or ws(s) URL")
+    if port is not None and port == 0:
+        raise AssistantBackendError(f"{label} must use a valid network port")
+    if parsed.username is not None or parsed.password is not None:
+        raise AssistantBackendError(f"{label} must not contain credentials")
+    if parsed.fragment:
+        raise AssistantBackendError(f"{label} must not contain a URL fragment")
+    if parsed.scheme in {"https", "wss"} or hostname == "localhost":
+        return
+    try:
+        is_loopback = ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        is_loopback = False
+    if not is_loopback:
+        raise AssistantBackendError(
+            f"{label} uses cleartext WS/HTTP to a non-loopback host; "
+            "use WSS/HTTPS or a loopback endpoint"
+        )
 
 
 def _validate_http_transport(url: str, label: str) -> None:
@@ -793,6 +829,7 @@ def normalize_provider(provider: str) -> str:
         "google": "gemini",
         "openai": "openai-compatible",
         "openai-chat": "openai-compatible",
+        "realtime": "openai-realtime",
     }
     normalized = aliases.get(normalized, normalized)
     if normalized not in _PROVIDERS:
@@ -810,6 +847,7 @@ def default_provider_base_url(provider: str) -> str:
     defaults = {
         "http-json": "",
         "openai-compatible": "https://api.openai.com/v1",
+        "openai-realtime": "wss://api.openai.com/v1/realtime",
         "anthropic": "https://api.anthropic.com/v1",
         "gemini": "https://generativelanguage.googleapis.com/v1beta",
     }
@@ -844,6 +882,7 @@ def resolve_api_key_env(
             {
                 "http-json": (),
                 "openai-compatible": ("OPENAI_API_KEY",),
+                "openai-realtime": ("OPENAI_API_KEY",),
                 "anthropic": ("ANTHROPIC_API_KEY",),
                 "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
             }[normalized]
@@ -861,6 +900,18 @@ def _append_endpoint(base_url: str, path_suffix: str) -> str:
 
 def _provider_endpoint(provider: str, base_url: str, model: str) -> str:
     normalized = normalize_provider(provider)
+    if normalized == "openai-realtime":
+        _validate_ws_transport(base_url, f"{normalized} base URL")
+        parsed = urllib.parse.urlsplit(base_url)
+        scheme = {"https": "wss", "http": "ws"}.get(parsed.scheme, parsed.scheme)
+        path = parsed.path.rstrip("/")
+        if not path.endswith("/realtime"):
+            path = f"{path}/realtime" if path else "/v1/realtime"
+        query_items = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if not any(k == "model" for k, _ in query_items):
+            query_items.append(("model", model))
+        query = urllib.parse.urlencode(query_items)
+        return urllib.parse.urlunsplit((scheme, parsed.netloc, path, query, ""))
     _validate_http_transport(base_url, f"{normalized} base URL")
     parsed = urllib.parse.urlsplit(base_url)
     path = parsed.path.rstrip("/")
@@ -891,6 +942,7 @@ def _official_provider_host(provider: str, endpoint: str) -> bool:
     hostname = urllib.parse.urlsplit(endpoint).hostname
     return hostname == {
         "openai-compatible": "api.openai.com",
+        "openai-realtime": "api.openai.com",
         "anthropic": "api.anthropic.com",
         "gemini": "generativelanguage.googleapis.com",
     }.get(provider)
@@ -934,6 +986,77 @@ def _wire_messages(request: Mapping[str, object]) -> list[dict[str, object]]:
             row_out["audio_wav_b64"] = list(raw_audios)
         rows.append(row_out)
     return rows
+
+
+def _wav_b64_to_pcm16_24k_b64(wav_b64: str) -> str:
+    raw = base64.b64decode(wav_b64)
+    with wave.open(io.BytesIO(raw), "rb") as wf:
+        nch = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        framerate = wf.getframerate()
+        frames = wf.readframes(wf.getnframes())
+    if sampwidth != 2:
+        raise AssistantBackendError(
+            f"openai-realtime input_audio requires 16-bit PCM WAV (got {sampwidth * 8}-bit)"
+        )
+    if nch == 1 and framerate == 24000:
+        return base64.b64encode(frames).decode("ascii")
+    import numpy as np
+
+    pcm = np.frombuffer(frames, dtype=np.int16)
+    if nch > 1:
+        pcm = pcm.reshape(-1, nch).mean(axis=1).astype(np.int16)
+    if framerate != 24000 and len(pcm) > 0:
+        target_len = max(1, int(round(len(pcm) * 24000.0 / float(framerate))))
+        x_old = np.linspace(0.0, 1.0, len(pcm), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, target_len, endpoint=False)
+        pcm = np.interp(x_new, x_old, pcm.astype(np.float32)).astype(np.int16)
+    return base64.b64encode(pcm.tobytes()).decode("ascii")
+
+
+def _realtime_item_content(row: Mapping[str, object]) -> list[dict[str, object]]:
+    role = str(row.get("role") or "user")
+    text = str(row.get("text") or "")
+    if role == "assistant":
+        return [{"type": "output_text", "text": text or " "}]
+    blocks: list[dict[str, object]] = []
+    if text:
+        blocks.append({"type": "input_text", "text": text})
+    for image in row.get("images_b64") or []:
+        blocks.append(
+            {
+                "type": "input_image",
+                "image_url": f"data:image/png;base64,{image}",
+            }
+        )
+    for audio in row.get("audio_wav_b64") or []:
+        blocks.append(
+            {
+                "type": "input_audio",
+                "audio": _wav_b64_to_pcm16_24k_b64(str(audio)),
+            }
+        )
+    return blocks or [{"type": "input_text", "text": " "}]
+
+
+def _realtime_extract_response_text(response_obj: Mapping[str, object]) -> str:
+    texts: list[str] = []
+    output_items = response_obj.get("output")
+    if isinstance(output_items, list):
+        for item in output_items:
+            if not isinstance(item, Mapping):
+                continue
+            content = item.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, Mapping):
+                    continue
+                if isinstance(part.get("text"), str) and part["text"]:
+                    texts.append(part["text"])
+                elif isinstance(part.get("transcript"), str) and part["transcript"]:
+                    texts.append(part["transcript"])
+    return "".join(texts)
 
 
 def _openai_content(row: Mapping[str, object]) -> str | list[dict[str, object]]:
@@ -1252,14 +1375,17 @@ class ProviderClient:
         )
         if meter:
             check_budget_before_call(model=self.model, role=self.role)
-        provider_request = _request_for_provider(
-            self.provider,
-            self.model,
-            request,
-            official_api=_official_provider_host(self.provider, self.endpoint),
-        )
-        payload = self._post_provider(provider_request, api_key, timeout_s)
-        output = self._normalized_output(payload, request, api_key)
+        if self.provider == "openai-realtime":
+            output = self._complete_openai_realtime(request, api_key, timeout_s)
+        else:
+            provider_request = _request_for_provider(
+                self.provider,
+                self.model,
+                request,
+                official_api=_official_provider_host(self.provider, self.endpoint),
+            )
+            payload = self._post_provider(provider_request, api_key, timeout_s)
+            output = self._normalized_output(payload, request, api_key)
         if meter:
             system_text = str(request.get("system") or "")
             messages = request.get("messages")
@@ -1279,6 +1405,170 @@ class ProviderClient:
             )
             output["budget_total_usd"] = snap.get("total_usd")
         return output
+
+    def _complete_openai_realtime(
+        self,
+        request: Mapping[str, object],
+        api_key: str,
+        timeout_s: float | None,
+    ) -> dict[str, object]:
+        req_timeout = _request_timeout(timeout_s, self.timeout_s, self.role)
+        rows = _wire_messages(request)
+        system = str(request.get("system") or "")
+        token_limit = _token_limit(request)
+        headers: dict[str, str] = {"User-Agent": "InteractiveWorld/1.0"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        if os.environ.get("INTERACTIVEWORLD_OPENAI_REALTIME_BETA") == "1":
+            headers["OpenAI-Beta"] = "realtime=v1"
+
+        async def _run_turn() -> dict[str, object]:
+            try:
+                import websockets
+            except ImportError as exc:
+                raise AssistantBackendError(
+                    "openai-realtime requires the 'websockets' package in the runtime Python"
+                ) from exc
+
+            connect_params = inspect.signature(websockets.connect).parameters
+            header_kw = (
+                "additional_headers"
+                if "additional_headers" in connect_params
+                else "extra_headers"
+            )
+            connect_kwargs: dict[str, Any] = {
+                header_kw: headers,
+                "max_size": _MAX_PROVIDER_RESPONSE_BYTES,
+                "open_timeout": min(30.0, req_timeout),
+                "close_timeout": 5.0,
+            }
+            async with websockets.connect(self.endpoint, **connect_kwargs) as ws:
+                # Consume initial session.created if sent promptly
+                try:
+                    first_raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+                    first_ev = json.loads(first_raw)
+                    if first_ev.get("type") == "error":
+                        raise AssistantBackendError(
+                            _redact_secret(_response_error_text(first_ev), api_key)
+                        )
+                except asyncio.TimeoutError:
+                    pass
+
+                session_cfg: dict[str, object] = {
+                    "type": "realtime",
+                    "output_modalities": ["text"],
+                }
+                if system:
+                    session_cfg["instructions"] = system
+                reasoning_effort = os.environ.get(
+                    "INTERACTIVEWORLD_OPENAI_REASONING_EFFORT", ""
+                ).strip().lower()
+                if reasoning_effort in ("none", "minimal", "low", "medium", "high", "xhigh"):
+                    session_cfg["reasoning"] = {"effort": reasoning_effort}
+                await ws.send(
+                    json.dumps({"type": "session.update", "session": session_cfg})
+                )
+
+                for row in rows:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.create",
+                                "item": {
+                                    "type": "message",
+                                    "role": str(row["role"]),
+                                    "content": _realtime_item_content(row),
+                                },
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+
+                response_cfg: dict[str, object] = {"output_modalities": ["text"]}
+                if token_limit is not None:
+                    response_cfg["max_output_tokens"] = token_limit
+                await ws.send(
+                    json.dumps({"type": "response.create", "response": response_cfg})
+                )
+
+                deltas: list[str] = []
+                usage: dict[str, object] = {}
+                finish_reason = ""
+                truncated = False
+                while True:
+                    raw_msg = await ws.recv()
+                    event = json.loads(raw_msg)
+                    ev_type = str(event.get("type") or "")
+                    if ev_type in (
+                        "response.output_text.delta",
+                        "response.text.delta",
+                        "response.output_audio_transcript.delta",
+                        "response.audio_transcript.delta",
+                    ):
+                        delta = event.get("delta")
+                        if isinstance(delta, str):
+                            deltas.append(delta)
+                    elif ev_type == "response.done":
+                        resp_obj = event.get("response")
+                        if isinstance(resp_obj, Mapping):
+                            status = str(resp_obj.get("status") or "")
+                            status_details = resp_obj.get("status_details")
+                            if status == "failed":
+                                err_msg = _response_error_text(
+                                    status_details if isinstance(status_details, Mapping) else resp_obj
+                                )
+                                raise AssistantBackendError(
+                                    _redact_secret(err_msg, api_key)
+                                )
+                            finish_reason = status or "completed"
+                            if status == "incomplete" and isinstance(status_details, Mapping):
+                                reason = str(status_details.get("reason") or "")
+                                if reason == "max_output_tokens":
+                                    truncated = True
+                                    finish_reason = reason
+                            if not deltas:
+                                fallback_text = _realtime_extract_response_text(resp_obj)
+                                if fallback_text:
+                                    deltas.append(fallback_text)
+                            raw_usage = resp_obj.get("usage")
+                            if isinstance(raw_usage, Mapping):
+                                usage = dict(raw_usage)
+                        break
+                    elif ev_type == "error":
+                        raise AssistantBackendError(
+                            _redact_secret(_response_error_text(event), api_key)
+                        )
+
+                return {
+                    "ok": True,
+                    "text": "".join(deltas),
+                    "provider": self.provider,
+                    "provider_attempts": 1,
+                    "provider_finish_reason": finish_reason,
+                    "provider_finish_reasons": [finish_reason] if finish_reason else [],
+                    "provider_truncated": truncated,
+                    "provider_usage": usage,
+                }
+
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            try:
+                output = asyncio.run(asyncio.wait_for(_run_turn(), timeout=req_timeout))
+                output["provider_attempts"] = attempt + 1
+                return output
+            except AssistantBackendError:
+                raise
+            except Exception as exc:
+                if attempt + 1 < max_attempts:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise AssistantBackendError(
+                    _redact_secret(
+                        f"openai-realtime request failed: {type(exc).__name__}: {exc}",
+                        api_key,
+                    )
+                ) from exc
+        raise AssistantBackendError("openai-realtime request failed after retries")
 
     def _api_key(self) -> str:
         api_key = os.environ.get(self.api_key_env, "") if self.api_key_env else ""

@@ -2182,7 +2182,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--assistant-provider",
         "--assistant-backend",
         dest="assistant_provider",
-        choices=("http-json", "openai-compatible", "openai", "anthropic", "gemini"),
+        choices=("http-json", "openai-compatible", "openai", "openai-realtime", "anthropic", "gemini"),
         default=os.environ.get("INTERACTIVEWORLD_ASSISTANT_PROVIDER", "http-json"),
         help=(
             "Assistant API: generic http-json, OpenAI-compatible "
@@ -2226,7 +2226,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--assistant-frame-cap", type=int, default=32)
     parser.add_argument(
         "--human-provider",
-        choices=("http-json", "openai-compatible", "openai", "anthropic", "gemini"),
+        choices=("http-json", "openai-compatible", "openai", "openai-realtime", "anthropic", "gemini"),
         default=os.environ.get("INTERACTIVEWORLD_HUMAN_PROVIDER", "http-json"),
         help=(
             "Human API: generic http-json, OpenAI-compatible "

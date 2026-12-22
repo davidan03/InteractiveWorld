@@ -28,7 +28,9 @@ ASSETS_ENV="/mmfs1/gscratch/krishna/dan29/interactiveworld-assets/env.sh"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
 
+ASSISTANT_PROVIDER="${ASSISTANT_PROVIDER:-openai}"
 ASSISTANT_MODEL="${ASSISTANT_MODEL:-gpt-6-luna}"
+HUMAN_PROVIDER="${HUMAN_PROVIDER:-openai}"
 HUMAN_MODEL="${HUMAN_MODEL:-gpt-6-luna}"
 TASK_IDS="${TASK_IDS:-WATCH-103004,WATCH-106002}"
 ARMS="${ARMS:-01_vanilla,02_full_duplex}"
@@ -77,10 +79,10 @@ for _tid in "${_task_arr[@]}"; do
 done
 
 COMMON_ARGS=(
-  --assistant-provider openai
+  --assistant-provider "${ASSISTANT_PROVIDER}"
   --assistant-model "${ASSISTANT_MODEL}"
   --assistant-tokens 0
-  --human-provider openai
+  --human-provider "${HUMAN_PROVIDER}"
   --human-model "${HUMAN_MODEL}"
   --human-tokens 2048
   --gpus 0
@@ -128,12 +130,12 @@ if [[ "${WARM_MATRIX}" == "1" ]]; then
   MATRIX_JSON="${OUT_ROOT}/arm_matrix.json"
   /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 - \
     "${MATRIX_JSON}" "${OUT_ROOT}" "${TASK_IDS}" "${ARMS}" "${STAMP}" \
-    "${ASSISTANT_MODEL}" "${HUMAN_MODEL}" "${PERSONA}" "${FULL_DUPLEX_POLICY_MODE}" "${VIDEO_MODE}" "${SEED}" -- "${MATRIX_EXTRA[@]}" <<'PY'
+    "${ASSISTANT_PROVIDER}" "${ASSISTANT_MODEL}" "${HUMAN_PROVIDER}" "${HUMAN_MODEL}" "${PERSONA}" "${FULL_DUPLEX_POLICY_MODE}" "${VIDEO_MODE}" "${SEED}" -- "${MATRIX_EXTRA[@]}" <<'PY'
 import json, sys
 argv = sys.argv[1:]
 sep = argv.index("--")
 fixed, extra = argv[:sep], argv[sep + 1:]
-matrix_json, out_root, task_ids_s, arms_s, stamp, a_model, h_model, persona, fd_policy_mode, video_mode, seed = fixed
+matrix_json, out_root, task_ids_s, arms_s, stamp, a_provider, a_model, h_provider, h_model, persona, fd_policy_mode, video_mode, seed = fixed
 arm_defs = {
     "01_vanilla": ["--latency-mode", "off", "--tts-mode", "off"],
     "02_latency": ["--latency-mode", "measured", "--tts-mode", "off"],
@@ -177,10 +179,10 @@ spec = {
     "video_mode": video_mode,
     "common_argv": [
         "--assistant", "model",
-        "--assistant-provider", "openai",
+        "--assistant-provider", a_provider,
         "--assistant-model", a_model,
         "--assistant-tokens", "0",
-        "--human-provider", "openai",
+        "--human-provider", h_provider,
         "--human-model", h_model,
         "--human-tokens", "2048",
         "--active-gpu", "0",

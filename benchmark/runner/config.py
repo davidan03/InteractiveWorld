@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 CONFIG_SCHEMA_VERSION = "interactiveworld-runner-config/1.0"
-PROVIDERS = ("http-json", "openai-compatible", "openai", "anthropic", "gemini")
+PROVIDERS = ("http-json", "openai-compatible", "openai", "openai-realtime", "anthropic", "gemini")
 VIDEO_MODES = ("off", "failures", "all")
 VIDEO_CAPTIONS = ("off", "speaker", "full")
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -481,8 +481,8 @@ def _validate_base_url(role: str, value: str) -> None:
         parsed = urllib.parse.urlsplit(value)
     except ValueError as exc:
         raise ConfigError(f"{role}.base_url is not a valid URL") from exc
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ConfigError(f"{role}.base_url must be an http(s) URL")
+    if parsed.scheme not in {"http", "https", "ws", "wss"} or not parsed.hostname:
+        raise ConfigError(f"{role}.base_url must be an http(s) or ws(s) URL")
     try:
         port = parsed.port
     except ValueError as exc:
@@ -493,9 +493,9 @@ def _validate_base_url(role: str, value: str) -> None:
         raise ConfigError(
             f"{role}.base_url must not contain userinfo, a query, or a fragment"
         )
-    if parsed.scheme == "https" or _is_loopback_host(parsed.hostname):
+    if parsed.scheme in {"https", "wss"} or _is_loopback_host(parsed.hostname):
         return
-    raise ConfigError(f"{role}.base_url must use HTTPS unless it is loopback")
+    raise ConfigError(f"{role}.base_url must use HTTPS/WSS unless it is loopback")
 
 
 def _is_loopback_host(hostname: str) -> bool:
@@ -1134,6 +1134,7 @@ def _hosted_key_candidates(endpoint: EndpointConfig) -> tuple[str, ...]:
     defaults = {
         "openai": ("api.openai.com", ("OPENAI_API_KEY",)),
         "openai-compatible": ("api.openai.com", ("OPENAI_API_KEY",)),
+        "openai-realtime": ("api.openai.com", ("OPENAI_API_KEY",)),
         "anthropic": ("api.anthropic.com", ("ANTHROPIC_API_KEY",)),
         "gemini": (
             "generativelanguage.googleapis.com",

@@ -44,6 +44,9 @@ MODEL_PRICING_PER_1M_USD: dict[str, tuple[float, float, float]] = {
     "gpt-6-astra": (8.00, 0.40, 40.00),
     "gpt-6.2-astra": (8.00, 0.40, 40.00),
     "gpt-6.3-astra": (8.00, 0.40, 40.00),
+    "gpt-realtime-2.1-mini": (0.60, 0.06, 2.40),
+    "gpt-realtime-2.1": (4.00, 0.40, 24.00),
+    "gpt-realtime": (4.00, 0.40, 24.00),
     "claude-opus-4": (15.00, 1.50, 75.00),
     "claude-sonnet-4": (3.00, 0.30, 15.00),
     "claude-haiku-4": (0.80, 0.08, 4.00),
@@ -175,7 +178,7 @@ def _extract_tokens(usage: Mapping[str, object] | None) -> tuple[int, int, int, 
         or usage.get("promptTokenCount")
     )
     cached_tok = 0
-    for details_key in ("prompt_tokens_details", "input_tokens_details"):
+    for details_key in ("prompt_tokens_details", "input_tokens_details", "input_token_details"):
         details = usage.get(details_key)
         if isinstance(details, Mapping):
             cached_tok = _safe_int(details.get("cached_tokens"))

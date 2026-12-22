@@ -24,6 +24,8 @@ from simulator.interaction.assistant_backend import (
     HttpJsonAssistant,
     HumanProviderGateway,
     ProviderClient,
+    default_provider_base_url,
+    normalize_provider,
     resolve_api_key_env,
 )
 
@@ -694,3 +696,116 @@ class ModelProviderTest(unittest.TestCase):
         self.assertNotEqual("/generate", parsed.path)
         self.assertEqual(404, response.status)
         upstream.assert_not_called()
+
+    def test_openai_realtime_endpoint_and_validation(self) -> None:
+        self.assertEqual("openai-realtime", normalize_provider("realtime"))
+        self.assertEqual(
+            "wss://api.openai.com/v1/realtime",
+            default_provider_base_url("openai-realtime"),
+        )
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-rt"}, clear=True):
+            client = ProviderClient(
+                "openai-realtime",
+                model="gpt-realtime-2.1",
+                base_url=default_provider_base_url("openai-realtime"),
+                role="assistant",
+            )
+        self.assertEqual(
+            "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+            client.endpoint,
+        )
+        with self.assertRaises(AssistantBackendError):
+            ProviderClient(
+                "openai-realtime",
+                model="gpt-realtime-2.1",
+                base_url="ws://example.com/v1/realtime",
+                role="assistant",
+            )
+
+    def test_openai_realtime_localhost_websocket_roundtrip(self) -> None:
+        try:
+            import asyncio
+            import threading
+            import websockets
+        except ImportError:
+            self.skipTest("websockets not installed in this Python")
+
+        received: list[dict[str, object]] = []
+        ready = threading.Event()
+        port_box: list[int] = []
+        stop_box: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+        async def _handler(ws) -> None:
+            await ws.send(json.dumps({"type": "session.created", "session": {"id": "s1"}}))
+            async for raw in ws:
+                msg = json.loads(raw)
+                received.append(msg)
+                if msg.get("type") == "response.create":
+                    await ws.send(
+                        json.dumps({"type": "response.output_text.delta", "delta": "Stop "})
+                    )
+                    await ws.send(
+                        json.dumps({"type": "response.output_text.delta", "delta": "now."})
+                    )
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "response.done",
+                                "response": {
+                                    "status": "completed",
+                                    "usage": {
+                                        "input_tokens": 200,
+                                        "output_tokens": 12,
+                                        "input_token_details": {"cached_tokens": 100},
+                                    },
+                                },
+                            }
+                        )
+                    )
+                    break
+
+        def _run_server() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            stop_ev = asyncio.Event()
+            stop_box.append((loop, stop_ev))
+
+            async def _main() -> None:
+                async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+                    port_box.append(server.sockets[0].getsockname()[1])
+                    ready.set()
+                    await stop_ev.wait()
+
+            loop.run_until_complete(_main())
+            loop.close()
+
+        thread = threading.Thread(target=_run_server, daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(timeout=5.0))
+        try:
+            client = ProviderClient(
+                "openai-realtime",
+                model="gpt-realtime-2.1",
+                base_url=f"ws://127.0.0.1:{port_box[0]}/v1/realtime",
+                role="assistant",
+            )
+            out = client.complete(_request())
+        finally:
+            loop, stop_ev = stop_box[0]
+            loop.call_soon_threadsafe(stop_ev.set)
+            thread.join(timeout=5.0)
+
+        self.assertTrue(out["ok"])
+        self.assertEqual("Stop now.", out["text"])
+        self.assertEqual("openai-realtime", out["provider"])
+        self.assertEqual(200, out["provider_usage"]["input_tokens"])
+        types = [m.get("type") for m in received]
+        self.assertIn("session.update", types)
+        self.assertIn("conversation.item.create", types)
+        self.assertIn("response.create", types)
+        item_msgs = [m for m in received if m.get("type") == "conversation.item.create"]
+        content_types = [
+            p.get("type") for p in item_msgs[0]["item"]["content"]  # type: ignore[index]
+        ]
+        self.assertIn("input_text", content_types)
+        self.assertIn("input_image", content_types)
