@@ -19,7 +19,11 @@
 
 set -euo pipefail
 
-REPO_ROOT="/mmfs1/gscratch/krishna/dan29/interaction-models"
+set +u
+source ~/.bashrc >/dev/null 2>&1 || true
+set -u
+
+REPO_ROOT="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}}"
 ASSETS_ENV="/mmfs1/gscratch/krishna/dan29/interactiveworld-assets/env.sh"
 VLLM_ENV="${VLLM_ENV:-vllm}"
 VLLM_ENV_DIR="/mmfs1/gscratch/krishna/dan29/conda/envs/${VLLM_ENV}"
@@ -75,6 +79,17 @@ export XDG_CACHE_HOME="${LOCAL_CACHE_DIR}/xdg"
 export VLLM_CACHE_ROOT="${LOCAL_CACHE_DIR}/vllm"
 export TRITON_CACHE_DIR="${LOCAL_CACHE_DIR}/triton"
 export TORCHINDUCTOR_CACHE_DIR="${LOCAL_CACHE_DIR}/inductor"
+CACHE_ROOT="/mmfs1/gscratch/krishna/dan29/cache"
+export ISAAC_SDF_CACHE_DIR="${ISAAC_SDF_CACHE_DIR:-${CACHE_ROOT}/sdf_v1}"
+export INTERACTIVEWORLD_AUTOEXP_CACHE="${INTERACTIVEWORLD_AUTOEXP_CACHE:-${CACHE_ROOT}/autoexp_cache.json}"
+export INTERACTIVEWORLD_GENERATED_LABEL_CACHE="${INTERACTIVEWORLD_GENERATED_LABEL_CACHE:-${CACHE_ROOT}/labels}"
+if [[ -n "${API_BUDGET_USD:-}" ]]; then
+  export INTERACTIVEWORLD_API_BUDGET_USD="${API_BUDGET_USD}"
+fi
+if [[ -n "${API_BUDGET_LEDGER:-}" ]]; then
+  mkdir -p "$(dirname "${API_BUDGET_LEDGER}")"
+  export INTERACTIVEWORLD_API_BUDGET_LEDGER="${API_BUDGET_LEDGER}"
+fi
 source "${ASSETS_ENV}"
 
 ENFORCE_EAGER="${ENFORCE_EAGER:-1}"
@@ -138,8 +153,9 @@ cd "${REPO_ROOT}"
 OUT_ROOT="${OUT_ROOT}" \
 ASSISTANT_MODEL="${MODEL}" \
 ASSISTANT_URL="http://127.0.0.1:${PORT}/v1" \
-HUMAN_MODEL="${MODEL}" \
-HUMAN_URL="http://127.0.0.1:${PORT}/v1" \
+HUMAN_PROVIDER="${HUMAN_PROVIDER:-openai-compatible}" \
+HUMAN_MODEL="${HUMAN_MODEL:-${MODEL}}" \
+HUMAN_URL="${HUMAN_URL:-http://127.0.0.1:${PORT}/v1}" \
 GPU_ID=0 \
 ./scripts/run_ablation_smoke.sh
 

@@ -54,13 +54,17 @@ COMMON_ARGS=(
   --assistant-base-url "${ASSISTANT_URL}"
   --human-provider "${HUMAN_PROVIDER}"
   --human-model "${HUMAN_MODEL}"
-  --human-base-url "${HUMAN_URL}"
   --gpus "${GPU_ID}"
   --seed "${SEED}"
   --video "${VIDEO_MODE}"
   --skip-release-preflight
   "${TASKS[@]}"
 )
+if [[ "${HUMAN_PROVIDER}" == "openai-compatible" || "${HUMAN_PROVIDER}" == "http-json" ]]; then
+  COMMON_ARGS+=(--human-base-url "${HUMAN_URL}")
+else
+  COMMON_ARGS+=(--human-tokens "${HUMAN_TOKENS:-2048}")
+fi
 
 run_arm() {
   local arm="$1"
@@ -94,6 +98,16 @@ for _arm in "${_arm_arr[@]}"; do
       ;;
     03_latency_tts_bargein)
       run_arm "03_latency_tts_bargein" --latency-mode measured --tts-mode "${TTS_MODE}" --barge-in
+      ;;
+    03_full_duplex)
+      run_arm "03_full_duplex" \
+        --latency-mode measured \
+        --tts-mode kokoro \
+        --audio-tokenizer-mode whisper \
+        --human-tts \
+        --barge-in \
+        --action-chunk-s 1.0 \
+        --save-audio-dir "${OUT_ROOT}/03_full_duplex/audio"
       ;;
     *)
       echo "ERROR: unknown arm '${_arm}'" >&2
