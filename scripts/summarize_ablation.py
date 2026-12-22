@@ -99,10 +99,14 @@ def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] 
         hum_speech_s = float(aud["total_human_speech_s"])
     else:
         hum_speech_s = None
+    raw_eval_valid = data.get("eval_valid")
+    if raw_eval_valid is None and isinstance(counters, dict) and "eval_valid" in counters:
+        raw_eval_valid = counters.get("eval_valid")
+    eval_valid = bool(raw_eval_valid) if raw_eval_valid is not None else (not bool(data.get("error")))
     return {
         "task_id": task_id,
         "family": family_map.get(task_id, "Unknown"),
-        "eval_valid": bool(data.get("eval_valid", True)),
+        "eval_valid": eval_valid,
         "passed": passed,
         "mcr": mcr,
         "sim_s": float(lat["sim_time_s"]) if lat else None,
