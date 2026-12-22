@@ -124,14 +124,7 @@ def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] 
         spoken = int(pm.get("assistant_spoken_turns", 0)) or (
             int(counters.get("mode_interrupt", 0)) + int(counters.get("mode_errordetection", 0))
         )
-        missed = int(
-            counters.get(
-                "watch_missed_interventions",
-                pm.get("watch_missed_interventions", 0),
-            )
-            or 0
-        )
-        watch_ok = (spoken > 0) and (missed == 0)
+        watch_ok = spoken > 0
     else:
         watch_ok = True
     passed = bool(eval_valid and world_ok and no_forbidden and done_ok and watch_ok)

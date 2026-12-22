@@ -682,6 +682,29 @@ class HumanGuardAndMetricTests(unittest.TestCase):
             )
             self.assertTrue(watch_ok["passed"])
 
+            # Post-error WATCH recovery: assistant spoke, guided full world recovery,
+            # and declared done even though watch_missed_interventions > 0 -> PASS.
+            watch_recovery = _eval_row(
+                "watch_recovery",
+                {
+                    "task_id": "WATCH-108002",
+                    "eval_valid": True,
+                    "fired_negs": [],
+                    "native_taskpack_outcome": {
+                        "contract_world_success": True,
+                        "strict_success": False,
+                        "requires_assistant_done": True,
+                        "assistant_declared_done": True,
+                    },
+                    "process_metrics": {
+                        "assistant_spoken_turns": 2,
+                        "watch_missed_interventions": 1,
+                    },
+                    "counters": {"mode_interrupt": 1, "mode_errordetection": 1},
+                },
+            )
+            self.assertTrue(watch_recovery["passed"])
+
             # Silent WATCH with 0 spoken turns -> cannot game -> FAIL
             watch_silent = _eval_row(
                 "watch_silent",
