@@ -3114,20 +3114,7 @@ def _guide_incomplete_speech_is_allowed(speech: str, instruction: str) -> bool:
         return True
     if "?" not in speech:
         return False
-    clarification = re.compile(
-        r"^\s*(?:"
-        r"(?:which|where)\b|"
-        r"what\s+(?:exactly\s+)?(?:do\s+you\s+mean|should\s+i\s+do\s+with|"
-        r"(?:item|object|one|place|location|direction|instruction|step)\b)|"
-        r"do\s+you\s+mean\b[^?]*\b(?:ahead|behind|left|right|near|beside|at|or)\b|"
-        r"(?:can|could|would)\s+you\s+(?:clarify|repeat|specify|"
-        r"tell\s+me\s+where|show\s+me\s+where|guide\s+me)\b|"
-        r"should\s+i\s+(?:close|grab|inspect|look|open|pick|place|put|"
-        r"take|turn|use|walk)\b[^?]*\bor\b|"
-        r"is\s+it\b[^?]*\b(?:ahead|behind|left|right|near|beside|at)\b)",
-        re.IGNORECASE,
-    )
-    return clarification.search(speech) is not None
+    return not _guide_completion_intent(speech)
 
 
 def _successful_command_completes_claimed_instruction(
@@ -5092,12 +5079,35 @@ def _guide_reference_is_ambiguous(
     )
 
 
+_GUIDE_TURN_DIRECTION_PATTERNS = {
+    "left": re.compile(
+        r"\b(?:turn|look|rotate|face)(?:\s+\w+){0,4}\s+left\b|\bto\s+(?:your|the)\s+left\b",
+        re.IGNORECASE,
+    ),
+    "right": re.compile(
+        r"\b(?:turn|look|rotate|face)(?:\s+\w+){0,4}\s+right\b|\bto\s+(?:your|the)\s+right\b",
+        re.IGNORECASE,
+    ),
+    "around": re.compile(
+        r"\b(?:turn|look|rotate|face)(?:\s+\w+){0,4}\s+(?:around|back|away)\b|\bbehind\s+you\b",
+        re.IGNORECASE,
+    ),
+}
+_GUIDE_GENERIC_TURN_OR_LOOK_RE = re.compile(
+    r"\b(?:turn|face|pivot|rotate|spin)\b|\blook\s+(?:around|away|back|down|left|right|toward|towards|over|at|on|for)\b",
+    re.IGNORECASE,
+)
+
+
 def _guide_turn_direction_guard(commands: Sequence[str], instruction: str) -> str:
     requested = {
         direction
-        for direction in ("around", "left", "right")
-        if re.search(rf"\bturn\s+{direction}\b", instruction, re.IGNORECASE)
+        for direction, pattern in _GUIDE_TURN_DIRECTION_PATTERNS.items()
+        if pattern.search(instruction)
     }
+    generic_allowed = bool(
+        not requested and _GUIDE_GENERIC_TURN_OR_LOOK_RE.search(instruction)
+    )
     actual_directions = {
         "TURN": "generic",
         "TURNAROUND": "around",
@@ -5113,7 +5123,11 @@ def _guide_turn_direction_guard(commands: Sequence[str], instruction: str) -> st
         except InteractionSpecError:
             continue
         actual = actual_directions.get(verb)
-        if actual is not None and actual not in requested:
+        if actual is None:
+            continue
+        if generic_allowed:
+            continue
+        if actual not in requested:
             return "guide_instruction_mismatch_blocked"
     return ""
 
@@ -5328,8 +5342,13 @@ def _guide_navigation_only_guard(
         current = (command_kind, arguments)
         if not (command_kind == "WALK" and not arguments) and _guide_immediately_repeats_navigation(current, parsed_history):
             return "guide_instruction_mismatch_blocked"
-        if command_kind == "TURN" and re.search(
-            r"\bturn\s+(?:around|left|right)\b", instruction, re.IGNORECASE
+        if command_kind == "TURN" and _GUIDE_GENERIC_TURN_OR_LOOK_RE.search(instruction):
+            parsed_history.append(current)
+            continue
+        if command_kind == "LOOKAROUND" and re.search(
+            r"\b(?:look|check|find|inspect|read|scan|search|see)\b",
+            instruction,
+            re.IGNORECASE,
         ):
             parsed_history.append(current)
             continue
@@ -5349,7 +5368,7 @@ def _guide_navigation_only_guard(
             and arguments
             and arguments[0] in named
             and re.search(
-                r"\b(?:approach|face|go|head|return|walk)\b",
+                r"\b(?:approach|face|go|head|look|move|return|step|turn|walk)\b",
                 instruction,
                 re.IGNORECASE,
             )

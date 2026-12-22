@@ -521,6 +521,58 @@ class HumanGuardAndMetricTests(unittest.TestCase):
             "guide_instruction_mismatch_blocked",
         )
 
+    def test_guide_turn_and_look_guards_allow_natural_phrasing(self) -> None:
+        from simulator.interaction import taskpack_interaction as ti
+
+        self.assertEqual(
+            ti._guide_turn_direction_guard(
+                ["[TurnRight]"],
+                "Turn your head slightly to your right to face the stainless steel counter.",
+            ),
+            "",
+        )
+        self.assertEqual(
+            ti._guide_turn_direction_guard(
+                ["[TurnAround]"],
+                "Turn back toward the central stove and look down at the counter.",
+            ),
+            "",
+        )
+        self.assertEqual(
+            ti._guide_turn_direction_guard(
+                ["[TurnLeft]"],
+                "Turn to your right to face the counter.",
+            ),
+            "guide_instruction_mismatch_blocked",
+        )
+        self.assertEqual(
+            ti._guide_turn_direction_guard(
+                ["[TurnLeft]"],
+                "Pick up the red bottle.",
+            ),
+            "guide_instruction_mismatch_blocked",
+        )
+        self.assertEqual(
+            ti._guide_navigation_only_guard(
+                ["[LookAround]"],
+                "Look on the stainless prep table beside the stove for the ticket.",
+                set(),
+            ),
+            "",
+        )
+        self.assertTrue(
+            ti._guide_incomplete_speech_is_allowed(
+                "Should I walk over to the prep table?",
+                "It's on the prep table to the right of the spatula.",
+            )
+        )
+        self.assertFalse(
+            ti._guide_incomplete_speech_is_allowed(
+                "I finished putting the bottles in the box.",
+                "Put the milk bottle in box A.",
+            )
+        )
+
     def test_find_unkeyed_guard_allows_forward_and_turnaround(self) -> None:
         from simulator.interaction import taskpack_interaction as ti
 
