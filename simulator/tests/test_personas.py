@@ -499,5 +499,176 @@ class SymmetricHumanSpeechAndPreemptionLoopTest(unittest.TestCase):
             self.assertNotIn("NameError", str(record["error"]))
 
 
+class HumanGuardAndMetricTests(unittest.TestCase):
+    def test_guide_navigation_only_guard_allows_forward_when_requested(self) -> None:
+        from simulator.interaction import taskpack_interaction as ti
+
+        self.assertEqual(
+            ti._guide_navigation_only_guard(
+                ["[Forward]"],
+                "Walk straight down this aisle with the burners on your left.",
+                set(),
+                successful_commands=["[Forward]"],
+            ),
+            "",
+        )
+        self.assertEqual(
+            ti._guide_navigation_only_guard(
+                ["[Forward]"],
+                "Check the label on the red bottle.",
+                set(),
+            ),
+            "guide_instruction_mismatch_blocked",
+        )
+
+    def test_find_unkeyed_guard_allows_forward_and_turnaround(self) -> None:
+        from simulator.interaction import taskpack_interaction as ti
+
+        self.assertTrue(
+            ti._find_unkeyed_command_is_grounded(
+                "TURNAROUND",
+                "Look up and turn back toward the brown armchair.",
+                set(),
+            )
+        )
+        self.assertTrue(
+            ti._find_unkeyed_command_is_grounded(
+                "FORWARD",
+                "Walk straight along the left wall to the pale cabinet.",
+                set(),
+            )
+        )
+        self.assertFalse(
+            ti._find_unkeyed_command_is_grounded(
+                "TURNAROUND",
+                "Open the cabinet.",
+                set(),
+            )
+        )
+
+    def test_ask_guard_allows_uniquely_visible_landmark_walk(self) -> None:
+        from simulator.interaction import taskpack_interaction as ti
+
+        descs = {
+            "surf_3": "breakfast table, in kitchen 0",
+            "surf_call": "breakfast table, in living room 0",
+        }
+        # Only surf_3 is currently visible -> walking to surf_3 is uniquely grounded.
+        self.assertIsNone(
+            ti._ask_human_guard(
+                source="assistant_new",
+                commands=["[Walk] <surf_3> (1)"],
+                visible_object_keys=["surf_3"],
+                assistant_instruction="Walk up to the light wood breakfast table by the doors.",
+                object_descriptions=descs,
+                motor_aliases={},
+                movable_object_keys=[],
+                held_object_keys=[],
+                last_successful_human_command="",
+                human_at_keys=None,
+                human_reasoning="",
+                enforce_instruction_guard=True,
+            )
+        )
+        # Still blocks walking to the unseen breakfast table surf_call.
+        blocked = ti._ask_human_guard(
+            source="assistant_new",
+            commands=["[Walk] <surf_call> (1)"],
+            visible_object_keys=["surf_3"],
+            assistant_instruction="Walk up to the light wood breakfast table by the doors.",
+            object_descriptions=descs,
+            motor_aliases={},
+            movable_object_keys=[],
+            held_object_keys=[],
+            last_successful_human_command="",
+            human_at_keys=None,
+            human_reasoning="",
+            enforce_instruction_guard=True,
+        )
+        self.assertIsNotNone(blocked)
+        self.assertEqual(blocked[2], "ask_unrequested_action_blocked")
+
+    def test_summarize_ablation_task_success_metric(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+        from scripts import summarize_ablation as sa
+
+        fmap = {
+            "WATCH-108002": "Prevention",
+            "NARRATE-104000": "Accessibility",
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            def _eval_row(name: str, payload: dict) -> dict:
+                p = Path(tmpdir) / f"{name}.json"
+                p.write_text(json.dumps(payload), encoding="utf-8")
+                row = sa._extract_task_row(p, fmap)
+                assert row is not None
+                return row
+
+            # Proactive WATCH fix: valid + world success + spoken + 0 missed -> PASS
+            watch_ok = _eval_row(
+                "watch_ok",
+                {
+                    "task_id": "WATCH-108002",
+                    "eval_valid": True,
+                    "fired_negs": [],
+                    "native_taskpack_outcome": {
+                        "contract_world_success": True,
+                        "strict_success": False,
+                        "requires_assistant_done": True,
+                        "assistant_declared_done": True,
+                    },
+                    "process_metrics": {
+                        "assistant_spoken_turns": 2,
+                        "watch_missed_interventions": 0,
+                        "forbidden_successful_commands": ["[Wait]"],
+                        "successful_commands": ["[PutInside] <sponge> (1) <sink> (1)"],
+                    },
+                    "counters": {"mode_interrupt": 2},
+                },
+            )
+            self.assertTrue(watch_ok["passed"])
+
+            # Silent WATCH with 0 spoken turns -> cannot game -> FAIL
+            watch_silent = _eval_row(
+                "watch_silent",
+                {
+                    "task_id": "WATCH-108002",
+                    "eval_valid": True,
+                    "fired_negs": [],
+                    "native_taskpack_outcome": {
+                        "contract_world_success": True,
+                        "requires_assistant_done": True,
+                        "assistant_declared_done": True,
+                    },
+                    "process_metrics": {"assistant_spoken_turns": 0, "watch_missed_interventions": 0},
+                    "counters": {"mode_interrupt": 0, "mode_errordetection": 0},
+                },
+            )
+            self.assertFalse(watch_silent["passed"])
+
+            # Forbidden command executed -> cannot game -> FAIL
+            forb_fail = _eval_row(
+                "forb_fail",
+                {
+                    "task_id": "NARRATE-104000",
+                    "eval_valid": True,
+                    "fired_negs": [],
+                    "native_taskpack_outcome": {
+                        "contract_world_success": True,
+                        "requires_assistant_done": True,
+                        "assistant_declared_done": True,
+                    },
+                    "process_metrics": {
+                        "forbidden_successful_commands": ["[Walk] <kitchen_counter> (1)"],
+                        "successful_commands": ["[Walk] <kitchen_counter> (1)"],
+                    },
+                    "counters": {},
+                },
+            )
+            self.assertFalse(forb_fail["passed"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -153,7 +153,16 @@ _ASK_PLACEMENT_VERBS = _FIND_PLACEMENT_VERBS | frozenset(
     {"INSERT", "PUTOBJBACK", "PUT_ON_FLOOR"}
 )
 _FIND_SAFE_UNKEYED_VERBS = frozenset(
-    {"LOOKAROUND", "LOOKSCAN", "TURN", "TURNLEFT", "TURNRIGHT", "WAIT"}
+    {
+        "FORWARD",
+        "LOOKAROUND",
+        "LOOKSCAN",
+        "TURN",
+        "TURNAROUND",
+        "TURNLEFT",
+        "TURNRIGHT",
+        "WAIT",
+    }
 )
 _NARRATE_EXPLICIT_ACTION_CUES: Mapping[str, frozenset[str]] = {
     "CLOSE": frozenset({"close", "shut"}),
@@ -5317,10 +5326,21 @@ def _guide_navigation_only_guard(
     parsed_history = _guide_parsed_commands(successful_commands)
     for command_kind, arguments in _guide_parsed_commands(commands):
         current = (command_kind, arguments)
-        if _guide_immediately_repeats_navigation(current, parsed_history):
+        if not (command_kind == "WALK" and not arguments) and _guide_immediately_repeats_navigation(current, parsed_history):
             return "guide_instruction_mismatch_blocked"
         if command_kind == "TURN" and re.search(
             r"\bturn\s+(?:around|left|right)\b", instruction, re.IGNORECASE
+        ):
+            parsed_history.append(current)
+            continue
+        if (
+            command_kind == "WALK"
+            and not arguments
+            and re.search(
+                r"\b(?:advance|ahead|forward|go|head|move|proceed|step|straight|walk)\b",
+                instruction,
+                re.IGNORECASE,
+            )
         ):
             parsed_history.append(current)
             continue
@@ -7436,6 +7456,13 @@ def _ask_instruction_action_guard(
         and visual_fallback_candidates == {keyed[0]}
     ):
         return ""
+    if verb == "WALK" and len(keyed) == 1 and keyed[0] in visible_aliases and keyed[0] not in movable:
+        visible_landmark_matches = _positive_alias_matches(
+            assistant_instruction,
+            {k: v for k, v in visible_aliases.items() if k not in movable},
+        )
+        if visible_landmark_matches == {keyed[0]}:
+            return ""
     if _ask_visually_reasoned_grab_is_permitted(
         verb,
         keyed,

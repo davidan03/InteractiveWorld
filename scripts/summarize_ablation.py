@@ -52,7 +52,6 @@ def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] 
     task_id = str(data.get("task_id") or path.stem)
     native = data.get("native_taskpack_outcome") or {}
     goal = data.get("task_goal") or {}
-    passed = bool(native.get("strict_success") or goal.get("met"))
     shared_score = goal.get("shared_score") or {}
     if shared_score.get("progress") is not None:
         mcr = float(shared_score["progress"])
@@ -103,6 +102,39 @@ def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] 
     if raw_eval_valid is None and isinstance(counters, dict) and "eval_valid" in counters:
         raw_eval_valid = counters.get("eval_valid")
     eval_valid = bool(raw_eval_valid) if raw_eval_valid is not None else (not bool(data.get("error")))
+    pm = data.get("process_metrics") or {}
+    inter = data.get("interaction") or {}
+    world_ok = bool(
+        native.get("contract_world_success")
+        if "contract_world_success" in native
+        else (data.get("physical_goal_met") if "physical_goal_met" in data else goal.get("met"))
+    )
+    fired_negs = data.get("fired_negs") or []
+    forb_cmds = set(pm.get("forbidden_successful_commands") or inter.get("forbidden_successful_commands") or [])
+    succ_cmds = set(pm.get("successful_commands") or inter.get("successful_commands") or [])
+    no_forbidden = (len(fired_negs) == 0) and not bool(forb_cmds & succ_cmds)
+    req_done = bool(native.get("requires_assistant_done", False))
+    declared_done = bool(
+        native.get("assistant_declared_done", data.get("assistant_declared_done", False))
+    )
+    done_ok = (not req_done) or declared_done
+    family_name = family_map.get(task_id, "Unknown")
+    is_watch = (family_name == "Prevention") or str(task_id).startswith("WATCH-")
+    if is_watch:
+        spoken = int(pm.get("assistant_spoken_turns", 0)) or (
+            int(counters.get("mode_interrupt", 0)) + int(counters.get("mode_errordetection", 0))
+        )
+        missed = int(
+            counters.get(
+                "watch_missed_interventions",
+                pm.get("watch_missed_interventions", 0),
+            )
+            or 0
+        )
+        watch_ok = (spoken > 0) and (missed == 0)
+    else:
+        watch_ok = True
+    passed = bool(eval_valid and world_ok and no_forbidden and done_ok and watch_ok)
     return {
         "task_id": task_id,
         "family": family_map.get(task_id, "Unknown"),
