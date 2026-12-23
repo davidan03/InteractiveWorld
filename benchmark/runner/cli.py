@@ -177,8 +177,8 @@ def _add_runtime_arguments(parser: argparse.ArgumentParser) -> None:
     )
     runtime.add_argument(
         "--human-policy-mode",
-        choices=("strict", "persona_audit"),
-        help="strict benchmark Human guards or opt-in persona_audit mode",
+        choices=("strict", "persona_audit", "natural"),
+        help="strict benchmark Human guards, persona_audit, or opt-in natural mode",
     )
     runtime.add_argument(
         "--role-mode",

@@ -744,6 +744,176 @@ class HumanGuardAndMetricTests(unittest.TestCase):
             )
             self.assertFalse(forb_fail["passed"])
 
+    def test_natural_human_policy_mode_cli_prompts_and_nav_chaining(self) -> None:
+        from unittest.mock import patch
+        from benchmark.evaluation import run_taskpack
+        from benchmark.runner import cli, config as runner_config, orchestrator
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+        from simulator.interaction.interaction_profiles import (
+            ASK_HUMAN_PER_TURN_GATE,
+            ASK_HUMAN_PER_TURN_GATE_SHA256,
+            ASK_HUMAN_PER_TURN_GATE_VERSION,
+            assert_ask_human_gate_contract,
+            human_system,
+        )
+
+        # Upstream strict gate SHA256 contract remains untouched.
+        assert_ask_human_gate_contract(
+            ASK_HUMAN_PER_TURN_GATE_VERSION, ASK_HUMAN_PER_TURN_GATE_SHA256
+        )
+
+        # CLI, config, orchestrator, and run_taskpack accept --human-policy-mode natural.
+        parser = cli.build_parser()
+        ns = parser.parse_args(
+            [
+                "--task-id",
+                "ASK-13000",
+                "--assistant-control",
+                "oracle-verbal",
+                "--human-policy-mode",
+                "natural",
+                "--output-dir",
+                "/tmp/iw_policy_natural",
+            ]
+        )
+        cfg = runner_config.resolve_config(ns, {}, "policy_natural")
+        self.assertEqual(cfg.human_policy_mode, "natural")
+        self.assertEqual(cfg.public_dict()["human_policy_mode"], "natural")
+        cmd = orchestrator._worker_command(
+            Path(_REPO_ROOT),
+            cfg,
+            Path("/tmp/manifest.json"),
+            Path("/tmp/batch.json"),
+            Path("/tmp/out"),
+            Path("/tmp/results.jsonl"),
+            0,
+            "0",
+        )
+        self.assertIn("--human-policy-mode=natural", cmd)
+
+        tp_args = run_taskpack._parse_args(
+            [
+                "--task-id",
+                "ASK-13000",
+                "--assistant",
+                "oracle-verbal",
+                "--human-policy-mode",
+                "natural",
+            ]
+        )
+        self.assertEqual(tp_args.human_policy_mode, "natural")
+        self.assertEqual(tp_args.ask_human_control, "prompt-only")
+        self.assertEqual(tp_args.find_human_control, "prompt-only")
+        self.assertEqual(tp_args.guide_human_turn_guard, "off")
+        self.assertEqual(tp_args.watch_human_turn_guard, "off")
+        self.assertEqual(tp_args.orchestrate_human_turn_guard, "off")
+
+        # Validity demotes script mismatches just like persona_audit.
+        base_counters = {
+            "human_http_fail": 0,
+            "score_baseline_captured": True,
+            "action_retry_invalid": 0,
+            "watch_opening_mismatches": 1,
+        }
+        self.assertTrue(
+            run_taskpack._eval_valid(
+                base_counters, {"http_fail": 0}, human_policy_mode="natural"
+            )
+        )
+
+        # ASK strict includes SHA256-locked gate; natural replaces canned refusals and adds overlay.
+        ask_strict = human_system("ASK", human_policy_mode="strict")
+        ask_natural = human_system("ASK", human_policy_mode="natural")
+        self.assertIn(ASK_HUMAN_PER_TURN_GATE, ask_strict)
+        self.assertNotIn(ASK_HUMAN_PER_TURN_GATE, ask_natural)
+        self.assertIn("NATURAL ASK EXECUTION RULES", ask_natural)
+        self.assertIn("ZERO SIMULATOR LEAKAGE IN SPEECH", ask_natural)
+        self.assertIn("BASIC NAVIGATION CHAINING", ask_natural)
+
+        # WATCH natural preserves single-step execution while preventing key leakage.
+        watch_natural = human_system("WATCH", human_policy_mode="natural")
+        self.assertIn("ZERO SIMULATOR LEAKAGE IN SPEECH", watch_natural)
+        self.assertIn("KEEP SINGLE-STEP WATCH EXECUTION", watch_natural)
+
+        # Agent protocol prompt & GUIDE opaque nav-chain preservation.
+        proto = object.__new__(IsaacAgentLoop)
+        proto._human_policy_mode = "natural"
+        proto._human_persona = None
+        proto._n = {"human_calls": 0, "human_multi_action": 0, "queue_clipped": 0, "ticks": 0}
+        proto._transcript = []
+        proto._last_cmd_error = ""
+        proto._pending_cmds = []
+        proto._pending_human_say = ""
+        proto._last_human_say = ""
+        proto._last_human_say_unredacted = ""
+        proto._last_human_reasoning = ""
+        proto._last_vischeck = None
+        proto._episode_max_ticks = 30
+        proto.max_ticks = 30
+
+        obs_ask = {
+            "interaction_family": "ASK",
+            "interaction_turn_source": "assistant_new",
+            "interaction_task_context": "Check the milk.",
+            "interaction_find_human_control": "prompt-only",
+        }
+        sys_p, usr_p, fam = proto._human_prompt(
+            obs_ask, "Turn left and walk to the fridge.", ["fridge"], {}, False, [], "PutInside"
+        )
+        self.assertEqual(fam, "ASK")
+        self.assertNotIn(ASK_HUMAN_PER_TURN_GATE, sys_p)
+        self.assertNotIn(ASK_HUMAN_PER_TURN_GATE, usr_p)
+        self.assertIn("NATURAL ASK EXECUTION RULES", usr_p)
+
+        # GUIDE opaque_handles in natural mode keeps short nav chain, truncates manipulation chain.
+        obs_guide = {
+            "interaction_family": "GUIDE",
+            "interaction_turn_source": "assistant_new",
+            "interaction_opaque_handles": True,
+            "interaction_human_object_interface": "opaque_handles",
+            "objects": ["landmark_1", "object_1"],
+            "object_desc": {"landmark_1": "desk", "object_1": "mug"},
+            "held": [],
+            "put_verb": "Put",
+        }
+        with (
+            patch.object(
+                IsaacAgentLoop,
+                "_request_human_completion",
+                return_value={
+                    "ok": True,
+                    "text": "<reasoning>Turn and walk.</reasoning><action>[TurnLeft]\n[Walk] <landmark_1> (1)</action><speak></speak>",
+                },
+            ),
+            patch.object(
+                IsaacAgentLoop,
+                "_translate_and_guard_interaction_human_commands",
+                side_effect=lambda _o, _f, cmds: (cmds, ""),
+            ),
+        ):
+            first_cmd = proto._human_command(obs_guide, "Turn left and walk to the desk.", [])
+        self.assertEqual(first_cmd, "[TurnLeft]")
+        self.assertEqual(proto._pending_cmds, ["[Walk] <landmark_1> (1)"])
+
+        with (
+            patch.object(
+                IsaacAgentLoop,
+                "_request_human_completion",
+                return_value={
+                    "ok": True,
+                    "text": "<reasoning>Grab and put.</reasoning><action>[Grab] <object_1> (1)\n[Put] <object_1> (1) <landmark_1> (1)</action><speak></speak>",
+                },
+            ),
+            patch.object(
+                IsaacAgentLoop,
+                "_translate_and_guard_interaction_human_commands",
+                side_effect=lambda _o, _f, cmds: (cmds, ""),
+            ),
+        ):
+            first_manip = proto._human_command(obs_guide, "Grab the mug and put it on the desk.", [])
+        self.assertEqual(first_manip, "[Grab] <object_1> (1)")
+        self.assertEqual(proto._pending_cmds, [])
+
 
 if __name__ == "__main__":
     unittest.main()

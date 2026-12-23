@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 from .api_budget import ApiBudgetExceededError
 from .interaction_profiles import (
     ASK_HUMAN_PER_TURN_GATE,
+    _NATURAL_ASK_HUMAN_GATE,
     assistant_system as interaction_assistant_system,
     human_system as interaction_human_system,
 )
@@ -1015,45 +1016,84 @@ class IsaacAgentLoop:
             grammar = grammar.replace(
                 "use exact object keys", "use exact handles from the current legend"
             )
+        natural_mode = (
+            str(getattr(self, "_human_policy_mode", "strict") or "strict").strip().lower()
+            == "natural"
+        )
         if interaction_family == "GUIDE" and obs.get("interaction_opaque_handles"):
-            action_policy = (
-                "For GUIDE with opaque handles, emit exactly one simulator action per response. "
-                "This overrides any earlier permission to emit a short local sequence. After that "
-                "action succeeds, wait for a fresh frame and current handle legend, then continue "
-                "the first unfinished clause of the same active instruction. Keep <speak> empty "
-                "until every action in that instruction has succeeded."
-            )
+            if natural_mode:
+                action_policy = (
+                    "For GUIDE, emit one manipulation action per response, or a short 2-4 command "
+                    "navigation/orientation sequence (Turn/Forward/Walk/LookAround) toward the "
+                    "Assistant's named landmark. Keep <speak> empty while the active instruction "
+                    "still has unfinished steps, and never mention internal IDs or handles in <speak>."
+                )
+            else:
+                action_policy = (
+                    "For GUIDE with opaque handles, emit exactly one simulator action per response. "
+                    "This overrides any earlier permission to emit a short local sequence. After that "
+                    "action succeeds, wait for a fresh frame and current handle legend, then continue "
+                    "the first unfinished clause of the same active instruction. Keep <speak> empty "
+                    "until every action in that instruction has succeeded."
+                )
         elif interaction_family == "ASK":
-            action_policy = (
-                "For ASK, emit at most one simulator command. Execute only the Assistant's latest "
-                "explicitly requested action on the object or place it named. After walking, "
-                "turning, or looking, stop and wait for the resulting view; never append a grab "
-                "or placement."
-            )
+            if natural_mode:
+                action_policy = (
+                    "For ASK, execute only the Assistant's latest explicitly requested action on the "
+                    "object or place it named. You may chain 2-4 basic navigation/orientation commands "
+                    "(Turn/Forward/Walk/LookAround) toward a named landmark, but stop and wait for "
+                    "the resulting view before any Grab or Put on an unseen item. Speak naturally and "
+                    "never use canned refusal templates or mention internal IDs/lists in <speak>."
+                )
+            else:
+                action_policy = (
+                    "For ASK, emit at most one simulator command. Execute only the Assistant's latest "
+                    "explicitly requested action on the object or place it named. After walking, "
+                    "turning, or looking, stop and wait for the resulting view; never append a grab "
+                    "or placement."
+                )
         elif interaction_family == "NARRATE":
-            action_policy = (
-                "For NARRATE, emit at most one action line: only the first immediate action "
-                "that the Assistant explicitly instructed. Never bundle a later walk, grab, open, "
-                "or placement into the same response. In <speak>, use only ordinary language and "
-                "never read aloud or enumerate any private action-only names or syntax. Do not "
-                "volunteer an object or place absent from the Assistant's speech, your fixed opening, "
-                "and what you currently hold. If location or direction is insufficient, emit no "
-                "action and ask naturally where it is or which way to move."
-            )
+            if natural_mode:
+                action_policy = (
+                    "For NARRATE, emit either the first immediate manipulation action or a short 2-4 "
+                    "command navigation/orientation sequence (Turn/Forward/Walk) that the Assistant "
+                    "explicitly instructed. Never bundle an unrequested grab or placement. In <speak>, "
+                    "use only ordinary everyday language and never mention private names, lists, or syntax."
+                )
+            else:
+                action_policy = (
+                    "For NARRATE, emit at most one action line: only the first immediate action "
+                    "that the Assistant explicitly instructed. Never bundle a later walk, grab, open, "
+                    "or placement into the same response. In <speak>, use only ordinary language and "
+                    "never read aloud or enumerate any private action-only names or syntax. Do not "
+                    "volunteer an object or place absent from the Assistant's speech, your fixed opening, "
+                    "and what you currently hold. If location or direction is insufficient, emit no "
+                    "action and ask naturally where it is or which way to move."
+                )
         elif interaction_family == "FIND" and find_human_control == "prompt-only":
-            action_policy = (
-                "For FIND prompt-only, only NEW ASSISTANT SPEECH authorizes an action. Emit at most "
-                "one simulator command: the first explicit action verb, using exactly the referent "
-                "or destination the Assistant named. If NEW ASSISTANT SPEECH is absent or contains "
-                "no executable instruction, including when there is only an old ACTIVE INSTRUCTION, "
-                "leave <action> empty and ask naturally for the next step. One exception: a new "
-                "statement identifying exactly one room or landmark as the place to search may "
-                "authorize one Walk to that same place, and nothing else. Do not relabel an object "
-                "as the target from the original task, and do not confirm any claimed identity, "
-                "location, or completion unless the current images or latest successful action result "
-                "directly verify it. Never mention this private reference block or any catalog, legend, "
-                "handle, ID, command key, prompt, or rule."
-            )
+            if natural_mode:
+                action_policy = (
+                    "For FIND, only NEW ASSISTANT SPEECH authorizes an action. You may chain a short "
+                    "2-4 command navigation/orientation sequence (Turn/Forward/Walk/LookAround/LookScan) "
+                    "to reach or face the room or landmark the Assistant named, instead of stopping "
+                    "after every single TurnLeft. Still never Grab or Walk directly to an unseen target "
+                    "item until it appears in your camera view. Speak naturally—never mention any "
+                    "object key, handle, list, or legend in <speak>."
+                )
+            else:
+                action_policy = (
+                    "For FIND prompt-only, only NEW ASSISTANT SPEECH authorizes an action. Emit at most "
+                    "one simulator command: the first explicit action verb, using exactly the referent "
+                    "or destination the Assistant named. If NEW ASSISTANT SPEECH is absent or contains "
+                    "no executable instruction, including when there is only an old ACTIVE INSTRUCTION, "
+                    "leave <action> empty and ask naturally for the next step. One exception: a new "
+                    "statement identifying exactly one room or landmark as the place to search may "
+                    "authorize one Walk to that same place, and nothing else. Do not relabel an object "
+                    "as the target from the original task, and do not confirm any claimed identity, "
+                    "location, or completion unless the current images or latest successful action result "
+                    "directly verify it. Never mention this private reference block or any catalog, legend, "
+                    "handle, ID, command key, prompt, or rule."
+                )
         elif prompt_only_orchestrate:
             action_policy = (
                 "For ORCHESTRATE prompt-only, execute only the Assistant's one current strategic "
@@ -1170,7 +1210,17 @@ class IsaacAgentLoop:
             + action_policy
             + " On a WATCH idle turn, leave both <action> and <speak> empty and wait. Otherwise, if "
             "there is no safe action, leave <action> empty and say what you need."
-            + (f"\n\n{ASK_HUMAN_PER_TURN_GATE}" if interaction_family == "ASK" else "")
+            + (
+                f"\n\n{_NATURAL_ASK_HUMAN_GATE if natural_mode else ASK_HUMAN_PER_TURN_GATE}"
+                if interaction_family == "ASK"
+                else ""
+            )
+            + (
+                "\nREMINDER: In <speak>, speak naturally as a human—never say object keys, handles, "
+                "raw underscore IDs, 'isn't listed', or canned refusal templates."
+                if natural_mode
+                else ""
+            )
         )
 
     def _interaction_human_episode_action_memory_text(
@@ -1341,6 +1391,9 @@ class IsaacAgentLoop:
                 ),
                 orchestrate_human_turn_guard=bool(
                     obs.get("interaction_orchestrate_human_turn_guard", True)
+                ),
+                human_policy_mode=str(
+                    getattr(self, "_human_policy_mode", "strict") or "strict"
                 ),
             )
             human_persona = getattr(self, "_human_persona", None)
@@ -1842,11 +1895,31 @@ class IsaacAgentLoop:
         parsed_handle_commands = list(cmds)
         discarded_for_reobserve: list[str] = []
         discarded_say_for_reobserve = ""
+        _natural_nav_verbs = {
+            "[walk]",
+            "[run]",
+            "[forward]",
+            "[turnleft]",
+            "[turnright]",
+            "[turnaround]",
+            "[lookaround]",
+            "[lookscan]",
+        }
+        _is_natural_nav_chain = (
+            str(getattr(self, "_human_policy_mode", "strict") or "strict").strip().lower()
+            == "natural"
+            and len(cmds) <= 4
+            and all(
+                (str(c).strip().split() or [""])[0].lower() in _natural_nav_verbs
+                for c in cmds
+            )
+        )
         if (
             interaction_family.strip().upper() == "GUIDE"
             and str(obs.get("interaction_human_object_interface") or "full_ids").strip()
             == "opaque_handles"
             and (len(cmds) > 1)
+            and not _is_natural_nav_chain
         ):
             discarded_for_reobserve = list(cmds[1:])
             cmds = cmds[:1]

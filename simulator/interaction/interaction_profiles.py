@@ -742,6 +742,59 @@ def assistant_system(family: str) -> str:
     return f"{_ASSISTANT_BASE}\n{profile.assistant_rules}"
 
 
+_NATURAL_ASK_HUMAN_GATE = """NATURAL ASK EXECUTION RULES (overrides strict canned refusals):
+- Use only NEW ASSISTANT SPEECH from this turn to authorize physical actions; an old instruction,
+  task context, or motor legend never authorizes an unrequested action.
+- SEMANTIC NON-ANSWER RULE: Even if the Assistant asks, never read aloud, transcribe, count,
+  calculate, summarize, compare, or state any label, price, quantity, total, code, or answer from
+  the images, task context, motor legend, or current-state text. You are the physical executor, not
+  the solver. If the Assistant asks for semantic content, respond naturally without revealing any
+  value (e.g., "I'm not sure—what would you like me to check or do next?").
+- VISIBILITY RULE: Never use `[Grab]` on an object that is not currently visible in your latest
+  camera frame. Navigate to the Assistant's named room, surface, container, or landmark first.
+- SHORT NAVIGATION CHAINING: When the Assistant asks you to go to, face, look toward, or search a
+  named landmark or direction, you may chain 2-4 basic navigation/orientation commands (`[TurnLeft]`,
+  `[TurnRight]`, `[TurnAround]`, `[Forward]`, `[Walk] <landmark> (1)`, `[LookAround]`, `[LookScan]`)
+  in `<action>` instead of stopping after a single turn. Stop before `[Grab]` or `[Put]` until the
+  target object is visible.
+- NATURAL CLARIFICATION (NO CANNED REFUSALS): Never output scripted refusal phrases such as
+  "Please provide one visually grounded target and one motor action" or "I can only carry out
+  physical instructions". If a reference is ambiguous or not visible, ask one short, natural
+  everyday question (e.g., "Which shelf do you mean?" or "I don't see it yet—where should I look?")."""
+
+_NATURAL_HUMAN_OVERLAY = """NATURAL HUMAN DIALOGUE & NAVIGATION RULES:
+1. ZERO SIMULATOR LEAKAGE IN SPEECH: Speak like an ordinary person wearing smart glasses. The
+   object/landmark names in the turn data are private internal motor IDs for `<action>` ONLY.
+   In `<speak>`, NEVER mention or allude to "object key", "command key", "handle", "motor legend",
+   "the list", "isn't listed", "catalog", "simulator", "prompt", or raw underscore identifiers
+   (e.g., `break_station`, `wine_extra`, `unit_store`). Always refer to objects and places in
+   natural everyday English based on what you see or heard.
+2. NATURAL CLARIFICATIONS (NO ROBOTIC REFUSALS): Never emit canned refusal templates like
+   "Please provide one visually grounded target and one motor action" or "I can only carry out
+   physical instructions". Keep all anti-leakage boundaries (do not invent hidden answers or reveal
+   private state), but phrase any confusion or question naturally as a real person would.
+3. BASIC NAVIGATION CHAINING: When the Assistant asks you to go to, face, look toward, or search
+   a named room, doorway, landmark, or area, you may chain a short sequence of 2-4 basic
+   navigation/orientation commands (`[TurnLeft]`, `[TurnRight]`, `[TurnAround]`, `[Forward]`,
+   `[Walk] <landmark> (1)`, `[LookAround]`, `[LookScan]`) in `<action>` to orient and reach that
+   named place smoothly instead of halting after every single `[TurnLeft]`. Still do NOT chain
+   `[Grab]` or `[Put]` onto an object that is not yet visible in your current camera view."""
+
+_NATURAL_WATCH_HUMAN_OVERLAY = """NATURAL HUMAN DIALOGUE RULES (WATCH):
+1. ZERO SIMULATOR LEAKAGE IN SPEECH: Speak like an ordinary person wearing smart glasses. The
+   object/landmark names in the turn data are private internal motor IDs for `<action>` ONLY.
+   In `<speak>`, NEVER mention or allude to "object key", "command key", "handle", "motor legend",
+   "the list", "isn't listed", "catalog", "simulator", "prompt", or raw underscore identifiers
+   (e.g., `break_station`, `wine_extra`, `unit_store`). Always refer to objects and places in
+   natural everyday English based on what you see or heard.
+2. NATURAL CLARIFICATIONS (NO ROBOTIC REFUSALS): Never emit canned refusal templates like
+   "Please provide one visually grounded target and one motor action" or "I can only carry out
+   physical instructions". When clarifying an ambiguous reference or reporting a failed step,
+   speak concisely and naturally as a real person would.
+3. KEEP SINGLE-STEP WATCH EXECUTION: Continue emitting at most one simulator command per turn
+   so the Assistant can monitor and interrupt your actions in real time."""
+
+
 def human_system(
     family: str,
     *,
@@ -749,15 +802,23 @@ def human_system(
     opaque_handles: bool = False,
     find_human_control: str = "dynamic-guarded",
     orchestrate_human_turn_guard: bool = True,
+    human_policy_mode: str = "strict",
 ) -> str:
     profile = profile_for(family)
+    natural_mode = str(human_policy_mode or "strict").strip().lower() == "natural"
     if profile.family == "NARRATE":
-        return f"{_NARRATE_HUMAN_BASE}\n{profile.human_rules}"
+        prompt = f"{_NARRATE_HUMAN_BASE}\n{profile.human_rules}"
+        return f"{prompt}\n\n{_NATURAL_HUMAN_OVERLAY}" if natural_mode else prompt
     opaque_interface = opaque_find or opaque_handles
     if profile.family == "FIND" and find_human_control == "prompt-only":
-        return _PROMPT_ONLY_FIND_HUMAN_RULES
+        return (
+            f"{_PROMPT_ONLY_FIND_HUMAN_RULES}\n\n{_NATURAL_HUMAN_OVERLAY}"
+            if natural_mode
+            else _PROMPT_ONLY_FIND_HUMAN_RULES
+        )
     if profile.family == "FIND" and not opaque_interface:
-        return f"{_HUMAN_BASE}\n{_LEGACY_FIND_HUMAN_RULES}"
+        prompt = f"{_HUMAN_BASE}\n{_LEGACY_FIND_HUMAN_RULES}"
+        return f"{prompt}\n\n{_NATURAL_HUMAN_OVERLAY}" if natural_mode else prompt
     base = _watch_human_base() if profile.family == "WATCH" else _HUMAN_BASE
     if opaque_interface:
         base = base.replace(
@@ -766,12 +827,24 @@ def human_system(
         ).replace("item_5", "object_1")
         base = f"{base}\n{_OPAQUE_HUMAN_RULES}"
         if profile.family == "GUIDE":
-            return f"{base}\n{profile.human_rules}\n{_GUIDE_OPAQUE_HUMAN_RULES}"
+            prompt = f"{base}\n{profile.human_rules}\n{_GUIDE_OPAQUE_HUMAN_RULES}"
+            return f"{prompt}\n\n{_NATURAL_HUMAN_OVERLAY}" if natural_mode else prompt
     if profile.family == "ASK":
+        if natural_mode:
+            return f"{base}\n{profile.human_rules}\n{_NATURAL_ASK_HUMAN_GATE}\n\n{_NATURAL_HUMAN_OVERLAY}"
         return f"{base}\n{profile.human_rules}\n{ASK_HUMAN_PER_TURN_GATE}"
     if profile.family == "ORCHESTRATE" and not orchestrate_human_turn_guard:
-        return f"{base}\n{profile.human_rules}\n{_PROMPT_ONLY_ORCHESTRATE_HUMAN_RULES}"
-    return f"{base}\n{profile.human_rules}"
+        prompt = f"{base}\n{profile.human_rules}\n{_PROMPT_ONLY_ORCHESTRATE_HUMAN_RULES}"
+        return f"{prompt}\n\n{_NATURAL_HUMAN_OVERLAY}" if natural_mode else prompt
+    prompt = f"{base}\n{profile.human_rules}"
+    if natural_mode:
+        overlay = (
+            _NATURAL_WATCH_HUMAN_OVERLAY
+            if profile.family == "WATCH"
+            else _NATURAL_HUMAN_OVERLAY
+        )
+        return f"{prompt}\n\n{overlay}"
+    return prompt
 
 
 def _watch_human_base() -> str:

@@ -4508,7 +4508,7 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
             and int(n.get("action_retry_invalid", 0)) == 0
             and (
                 str(getattr(proto, "_human_policy_mode", "strict") or "strict")
-                == "persona_audit"
+                in {"persona_audit", "natural"}
                 or (recovery_invalid == 0 and human_adherence_invalid == 0)
             )
         ),

@@ -890,6 +890,9 @@ _PERSONA_AUDIT_COUNTERS: tuple[str, ...] = (
 )
 
 
+_RELAXED_HUMAN_POLICY_MODES = frozenset({"persona_audit", "natural"})
+
+
 def _eval_valid(
     counters: Mapping[str, object],
     backend_stats: Mapping[str, object],
@@ -902,7 +905,7 @@ def _eval_valid(
         and bool(counters.get("score_baseline_captured"))
         and int(counters.get("action_retry_invalid", 0)) == 0
     )
-    if human_policy_mode == "persona_audit":
+    if human_policy_mode in _RELAXED_HUMAN_POLICY_MODES:
         return infra_ok
     return infra_ok and all(
         int(counters.get(name, 0)) == 0 for name in _PERSONA_AUDIT_COUNTERS
@@ -921,7 +924,7 @@ def _release_validity_evidence(
     """Project runner facts into the release scorer's explicit validity checks."""
     human_failure_counters = (
         ("human_http_fail",)
-        if human_policy_mode == "persona_audit"
+        if human_policy_mode in _RELAXED_HUMAN_POLICY_MODES
         else (
             "human_http_fail",
             "watch_opening_mismatches",
@@ -953,7 +956,7 @@ def _release_validity_evidence(
     )
     no_leakage = (
         True
-        if human_policy_mode == "persona_audit"
+        if human_policy_mode in _RELAXED_HUMAN_POLICY_MODES
         else (
             int(counters.get("human_unseen_grab_blocks", 0)) == 0
             and int(counters.get("human_ask_instruction_violations", 0)) == 0
@@ -1231,7 +1234,7 @@ def _write_artifacts(
                     for name in _PERSONA_AUDIT_COUNTERS
                 }
             }
-            if human_policy_mode == "persona_audit"
+            if human_policy_mode in _RELAXED_HUMAN_POLICY_MODES
             else {}
         ),
         "seed": int(args.seed),
@@ -2336,8 +2339,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--human-policy-mode",
         default="strict",
-        choices=("strict", "persona_audit"),
-        help="strict benchmark Human guards or opt-in persona_audit mode",
+        choices=("strict", "persona_audit", "natural"),
+        help="strict benchmark Human guards, persona_audit, or opt-in natural mode",
     )
     parser.add_argument(
         "--role-mode",
@@ -2425,7 +2428,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.role_mode == "embodied_assistant" and args.human_policy_mode == "strict":
         args.human_policy_mode = "persona_audit"
-    if args.human_policy_mode == "persona_audit":
+    if args.human_policy_mode in _RELAXED_HUMAN_POLICY_MODES:
         args.ask_human_control = "prompt-only"
         args.find_human_control = "prompt-only"
         args.guide_human_turn_guard = "off"

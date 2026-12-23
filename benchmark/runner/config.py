@@ -1006,9 +1006,9 @@ def _validate_runtime_types(config: BenchmarkConfig) -> None:
             raise ConfigError(
                 f"human_persona must be one of {sorted(PERSONAS)} (got {config.human_persona!r})"
             )
-    if config.human_policy_mode not in {"strict", "persona_audit"}:
+    if config.human_policy_mode not in {"strict", "persona_audit", "natural"}:
         raise ConfigError(
-            "human_policy_mode must be 'strict' or 'persona_audit'"
+            "human_policy_mode must be 'strict', 'persona_audit', or 'natural'"
         )
     if config.role_mode not in {"wearable_assistant", "embodied_assistant"}:
         raise ConfigError(
