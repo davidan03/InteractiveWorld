@@ -2326,6 +2326,18 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="allow human speech to interrupt in-flight assistant thinking or TTS playback",
     )
     parser.add_argument(
+        "--speech-onset-pause",
+        action="store_true",
+        default=False,
+        help="cooperative human pauses to listen once assistant speech playback starts (played_fraction > 0)",
+    )
+    parser.add_argument(
+        "--duplex-aware-assistant",
+        action="store_true",
+        default=False,
+        help="enable concise spoken full-duplex rules and live clock telemetry for the Assistant",
+    )
+    parser.add_argument(
         "--action-chunk-s",
         type=float,
         default=0.0,

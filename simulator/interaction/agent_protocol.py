@@ -530,6 +530,24 @@ class IsaacAgentLoop:
                 else "The person says"
             )
             content.append({"type": "text", "text": f'{prefix}: "{heard}"'})
+        duplex_aware = bool(getattr(self, "_duplex_aware_assistant", False))
+        sim_clock = getattr(self, "_sim_clock", None)
+        if duplex_aware and sim_clock is not None and sim_clock.enabled:
+            clock_parts = [f"t={sim_clock.sim_time_s:.1f}s"]
+            if sim_clock.deliveries:
+                last_d = sim_clock.deliveries[-1]
+                last_sp = float(last_d.get("speech_duration_s", 0.0) or 0.0)
+                last_act = int(last_d.get("actions_elapsed_while_inflight", 0) or 0)
+                if last_sp > 0.0 or last_act > 0:
+                    clock_parts.append(
+                        f"last reply: {last_sp:.1f}s speech, {last_act} action(s) elapsed while speaking"
+                    )
+            content.append(
+                {
+                    "type": "text",
+                    "text": f"[Live duplex clock: {'; '.join(clock_parts)}]",
+                }
+            )
         content.append({"type": "text", "text": "Latest segment."})
         task = self._humanize_task(obs.get("task", ""))
         # NO checklist, NO object names, NO ids. The assistant must read the specifics off the video;
@@ -541,7 +559,9 @@ class IsaacAgentLoop:
         # append-only trajectory, so the dialogue history needs no re-sending.
         if first:
             system = (
-                interaction_assistant_system(interaction_family)
+                interaction_assistant_system(
+                    interaction_family, duplex_aware=duplex_aware
+                )
                 if interaction_family
                 else assistant_system(assistant_goal(task, obs.get("goal") or []))
             )

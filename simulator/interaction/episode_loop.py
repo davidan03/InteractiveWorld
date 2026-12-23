@@ -2756,6 +2756,7 @@ def run_episode(  # noqa: C901
     human_persona = resolve_persona(getattr(args, "human_persona", ""))
     proto._human_persona = human_persona
     proto._human_policy_mode = str(getattr(args, "human_policy_mode", "strict") or "strict")
+    proto._duplex_aware_assistant = bool(getattr(args, "duplex_aware_assistant", False))
     audio_cfg = AudioConfig.from_namespace(args)
     if (
         human_persona is not None
@@ -3359,6 +3360,43 @@ def run_episode(  # noqa: C901
                 proto._last_human_say = ""
         if (
             sim_clock.enabled
+            and sim_clock.config.speech_onset_pause
+            and sim_clock.has_in_flight
+            and active_walk_cmd is None
+            and not resuming_walk
+            and sim_clock.in_flight is not None
+            and sim_clock.in_flight.played_fraction(sim_clock.sim_time_s) > 0.0
+            and str(sim_clock.in_flight.a_out.get("mode") or "silence") != "silence"
+            and bool(sim_clock.in_flight.a_out.get("say"))
+        ):
+            wait_s = sim_clock.advance_for_idle_wait()
+            if not popped_ready_silence:
+                recovery_budget.semantic_ticks = max(
+                    0, recovery_budget.semantic_ticks - 1
+                )
+            proto._n["semantic_ticks"] = recovery_budget.semantic_ticks
+            proto._n["speech_onset_pauses"] = (
+                proto._n.get("speech_onset_pauses", 0) + 1
+            )
+            proto._n["latency_idle_wait_ticks"] = (
+                proto._n.get("latency_idle_wait_ticks", 0) + 1
+            )
+            dlog.marker(
+                "speech_onset_pause",
+                text=f"{wait_s:.2f}s",
+                ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+            )
+            if sim_clock.budget_exceeded():
+                proto._stop_reason = "max_sim_time"
+                dlog.marker(
+                    "max_sim_time",
+                    text=f"tick={tick}",
+                    ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                )
+                break
+            continue
+        if (
+            sim_clock.enabled
             and sim_clock.has_in_flight
             and assistant_in_flight_wait
             and awaiting_reply_after_question
@@ -3638,11 +3676,17 @@ def run_episode(  # noqa: C901
         if not cmd:
             if current_turn_human_say or human_spoke_this_turn:
                 awaiting_reply_after_question = True
+            _same_tick_thinking_idle = (
+                sim_clock.in_flight is not None
+                and sim_clock.in_flight.dispatched_at_tick == tick
+                and sim_clock.in_flight.played_fraction(sim_clock.sim_time_s) <= 0.0
+            )
             if (
                 sim_clock.enabled
                 and sim_clock.config.barge_in
                 and sim_clock.has_in_flight
                 and current_turn_human_say
+                and not _same_tick_thinking_idle
             ):
                 if _apply_barge_in(
                     tick,

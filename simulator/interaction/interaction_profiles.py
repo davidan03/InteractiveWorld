@@ -737,9 +737,24 @@ def profile_for(family: str) -> InteractionProfile:
         ) from exc
 
 
-def assistant_system(family: str) -> str:
+_DUPLEX_AWARE_ASSISTANT_RULES = """REAL-TIME FULL-DUPLEX SPOKEN DELIVERY RULES:
+- Your spoken replies are played aloud in real time (~2.5 words/sec) while the person keeps moving.
+- Keep every spoken utterance ultra-concise (ideally 5-15 words) so it finishes in ~2-4 seconds
+  instead of arriving stale after 8-12 seconds.
+- Front-load urgent corrections in the first 2-4 words (e.g., "Stop! Don't put the towel there—drop
+  it in the sink.").
+- Name objects and places with concrete visual anchors (e.g., "the green sponge", "the stainless
+  counter"), never latency-fragile pronouns like "what you're holding" or "that one".
+- Do not narrate, over-explain, or repeat already-known facts. If no new actionable guidance is
+  needed right now, output `$silent$`."""
+
+
+def assistant_system(family: str, *, duplex_aware: bool = False) -> str:
     profile = profile_for(family)
-    return f"{_ASSISTANT_BASE}\n{profile.assistant_rules}"
+    base = f"{_ASSISTANT_BASE}\n{profile.assistant_rules}"
+    if duplex_aware:
+        return f"{base}\n\n{_DUPLEX_AWARE_ASSISTANT_RULES}"
+    return base
 
 
 _NATURAL_ASK_HUMAN_GATE = """NATURAL ASK EXECUTION RULES (overrides strict canned refusals):
@@ -773,12 +788,17 @@ _NATURAL_HUMAN_OVERLAY = """NATURAL HUMAN DIALOGUE & NAVIGATION RULES:
    "Please provide one visually grounded target and one motor action" or "I can only carry out
    physical instructions". Keep all anti-leakage boundaries (do not invent hidden answers or reveal
    private state), but phrase any confusion or question naturally as a real person would.
-3. BASIC NAVIGATION CHAINING: When the Assistant asks you to go to, face, look toward, or search
-   a named room, doorway, landmark, or area, you may chain a short sequence of 2-4 basic
-   navigation/orientation commands (`[TurnLeft]`, `[TurnRight]`, `[TurnAround]`, `[Forward]`,
-   `[Walk] <landmark> (1)`, `[LookAround]`, `[LookScan]`) in `<action>` to orient and reach that
-   named place smoothly instead of halting after every single `[TurnLeft]`. Still do NOT chain
-   `[Grab]` or `[Put]` onto an object that is not yet visible in your current camera view."""
+3. BASIC NAVIGATION CHAINING & DIRECT LANDMARK WALKING:
+   - Whenever the Assistant tells you to go to, head to, or look at a room, piece of furniture, or
+     landmark that uniquely maps to a listed handle/ID (e.g., bedroom cabinet, coffee table,
+     reception desk), emit `[Walk] <landmark> (1)` directly instead of stepping blindly with
+     `[TurnLeft]`/`[Forward]`.
+   - When orienting locally or when no single landmark handle matches, you may chain a short
+     sequence of 2-4 basic navigation/orientation commands (`[TurnLeft]`, `[TurnRight]`,
+     `[TurnAround]`, `[Forward]`, `[Walk] <landmark> (1)`, `[LookAround]`, `[LookScan]`) in
+     `<action>` instead of halting after every single `[TurnLeft]`.
+   - Still do NOT chain `[Grab]` or `[Put]` onto an object that is not yet visible in your current
+     camera view."""
 
 _NATURAL_WATCH_HUMAN_OVERLAY = """NATURAL HUMAN DIALOGUE RULES (WATCH):
 1. ZERO SIMULATOR LEAKAGE IN SPEECH: Speak like an ordinary person wearing smart glasses. The
@@ -795,6 +815,39 @@ _NATURAL_WATCH_HUMAN_OVERLAY = """NATURAL HUMAN DIALOGUE RULES (WATCH):
    so the Assistant can monitor and interrupt your actions in real time."""
 
 
+def _relax_single_cmd_for_natural(text: str) -> str:
+    replacements = (
+        (
+            "Emit at most one simulator command in each ASK response.",
+            "In ASK, you may chain 2-4 basic navigation/orientation commands toward a named landmark, or emit one manipulation command.",
+        ),
+        (
+            "Emit at most one simulator command in each response.",
+            "You may chain 2-4 basic navigation/orientation commands toward a named landmark, or emit one manipulation command.",
+        ),
+        (
+            "Never output more than one command.",
+            "You may chain 2-4 basic navigation/orientation commands toward a named landmark, but never chain an unseen Grab.",
+        ),
+        (
+            "Emit at most one action line per response and handle at most one primary object.",
+            "You may chain 2-4 basic navigation/orientation commands toward a named landmark, or emit one manipulation action for one primary object.",
+        ),
+        (
+            "<action>Either one simulator command in the supplied grammar, or empty.</action>",
+            "<action>One manipulation command, a short 2-4 command navigation sequence, or empty.</action>",
+        ),
+        (
+            "<action>Zero or one action line.</action>",
+            "<action>One manipulation line, a short 2-4 line navigation sequence, or empty.</action>",
+        ),
+    )
+    out = text
+    for old, new in replacements:
+        out = out.replace(old, new)
+    return out
+
+
 def human_system(
     family: str,
     *,
@@ -808,17 +861,25 @@ def human_system(
     natural_mode = str(human_policy_mode or "strict").strip().lower() == "natural"
     if profile.family == "NARRATE":
         prompt = f"{_NARRATE_HUMAN_BASE}\n{profile.human_rules}"
-        return f"{prompt}\n\n{_NATURAL_HUMAN_OVERLAY}" if natural_mode else prompt
+        return (
+            f"{_relax_single_cmd_for_natural(prompt)}\n\n{_NATURAL_HUMAN_OVERLAY}"
+            if natural_mode
+            else prompt
+        )
     opaque_interface = opaque_find or opaque_handles
     if profile.family == "FIND" and find_human_control == "prompt-only":
         return (
-            f"{_PROMPT_ONLY_FIND_HUMAN_RULES}\n\n{_NATURAL_HUMAN_OVERLAY}"
+            f"{_relax_single_cmd_for_natural(_PROMPT_ONLY_FIND_HUMAN_RULES)}\n\n{_NATURAL_HUMAN_OVERLAY}"
             if natural_mode
             else _PROMPT_ONLY_FIND_HUMAN_RULES
         )
     if profile.family == "FIND" and not opaque_interface:
         prompt = f"{_HUMAN_BASE}\n{_LEGACY_FIND_HUMAN_RULES}"
-        return f"{prompt}\n\n{_NATURAL_HUMAN_OVERLAY}" if natural_mode else prompt
+        return (
+            f"{_relax_single_cmd_for_natural(prompt)}\n\n{_NATURAL_HUMAN_OVERLAY}"
+            if natural_mode
+            else prompt
+        )
     base = _watch_human_base() if profile.family == "WATCH" else _HUMAN_BASE
     if opaque_interface:
         base = base.replace(
@@ -828,10 +889,17 @@ def human_system(
         base = f"{base}\n{_OPAQUE_HUMAN_RULES}"
         if profile.family == "GUIDE":
             prompt = f"{base}\n{profile.human_rules}\n{_GUIDE_OPAQUE_HUMAN_RULES}"
-            return f"{prompt}\n\n{_NATURAL_HUMAN_OVERLAY}" if natural_mode else prompt
+            return (
+                f"{_relax_single_cmd_for_natural(prompt)}\n\n{_NATURAL_HUMAN_OVERLAY}"
+                if natural_mode
+                else prompt
+            )
     if profile.family == "ASK":
         if natural_mode:
-            return f"{base}\n{profile.human_rules}\n{_NATURAL_ASK_HUMAN_GATE}\n\n{_NATURAL_HUMAN_OVERLAY}"
+            return (
+                f"{base}\n{_relax_single_cmd_for_natural(profile.human_rules)}\n"
+                f"{_NATURAL_ASK_HUMAN_GATE}\n\n{_NATURAL_HUMAN_OVERLAY}"
+            )
         return f"{base}\n{profile.human_rules}\n{ASK_HUMAN_PER_TURN_GATE}"
     if profile.family == "ORCHESTRATE" and not orchestrate_human_turn_guard:
         prompt = f"{base}\n{profile.human_rules}\n{_PROMPT_ONLY_ORCHESTRATE_HUMAN_RULES}"

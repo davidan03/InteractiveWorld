@@ -71,6 +71,7 @@ class LatencyConfig:
     min_action_duration_s: float = DEFAULT_MIN_ACTION_DURATION_S
     max_sim_time_s: float = 0.0
     barge_in: bool = False
+    speech_onset_pause: bool = False
     action_chunk_s: float = 0.0
     role_mode: str = "wearable_assistant"
     supervisor_view: str = "tpv"
@@ -153,6 +154,7 @@ class LatencyConfig:
             ),
             max_sim_time_s=float(getattr(args, "max_sim_time_s", 0.0) or 0.0),
             barge_in=bool(getattr(args, "barge_in", False)),
+            speech_onset_pause=bool(getattr(args, "speech_onset_pause", False)),
             action_chunk_s=float(getattr(args, "action_chunk_s", 0.0) or 0.0),
             role_mode=str(
                 getattr(args, "role_mode", "wearable_assistant") or "wearable_assistant"

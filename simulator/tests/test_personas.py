@@ -953,6 +953,63 @@ class HumanGuardAndMetricTests(unittest.TestCase):
             self.assertIn("KeyLeak", md)
             self.assertIn("Refusals", md)
 
+    def test_stage2_duplex_aware_speech_onset_and_natural_nav_relaxation(self) -> None:
+        from benchmark.evaluation import run_taskpack
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+        from simulator.interaction.interaction_profiles import assistant_system, human_system
+        from simulator.interaction.latency import LatencyConfig, SimulationClock
+
+        # CLI flags parse cleanly
+        args = run_taskpack._parse_args(
+            [
+                "--task-id",
+                "WATCH-108002",
+                "--assistant",
+                "oracle-verbal",
+                "--latency-mode",
+                "measured",
+                "--duplex-aware-assistant",
+                "--speech-onset-pause",
+            ]
+        )
+        self.assertTrue(args.duplex_aware_assistant)
+        self.assertTrue(args.speech_onset_pause)
+        lcfg = LatencyConfig.from_namespace(args)
+        self.assertTrue(lcfg.speech_onset_pause)
+
+        # Duplex-aware assistant prompt + live clock telemetry
+        sys_default = assistant_system("WATCH")
+        sys_duplex = assistant_system("WATCH", duplex_aware=True)
+        self.assertNotIn("REAL-TIME FULL-DUPLEX SPOKEN DELIVERY RULES", sys_default)
+        self.assertIn("REAL-TIME FULL-DUPLEX SPOKEN DELIVERY RULES", sys_duplex)
+
+        proto = object.__new__(IsaacAgentLoop)
+        proto._duplex_aware_assistant = True
+        proto._human_persona = None
+        proto._sim_clock = SimulationClock(LatencyConfig(mode="fixed", fixed_delay_s=1.0))
+        proto._sim_clock.sim_time_s = 12.5
+        proto._sim_clock.deliveries.append(
+            {"speech_duration_s": 3.4, "actions_elapsed_while_inflight": 2}
+        )
+        msgs = proto._assistant_messages(
+            {"interaction_family": "WATCH", "task": "WATCH-108002"},
+            True,
+            frames=[],
+            heard="Where should I put it?",
+        )
+        self.assertIn("REAL-TIME FULL-DUPLEX SPOKEN DELIVERY RULES", msgs[0]["content"])
+        user_texts = [c["text"] for c in msgs[1]["content"] if c.get("type") == "text"]
+        self.assertTrue(any("Live duplex clock: t=12.5s" in t for t in user_texts))
+
+        # natural mode relaxes conflicting single-command caps in FIND, ASK, NARRATE
+        find_nat = human_system("FIND", find_human_control="prompt-only", human_policy_mode="natural")
+        self.assertNotIn("Never output more than one command.", find_nat)
+        self.assertIn("DIRECT LANDMARK WALKING", find_nat)
+        ask_nat = human_system("ASK", human_policy_mode="natural")
+        self.assertNotIn("Emit at most one simulator command in each ASK response.", ask_nat)
+        narr_nat = human_system("NARRATE", human_policy_mode="natural")
+        self.assertNotIn("Emit at most one action line per response", narr_nat)
+
 
 if __name__ == "__main__":
     unittest.main()
