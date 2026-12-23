@@ -1489,8 +1489,9 @@ class _OpenAIRealtimeSession:
                 "output": audio_out_cfg,
             }
             session_cfg["tools"] = list(self._CONTROL_TOOLS)
-        reasoning_effort = os.environ.get(
-            "INTERACTIVEWORLD_OPENAI_REASONING_EFFORT", ""
+        reasoning_effort = (
+            os.environ.get("INTERACTIVEWORLD_OPENAI_REALTIME_REASONING_EFFORT", "")
+            or os.environ.get("INTERACTIVEWORLD_OPENAI_REASONING_EFFORT", "")
         ).strip().lower()
         if reasoning_effort in ("none", "minimal", "low", "medium", "high", "xhigh"):
             session_cfg["reasoning"] = {"effort": reasoning_effort}
