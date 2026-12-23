@@ -831,6 +831,47 @@ class AudioChannel:
         self.records.append(record)
         return utt
 
+    def process_native_audio(
+        self,
+        text: str,
+        *,
+        pcm_bytes: bytes,
+        sample_rate: int = 24000,
+        speaker: str = "assistant",
+        tick: int,
+    ) -> AudioUtterance | None:
+        """Record native model-generated PCM16 audio without running TTS or ASR."""
+        if not self.enabled or not pcm_bytes:
+            return None
+        sr = int(sample_rate) if int(sample_rate) > 0 else 24000
+        duration_s = round(len(pcm_bytes) / (2.0 * float(sr)), 4)
+        utt = AudioUtterance(
+            speaker=speaker,
+            text=str(text or ""),
+            sample_rate=sr,
+            duration_s=duration_s,
+            pcm_bytes=bytes(pcm_bytes),
+            metadata={"tts_mode": "native_realtime"},
+        )
+        wav_path_str = ""
+        if self._save_dir is not None:
+            key = (int(tick), speaker)
+            n = self._written_counts.get(key, 0) + 1
+            self._written_counts[key] = n
+            filename = (
+                f"tick{int(tick):04d}_{speaker}.wav"
+                if n == 1
+                else f"tick{int(tick):04d}_{speaker}_{n}.wav"
+            )
+            out_file = self._save_dir / filename
+            utt.write_wav(out_file)
+            wav_path_str = str(out_file)
+        record = {"tick": int(tick), **utt.summary_dict()}
+        if wav_path_str:
+            record["wav_path"] = wav_path_str
+        self.records.append(record)
+        return utt
+
     def note_barge_in_truncation(
         self,
         *,

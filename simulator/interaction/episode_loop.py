@@ -2771,6 +2771,8 @@ def run_episode(  # noqa: C901
     proto._audio_channel = audio_channel
     proto._last_assistant_audio = None
     proto._last_human_audio = None
+    if getattr(backend, "name", "") == "openai-realtime" and audio_channel.enabled:
+        setattr(backend, "native_audio_out", True)
 
     max_loop_ticks = (
         proto.max_ticks
@@ -2803,6 +2805,15 @@ def run_episode(  # noqa: C901
                 speaker="assistant",
                 played_fraction=float(barge_rec.get("played_fraction", 0.0)),
             )
+        notify_barge_fn = getattr(backend, "notify_barge_in", None)
+        if notify_barge_fn is not None:
+            orig_dur_s = float(barge_rec.get("speech_duration_s", 0.0) or 0.0)
+            if orig_dur_s <= 0.0 and proto._last_assistant_audio is not None:
+                orig_dur_s = float(getattr(proto._last_assistant_audio, "duration_s", 0.0) or 0.0)
+            played_ms = int(
+                round(orig_dur_s * float(barge_rec.get("played_fraction", 0.0)) * 1000.0)
+            )
+            notify_barge_fn(played_ms)
         dlog.marker(
             "assistant_barge_in",
             text=f"phase={barge_rec['phase']}, played={barge_rec['played_fraction']:.2f}",
@@ -3112,11 +3123,25 @@ def run_episode(  # noqa: C901
                 and a_out.get("mode") != "silence"
                 and a_out.get("say")
             ):
-                audio_utt = audio_channel.process_utterance(
-                    str(a_out.get("say") or ""),
-                    speaker="assistant",
-                    tick=tick,
-                )
+                native_audio_fn = getattr(backend, "last_native_audio", None)
+                native_audio = native_audio_fn() if native_audio_fn is not None else None
+                if (
+                    isinstance(native_audio, Mapping)
+                    and native_audio.get("pcm_bytes")
+                ):
+                    audio_utt = audio_channel.process_native_audio(
+                        str(a_out.get("say") or ""),
+                        pcm_bytes=bytes(native_audio["pcm_bytes"]),
+                        sample_rate=int(native_audio.get("sample_rate") or 24000),
+                        speaker="assistant",
+                        tick=tick,
+                    )
+                else:
+                    audio_utt = audio_channel.process_utterance(
+                        str(a_out.get("say") or ""),
+                        speaker="assistant",
+                        tick=tick,
+                    )
                 if audio_utt is not None:
                     speech_dur_s = audio_utt.duration_s
                     proto._last_assistant_audio = audio_utt
@@ -4651,6 +4676,8 @@ def _run_embodied_assistant_episode(
     proto._audio_channel = audio_channel
     proto._last_assistant_audio = None
     proto._last_human_audio = None
+    if getattr(backend, "name", "") == "openai-realtime" and audio_channel.enabled:
+        setattr(backend, "native_audio_out", True)
 
     fpv_fb = EgoFrameBuffer(per_interval=proto.per_interval, max_frames=proto.max_frames)
     supervisor_fb = EgoFrameBuffer(

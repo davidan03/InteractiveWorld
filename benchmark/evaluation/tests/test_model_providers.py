@@ -809,3 +809,193 @@ class ModelProviderTest(unittest.TestCase):
         ]
         self.assertIn("input_text", content_types)
         self.assertIn("input_image", content_types)
+        client.close()
+
+    def test_openai_realtime_persistent_native_audio_and_barge_in_truncate(self) -> None:
+        try:
+            import asyncio
+            import base64
+            import threading
+            import websockets
+        except ImportError:
+            self.skipTest("websockets not installed in this Python")
+
+        from simulator.interaction.assistant_backend import ProviderAssistant
+        from simulator.interaction.audio import AudioChannel, AudioConfig
+
+        received: list[dict[str, object]] = []
+        ready = threading.Event()
+        port_box: list[int] = []
+        stop_box: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+        turn_count = {"n": 0}
+        # 1.0s of 24kHz 16-bit mono PCM silence (48000 bytes)
+        pcm_1s = b"\x00\x01" * 24000
+        pcm_b64 = base64.b64encode(pcm_1s).decode("ascii")
+
+        async def _handler(ws) -> None:
+            await ws.send(json.dumps({"type": "session.created", "session": {"id": "s2"}}))
+            async for raw in ws:
+                msg = json.loads(raw)
+                received.append(msg)
+                mtype = msg.get("type")
+                if mtype == "response.create":
+                    turn_count["n"] += 1
+                    if turn_count["n"] == 1:
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.output_item.added",
+                                    "item": {"id": "item_asst_1", "type": "message"},
+                                }
+                            )
+                        )
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.output_audio.delta",
+                                    "delta": pcm_b64,
+                                }
+                            )
+                        )
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.output_audio_transcript.delta",
+                                    "delta": "Put that wine bottle back.",
+                                }
+                            )
+                        )
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.done",
+                                    "response": {
+                                        "status": "completed",
+                                        "output": [{"id": "item_asst_1", "type": "message"}],
+                                        "usage": {
+                                            "input_tokens": 300,
+                                            "output_tokens": 40,
+                                        },
+                                    },
+                                }
+                            )
+                        )
+                    else:
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.output_item.added",
+                                    "item": {
+                                        "id": "item_fc_2",
+                                        "type": "function_call",
+                                        "name": "stay_silent",
+                                        "call_id": "call_2",
+                                    },
+                                }
+                            )
+                        )
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "response.done",
+                                    "response": {
+                                        "status": "completed",
+                                        "output": [
+                                            {
+                                                "id": "item_fc_2",
+                                                "type": "function_call",
+                                                "name": "stay_silent",
+                                                "call_id": "call_2",
+                                            }
+                                        ],
+                                    },
+                                }
+                            )
+                        )
+                elif mtype == "conversation.item.truncate":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.truncated",
+                                "item_id": msg.get("item_id"),
+                                "audio_end_ms": msg.get("audio_end_ms"),
+                            }
+                        )
+                    )
+
+        def _run_server() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            stop_ev = asyncio.Event()
+            stop_box.append((loop, stop_ev))
+
+            async def _main() -> None:
+                async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+                    port_box.append(server.sockets[0].getsockname()[1])
+                    ready.set()
+                    await stop_ev.wait()
+
+            loop.run_until_complete(_main())
+            loop.close()
+
+        thread = threading.Thread(target=_run_server, daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(timeout=5.0))
+        try:
+            asst = ProviderAssistant(
+                "openai-realtime",
+                model="gpt-realtime-2.1",
+                base_url=f"ws://127.0.0.1:{port_box[0]}/v1/realtime",
+            )
+            asst.native_audio_out = True
+            reply1 = asst.generate(
+                [
+                    {"role": "system", "content": "Watch the user."},
+                    {"role": "user", "content": "Turn 1 observation"},
+                ]
+            )
+            self.assertEqual("Put that wine bottle back.", reply1)
+            na = asst.last_native_audio()
+            self.assertIsNotNone(na)
+            assert na is not None
+            self.assertEqual(24000, na["sample_rate"])
+            self.assertAlmostEqual(1.0, na["duration_s"], places=2)
+            channel = AudioChannel(AudioConfig(tts_mode="estimated"))
+            utt = channel.process_native_audio(
+                reply1,
+                pcm_bytes=na["pcm_bytes"],
+                sample_rate=na["sample_rate"],
+                speaker="assistant",
+                tick=1,
+            )
+            self.assertIsNotNone(utt)
+            assert utt is not None
+            self.assertAlmostEqual(1.0, utt.duration_s, places=2)
+            # Barge-in at 450 ms -> sends conversation.item.truncate
+            self.assertTrue(asst.notify_barge_in(450))
+            # Turn 2 on same persistent WS -> stay_silent tool call
+            reply2 = asst.generate([{"role": "user", "content": "Turn 2 observation"}])
+            self.assertEqual("$silent$", reply2)
+            asst.reset()
+        finally:
+            loop, stop_ev = stop_box[0]
+            loop.call_soon_threadsafe(stop_ev.set)
+            thread.join(timeout=5.0)
+
+        # Only ONE session.update (persistent WS across both turns)
+        session_updates = [m for m in received if m.get("type") == "session.update"]
+        self.assertEqual(1, len(session_updates))
+        self.assertEqual(["audio"], session_updates[0]["session"]["output_modalities"])  # type: ignore[index]
+        # Verify truncate payload
+        truncs = [m for m in received if m.get("type") == "conversation.item.truncate"]
+        self.assertEqual(1, len(truncs))
+        self.assertEqual("item_asst_1", truncs[0]["item_id"])
+        self.assertEqual(450, truncs[0]["audio_end_ms"])
+        # Verify incremental sync: only 2 user items created (+ 1 function_call_output)
+        user_items = [
+            m
+            for m in received
+            if m.get("type") == "conversation.item.create"
+            and m.get("item", {}).get("role") == "user"  # type: ignore[union-attr]
+        ]
+        self.assertEqual(2, len(user_items))

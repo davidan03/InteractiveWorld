@@ -609,7 +609,10 @@ class HttpJsonAssistant(AssistantBackend):
         frame_cap: int = 32,
     ) -> None:
         super().__init__()
-        _validate_http_transport(url, "assistant URL")
+        if url.startswith(("ws://", "wss://")):
+            _validate_ws_transport(url, "assistant URL")
+        else:
+            _validate_http_transport(url, "assistant URL")
         _request_timeout(None, timeout_s, "assistant")
         if frame_cap < 0:
             raise AssistantBackendError("assistant frame cap must be non-negative")
@@ -625,11 +628,21 @@ class HttpJsonAssistant(AssistantBackend):
         self.system = ""
         self._history: list[dict[str, Any]] = []
         self._frame_provenance_batches: list[list[dict]] = []
+        self.native_audio_out: bool = False
+        self._last_native_audio: dict[str, Any] | None = None
 
     def reset(self) -> None:
         self.system = ""
         self._history = []
         self._frame_provenance_batches = []
+        self._last_native_audio = None
+
+    def last_native_audio(self) -> dict[str, Any] | None:
+        return self._last_native_audio
+
+    def notify_barge_in(self, played_ms: int) -> bool:
+        del played_ms
+        return False
 
     def probe(self) -> str:
         request = {
@@ -781,6 +794,9 @@ class HttpJsonAssistant(AssistantBackend):
         }
         if self.max_new_tokens is not None:
             request["max_new_tokens"] = self.max_new_tokens
+        if self.native_audio_out:
+            request["native_audio_out"] = True
+        self._last_native_audio = None
         self._capture_request(request, selected_provenance)
 
         started = time.perf_counter()
@@ -818,6 +834,14 @@ class HttpJsonAssistant(AssistantBackend):
         self._capture_response(reply, latency)
         if not reply.strip():
             self._bump("empty")
+        native_pcm_b64 = response.get("native_audio_pcm_b64")
+        if isinstance(native_pcm_b64, str) and native_pcm_b64:
+            self._last_native_audio = {
+                "pcm_bytes": base64.b64decode(native_pcm_b64),
+                "sample_rate": int(response.get("native_audio_sample_rate") or 24000),
+                "duration_s": float(response.get("native_audio_duration_s") or 0.0),
+                "item_id": str(response.get("realtime_item_id") or ""),
+            }
         self._history.append({"role": "assistant", "text": reply})
         return reply
 
@@ -1308,6 +1332,439 @@ def _redact_response(value: object, secret: str) -> object:
     return value
 
 
+class _OpenAIRealtimeSession:
+    """Persistent WebSocket session for OpenAI GA Realtime (audio/vision/barge-in)."""
+
+    _CONTROL_TOOLS: tuple[dict[str, object], ...] = (
+        {
+            "type": "function",
+            "name": "stay_silent",
+            "description": "Stay silent for this turn without speaking aloud (equivalent to $silent$).",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        {
+            "type": "function",
+            "name": "declare_done",
+            "description": "Declare that the task is complete and stop the episode (equivalent to $done$).",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    )
+
+    def __init__(self, endpoint: str, model: str, provider: str) -> None:
+        self.endpoint = endpoint
+        self.model = model
+        self.provider = provider
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._ws: Any = None
+        self._last_system: str = ""
+        self._native_audio_out: bool = False
+        self._synced_prefix_len: int = 0
+        self._last_assistant_item_id: str = ""
+        self._last_audio_duration_ms: int = 0
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        if self._loop is not None and not self._loop.is_closed():
+            return self._loop
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def _runner() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(
+            target=_runner, name="iw-openai-realtime", daemon=True
+        )
+        thread.start()
+        ready.wait(timeout=5.0)
+        self._loop = loop
+        self._thread = thread
+        return loop
+
+    def _run_coro(self, coro: Any, timeout_s: float) -> Any:
+        loop = self._ensure_loop()
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            return fut.result(timeout=timeout_s)
+        except Exception:
+            fut.cancel()
+            raise
+
+    async def _close_ws(self) -> None:
+        ws = self._ws
+        self._ws = None
+        self._synced_prefix_len = 0
+        self._last_assistant_item_id = ""
+        self._last_audio_duration_ms = 0
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._loop is not None and not self._loop.is_closed():
+                try:
+                    self._run_coro(self._close_ws(), timeout_s=5.0)
+                except Exception:
+                    self._ws = None
+                try:
+                    self._loop.call_soon_threadsafe(self._loop.stop)
+                except Exception:
+                    pass
+                if self._thread is not None:
+                    self._thread.join(timeout=2.0)
+            self._loop = None
+            self._thread = None
+            self._ws = None
+            self._synced_prefix_len = 0
+            self._last_assistant_item_id = ""
+            self._last_audio_duration_ms = 0
+
+    async def _open_ws(
+        self,
+        *,
+        api_key: str,
+        system: str,
+        native_audio_out: bool,
+        req_timeout: float,
+    ) -> None:
+        await self._close_ws()
+        try:
+            import websockets
+        except ImportError as exc:
+            raise AssistantBackendError(
+                "openai-realtime requires the 'websockets' package in the runtime Python"
+            ) from exc
+
+        headers: dict[str, str] = {"User-Agent": "InteractiveWorld/1.0"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        if os.environ.get("INTERACTIVEWORLD_OPENAI_REALTIME_BETA") == "1":
+            headers["OpenAI-Beta"] = "realtime=v1"
+
+        connect_params = inspect.signature(websockets.connect).parameters
+        header_kw = (
+            "additional_headers"
+            if "additional_headers" in connect_params
+            else "extra_headers"
+        )
+        connect_kwargs: dict[str, Any] = {
+            header_kw: headers,
+            "max_size": max(_MAX_PROVIDER_RESPONSE_BYTES, 32 * 1024 * 1024),
+            "open_timeout": min(30.0, req_timeout),
+            "close_timeout": 5.0,
+        }
+        ws = await websockets.connect(self.endpoint, **connect_kwargs)
+        self._ws = ws
+        try:
+            first_raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+            first_ev = json.loads(first_raw)
+            if first_ev.get("type") == "error":
+                raise AssistantBackendError(
+                    _redact_secret(_response_error_text(first_ev), api_key)
+                )
+        except asyncio.TimeoutError:
+            pass
+
+        session_cfg: dict[str, object] = {
+            "type": "realtime",
+            "output_modalities": ["audio"] if native_audio_out else ["text"],
+        }
+        if system:
+            session_cfg["instructions"] = system
+        if native_audio_out:
+            audio_out_cfg: dict[str, object] = {
+                "format": {"type": "audio/pcm", "rate": 24000}
+            }
+            voice = os.environ.get("INTERACTIVEWORLD_OPENAI_REALTIME_VOICE", "").strip()
+            if voice:
+                audio_out_cfg["voice"] = voice
+            session_cfg["audio"] = {
+                "input": {"turn_detection": None},
+                "output": audio_out_cfg,
+            }
+            session_cfg["tools"] = list(self._CONTROL_TOOLS)
+        reasoning_effort = os.environ.get(
+            "INTERACTIVEWORLD_OPENAI_REASONING_EFFORT", ""
+        ).strip().lower()
+        if reasoning_effort in ("none", "minimal", "low", "medium", "high", "xhigh"):
+            session_cfg["reasoning"] = {"effort": reasoning_effort}
+        await ws.send(json.dumps({"type": "session.update", "session": session_cfg}))
+        self._last_system = system
+        self._native_audio_out = native_audio_out
+        self._synced_prefix_len = 0
+
+    async def _complete_async(
+        self,
+        *,
+        rows: list[dict[str, object]],
+        system: str,
+        token_limit: int | None,
+        native_audio_out: bool,
+        api_key: str,
+        req_timeout: float,
+    ) -> dict[str, object]:
+        need_open = (
+            self._ws is None
+            or getattr(self._ws, "closed", False)
+            or system != self._last_system
+            or native_audio_out != self._native_audio_out
+            or len(rows) <= self._synced_prefix_len
+        )
+        if need_open:
+            await self._open_ws(
+                api_key=api_key,
+                system=system,
+                native_audio_out=native_audio_out,
+                req_timeout=req_timeout,
+            )
+        ws = self._ws
+        to_send = rows[self._synced_prefix_len :]
+        for row in to_send:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "message",
+                            "role": str(row["role"]),
+                            "content": _realtime_item_content(row),
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+            )
+
+        response_cfg: dict[str, object] = {
+            "output_modalities": ["audio"] if native_audio_out else ["text"]
+        }
+        if token_limit is not None:
+            response_cfg["max_output_tokens"] = token_limit
+        await ws.send(json.dumps({"type": "response.create", "response": response_cfg}))
+
+        deltas: list[str] = []
+        pcm_chunks: list[bytes] = []
+        usage: dict[str, object] = {}
+        finish_reason = ""
+        truncated = False
+        assistant_item_id = ""
+        tool_call_name = ""
+        tool_call_id = ""
+
+        while True:
+            raw_msg = await ws.recv()
+            event = json.loads(raw_msg)
+            ev_type = str(event.get("type") or "")
+            if ev_type == "response.output_item.added":
+                item = event.get("item")
+                if isinstance(item, Mapping):
+                    if item.get("type") == "message" and item.get("id"):
+                        assistant_item_id = str(item["id"])
+                    elif item.get("type") == "function_call":
+                        tool_call_name = str(item.get("name") or "")
+                        tool_call_id = str(item.get("call_id") or "")
+            elif ev_type in (
+                "response.output_text.delta",
+                "response.text.delta",
+                "response.output_audio_transcript.delta",
+                "response.audio_transcript.delta",
+            ):
+                delta = event.get("delta")
+                if isinstance(delta, str):
+                    deltas.append(delta)
+            elif ev_type in ("response.output_audio.delta", "response.audio.delta"):
+                delta = event.get("delta")
+                if isinstance(delta, str) and delta:
+                    pcm_chunks.append(base64.b64decode(delta))
+            elif ev_type == "response.done":
+                resp_obj = event.get("response")
+                if isinstance(resp_obj, Mapping):
+                    status = str(resp_obj.get("status") or "")
+                    status_details = resp_obj.get("status_details")
+                    if status == "failed":
+                        err_msg = _response_error_text(
+                            status_details
+                            if isinstance(status_details, Mapping)
+                            else resp_obj
+                        )
+                        raise AssistantBackendError(_redact_secret(err_msg, api_key))
+                    finish_reason = status or "completed"
+                    if status == "incomplete" and isinstance(status_details, Mapping):
+                        reason = str(status_details.get("reason") or "")
+                        if reason == "max_output_tokens":
+                            truncated = True
+                            finish_reason = reason
+                    output_items = resp_obj.get("output")
+                    if isinstance(output_items, list):
+                        for item in output_items:
+                            if not isinstance(item, Mapping):
+                                continue
+                            if not assistant_item_id and item.get("type") == "message" and item.get("id"):
+                                assistant_item_id = str(item["id"])
+                            if not tool_call_name and item.get("type") == "function_call":
+                                tool_call_name = str(item.get("name") or "")
+                                tool_call_id = str(item.get("call_id") or "")
+                    if not deltas:
+                        fallback_text = _realtime_extract_response_text(resp_obj)
+                        if fallback_text:
+                            deltas.append(fallback_text)
+                    raw_usage = resp_obj.get("usage")
+                    if isinstance(raw_usage, Mapping):
+                        usage = dict(raw_usage)
+                break
+            elif ev_type == "error":
+                raise AssistantBackendError(
+                    _redact_secret(_response_error_text(event), api_key)
+                )
+
+        if tool_call_name in ("stay_silent", "declare_done"):
+            if tool_call_id:
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "function_call_output",
+                                "call_id": tool_call_id,
+                                "output": "ok",
+                            },
+                        }
+                    )
+                )
+            text_out = "$silent$" if tool_call_name == "stay_silent" else "$done$"
+            pcm_bytes = b""
+        else:
+            text_out = "".join(deltas)
+            pcm_bytes = b"".join(pcm_chunks)
+
+        self._synced_prefix_len = len(rows) + 1
+        self._last_assistant_item_id = assistant_item_id
+        self._last_audio_duration_ms = (
+            int(round((len(pcm_bytes) / (2.0 * 24000.0)) * 1000.0))
+            if pcm_bytes
+            else 0
+        )
+
+        out: dict[str, object] = {
+            "ok": True,
+            "text": text_out,
+            "provider": self.provider,
+            "provider_attempts": 1,
+            "provider_finish_reason": finish_reason,
+            "provider_finish_reasons": [finish_reason] if finish_reason else [],
+            "provider_truncated": truncated,
+            "provider_usage": usage,
+            "realtime_item_id": assistant_item_id,
+        }
+        if pcm_bytes:
+            out["native_audio_pcm_b64"] = base64.b64encode(pcm_bytes).decode("ascii")
+            out["native_audio_sample_rate"] = 24000
+            out["native_audio_duration_s"] = round(
+                len(pcm_bytes) / (2.0 * 24000.0), 4
+            )
+        return out
+
+    def complete(
+        self,
+        *,
+        rows: list[dict[str, object]],
+        system: str,
+        token_limit: int | None,
+        native_audio_out: bool,
+        api_key: str,
+        req_timeout: float,
+    ) -> dict[str, object]:
+        with self._lock:
+            max_attempts = 3
+            for attempt in range(max_attempts):
+                try:
+                    out = self._run_coro(
+                        self._complete_async(
+                            rows=rows,
+                            system=system,
+                            token_limit=token_limit,
+                            native_audio_out=native_audio_out,
+                            api_key=api_key,
+                            req_timeout=req_timeout,
+                        ),
+                        timeout_s=req_timeout,
+                    )
+                    out["provider_attempts"] = attempt + 1
+                    return out
+                except AssistantBackendError:
+                    raise
+                except Exception as exc:
+                    try:
+                        self._run_coro(self._close_ws(), timeout_s=3.0)
+                    except Exception:
+                        self._ws = None
+                    if attempt + 1 < max_attempts:
+                        time.sleep(0.5 * (2**attempt))
+                        continue
+                    raise AssistantBackendError(
+                        _redact_secret(
+                            f"openai-realtime request failed: {type(exc).__name__}: {exc}",
+                            api_key,
+                        )
+                    ) from exc
+            raise AssistantBackendError("openai-realtime request failed after retries")
+
+    async def _truncate_async(self, item_id: str, audio_end_ms: int) -> bool:
+        if self._ws is None or getattr(self._ws, "closed", False):
+            return False
+        await self._ws.send(
+            json.dumps(
+                {
+                    "type": "conversation.item.truncate",
+                    "item_id": item_id,
+                    "content_index": 0,
+                    "audio_end_ms": int(audio_end_ms),
+                }
+            )
+        )
+        deadline = time.monotonic() + 5.0
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return False
+            try:
+                raw_msg = await asyncio.wait_for(self._ws.recv(), timeout=rem)
+                ev = json.loads(raw_msg)
+            except Exception:
+                return False
+            ev_type = str(ev.get("type") or "")
+            if ev_type == "conversation.item.truncated":
+                return True
+            if ev_type == "error":
+                _LOG.warning(
+                    "openai-realtime truncate error: %s",
+                    _response_error_text(ev)[:200],
+                )
+                return False
+
+    def truncate(self, played_ms: int, item_id: str | None = None) -> bool:
+        with self._lock:
+            target_id = item_id or self._last_assistant_item_id
+            if not target_id or self._ws is None or getattr(self._ws, "closed", False):
+                return False
+            clamped = max(0, int(played_ms))
+            if self._last_audio_duration_ms > 0:
+                clamped = min(clamped, self._last_audio_duration_ms)
+            try:
+                return bool(
+                    self._run_coro(
+                        self._truncate_async(target_id, clamped), timeout_s=8.0
+                    )
+                )
+            except Exception:
+                return False
+
+
 class ProviderClient:
     """Stateless adapter from the release contract to one public model API."""
 
@@ -1335,6 +1792,11 @@ class ProviderClient:
             base_url=self.endpoint,
         )
         self.timeout_s = float(timeout_s)
+        self._realtime_session: _OpenAIRealtimeSession | None = (
+            _OpenAIRealtimeSession(self.endpoint, self.model, self.provider)
+            if self.provider == "openai-realtime"
+            else None
+        )
         if (
             _official_provider_host(self.provider, self.endpoint)
             and not self.api_key_env
@@ -1412,163 +1874,33 @@ class ProviderClient:
         api_key: str,
         timeout_s: float | None,
     ) -> dict[str, object]:
+        assert self._realtime_session is not None
         req_timeout = _request_timeout(timeout_s, self.timeout_s, self.role)
         rows = _wire_messages(request)
         system = str(request.get("system") or "")
         token_limit = _token_limit(request)
-        headers: dict[str, str] = {"User-Agent": "InteractiveWorld/1.0"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        if os.environ.get("INTERACTIVEWORLD_OPENAI_REALTIME_BETA") == "1":
-            headers["OpenAI-Beta"] = "realtime=v1"
+        native_audio_out = bool(request.get("native_audio_out")) or (
+            os.environ.get("INTERACTIVEWORLD_REALTIME_NATIVE_AUDIO") == "1"
+        )
+        return self._realtime_session.complete(
+            rows=rows,
+            system=system,
+            token_limit=token_limit,
+            native_audio_out=native_audio_out,
+            api_key=api_key,
+            req_timeout=req_timeout,
+        )
 
-        async def _run_turn() -> dict[str, object]:
-            try:
-                import websockets
-            except ImportError as exc:
-                raise AssistantBackendError(
-                    "openai-realtime requires the 'websockets' package in the runtime Python"
-                ) from exc
+    def truncate_realtime_audio(
+        self, played_ms: int, item_id: str | None = None
+    ) -> bool:
+        if self._realtime_session is None:
+            return False
+        return self._realtime_session.truncate(played_ms, item_id=item_id)
 
-            connect_params = inspect.signature(websockets.connect).parameters
-            header_kw = (
-                "additional_headers"
-                if "additional_headers" in connect_params
-                else "extra_headers"
-            )
-            connect_kwargs: dict[str, Any] = {
-                header_kw: headers,
-                "max_size": _MAX_PROVIDER_RESPONSE_BYTES,
-                "open_timeout": min(30.0, req_timeout),
-                "close_timeout": 5.0,
-            }
-            async with websockets.connect(self.endpoint, **connect_kwargs) as ws:
-                # Consume initial session.created if sent promptly
-                try:
-                    first_raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
-                    first_ev = json.loads(first_raw)
-                    if first_ev.get("type") == "error":
-                        raise AssistantBackendError(
-                            _redact_secret(_response_error_text(first_ev), api_key)
-                        )
-                except asyncio.TimeoutError:
-                    pass
-
-                session_cfg: dict[str, object] = {
-                    "type": "realtime",
-                    "output_modalities": ["text"],
-                }
-                if system:
-                    session_cfg["instructions"] = system
-                reasoning_effort = os.environ.get(
-                    "INTERACTIVEWORLD_OPENAI_REASONING_EFFORT", ""
-                ).strip().lower()
-                if reasoning_effort in ("none", "minimal", "low", "medium", "high", "xhigh"):
-                    session_cfg["reasoning"] = {"effort": reasoning_effort}
-                await ws.send(
-                    json.dumps({"type": "session.update", "session": session_cfg})
-                )
-
-                for row in rows:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "conversation.item.create",
-                                "item": {
-                                    "type": "message",
-                                    "role": str(row["role"]),
-                                    "content": _realtime_item_content(row),
-                                },
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
-
-                response_cfg: dict[str, object] = {"output_modalities": ["text"]}
-                if token_limit is not None:
-                    response_cfg["max_output_tokens"] = token_limit
-                await ws.send(
-                    json.dumps({"type": "response.create", "response": response_cfg})
-                )
-
-                deltas: list[str] = []
-                usage: dict[str, object] = {}
-                finish_reason = ""
-                truncated = False
-                while True:
-                    raw_msg = await ws.recv()
-                    event = json.loads(raw_msg)
-                    ev_type = str(event.get("type") or "")
-                    if ev_type in (
-                        "response.output_text.delta",
-                        "response.text.delta",
-                        "response.output_audio_transcript.delta",
-                        "response.audio_transcript.delta",
-                    ):
-                        delta = event.get("delta")
-                        if isinstance(delta, str):
-                            deltas.append(delta)
-                    elif ev_type == "response.done":
-                        resp_obj = event.get("response")
-                        if isinstance(resp_obj, Mapping):
-                            status = str(resp_obj.get("status") or "")
-                            status_details = resp_obj.get("status_details")
-                            if status == "failed":
-                                err_msg = _response_error_text(
-                                    status_details if isinstance(status_details, Mapping) else resp_obj
-                                )
-                                raise AssistantBackendError(
-                                    _redact_secret(err_msg, api_key)
-                                )
-                            finish_reason = status or "completed"
-                            if status == "incomplete" and isinstance(status_details, Mapping):
-                                reason = str(status_details.get("reason") or "")
-                                if reason == "max_output_tokens":
-                                    truncated = True
-                                    finish_reason = reason
-                            if not deltas:
-                                fallback_text = _realtime_extract_response_text(resp_obj)
-                                if fallback_text:
-                                    deltas.append(fallback_text)
-                            raw_usage = resp_obj.get("usage")
-                            if isinstance(raw_usage, Mapping):
-                                usage = dict(raw_usage)
-                        break
-                    elif ev_type == "error":
-                        raise AssistantBackendError(
-                            _redact_secret(_response_error_text(event), api_key)
-                        )
-
-                return {
-                    "ok": True,
-                    "text": "".join(deltas),
-                    "provider": self.provider,
-                    "provider_attempts": 1,
-                    "provider_finish_reason": finish_reason,
-                    "provider_finish_reasons": [finish_reason] if finish_reason else [],
-                    "provider_truncated": truncated,
-                    "provider_usage": usage,
-                }
-
-        max_attempts = 3
-        for attempt in range(max_attempts):
-            try:
-                output = asyncio.run(asyncio.wait_for(_run_turn(), timeout=req_timeout))
-                output["provider_attempts"] = attempt + 1
-                return output
-            except AssistantBackendError:
-                raise
-            except Exception as exc:
-                if attempt + 1 < max_attempts:
-                    time.sleep(0.5 * (2**attempt))
-                    continue
-                raise AssistantBackendError(
-                    _redact_secret(
-                        f"openai-realtime request failed: {type(exc).__name__}: {exc}",
-                        api_key,
-                    )
-                ) from exc
-        raise AssistantBackendError("openai-realtime request failed after retries")
+    def close(self) -> None:
+        if self._realtime_session is not None:
+            self._realtime_session.close()
 
     def _api_key(self) -> str:
         api_key = os.environ.get(self.api_key_env, "") if self.api_key_env else ""
@@ -1725,6 +2057,13 @@ class ProviderAssistant(HttpJsonAssistant):
             frame_cap=frame_cap,
         )
         self.name = self.client.provider
+
+    def reset(self) -> None:
+        super().reset()
+        self.client.close()
+
+    def notify_barge_in(self, played_ms: int) -> bool:
+        return self.client.truncate_realtime_audio(played_ms)
 
     def _post(
         self, request: Mapping[str, object], timeout_s: float | None = None
