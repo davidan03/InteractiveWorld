@@ -12,11 +12,65 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 DEFAULT_MANIFEST = Path(__file__).resolve().parents[1] / "benchmark/tasks/manifest.json"
+
+_SNAKE_KEY_RE = re.compile(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b", re.IGNORECASE)
+_META_LEAK_RE = re.compile(
+    r"\b(?:object\s+key|command\s+key|separate\s+key|simulator\s+key|motor\s+legend|"
+    r"action\s+handle|private\s+handle|isn['’]t\s+listed|not\s+listed|"
+    r"available\s+list|the\s+legend|the\s+catalog)\b",
+    re.IGNORECASE,
+)
+_ROBOTIC_REFUSAL_RE = re.compile(
+    r"(?:please\s+provide\s+one\s+visually\s+grounded\s+target\s+and\s+one\s+motor\s+action|"
+    r"i\s+can\s+only\s+carry\s+out\s+physical\s+instructions)",
+    re.IGNORECASE,
+)
+
+
+def _compute_net_delta_mcr(goal: dict[str, Any], shared_score: dict[str, Any]) -> float | None:
+    if shared_score.get("progress_achievements") is not None:
+        return float(shared_score["progress_achievements"])
+    if shared_score.get("progress") is not None:
+        return float(shared_score["progress"])
+    sub_goals = goal.get("sub_goals")
+    if isinstance(sub_goals, list) and sub_goals:
+        active = [g for g in sub_goals if isinstance(g, dict) and not g.get("baseline_excluded")]
+        if active:
+            return sum(1.0 for g in active if g.get("ok")) / float(len(active))
+        return 0.0
+    if goal.get("progress") is not None:
+        return float(goal["progress"])
+    return None
+
+
+def _analyze_human_speech(
+    data: dict[str, Any], counters: dict[str, Any]
+) -> tuple[int, int, int]:
+    transcript = data.get("transcript") or []
+    spoken_turns = 0
+    leak_turns = 0
+    refusal_turns = 0
+    for row in transcript:
+        if not isinstance(row, dict):
+            continue
+        raw = str(row.get("human_say_unredacted") or row.get("human_say") or "").strip()
+        if not raw:
+            continue
+        spoken_turns += 1
+        if _SNAKE_KEY_RE.search(raw) or _META_LEAK_RE.search(raw):
+            leak_turns += 1
+        if _ROBOTIC_REFUSAL_RE.search(raw):
+            refusal_turns += 1
+    redactions = int(counters.get("say_redactions", 0) or 0)
+    if redactions > 0 and leak_turns == 0:
+        leak_turns = min(spoken_turns, redactions) if spoken_turns else redactions
+    return spoken_turns, leak_turns, refusal_turns
 
 
 def _load_family_map(manifest_path: Path) -> dict[str, str]:
@@ -61,7 +115,11 @@ def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] 
         mcr = float(goal["done"]) / float(goal["n"])
     else:
         mcr = None
+    delta_mcr = _compute_net_delta_mcr(goal, shared_score)
     counters = data.get("counters") or {}
+    human_spoken_turns, key_leak_turns, robotic_refusals = _analyze_human_speech(
+        data, counters
+    )
     lat = counters.get("latency") or {}
     aud = counters.get("audio") or {}
     if lat:
@@ -134,6 +192,10 @@ def _extract_task_row(path: Path, family_map: dict[str, str]) -> dict[str, Any] 
         "eval_valid": eval_valid,
         "passed": passed,
         "mcr": mcr,
+        "delta_mcr": delta_mcr,
+        "human_spoken_turns": human_spoken_turns,
+        "key_leak_turns": key_leak_turns,
+        "robotic_refusals": robotic_refusals,
         "sim_s": float(lat["sim_time_s"]) if lat else None,
         "infer_s": float(lat.get("mean_inference_latency_s", 0.0)) if lat else None,
         "speech_s": float(aud.get("mean_assistant_speech_s", 0.0)) if aud else None,
@@ -165,6 +227,10 @@ def _aggregate(label: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
     passes = sum(1 for t in tasks if t["passed"])
     valids = sum(1 for t in tasks if t["eval_valid"])
     mcr_vals = [t["mcr"] for t in tasks if t["mcr"] is not None]
+    delta_mcr_vals = [t["delta_mcr"] for t in tasks if t.get("delta_mcr") is not None]
+    tot_hum_spoken = sum(int(t.get("human_spoken_turns") or 0) for t in tasks)
+    tot_key_leaks = sum(int(t.get("key_leak_turns") or 0) for t in tasks)
+    tot_refusals = sum(int(t.get("robotic_refusals") or 0) for t in tasks)
     sim_vals = [t["sim_s"] for t in tasks if t["sim_s"] is not None]
     infer_vals = [t["infer_s"] for t in tasks if t["infer_s"] is not None]
     speech_vals = [t["speech_s"] for t in tasks if t["speech_s"] is not None]
@@ -185,6 +251,13 @@ def _aggregate(label: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
         "valid_str": f"{valids}/{n}" if n else "—",
         "pass_pct": f"{100.0 * passes / n:.1f}% ({passes}/{n})" if n else "—",
         "mcr_pct": _fmt_mean_std(mcr_vals, pct=True),
+        "delta_mcr_pct": _fmt_mean_std(delta_mcr_vals, pct=True),
+        "key_leak_str": (
+            f"{100.0 * tot_key_leaks / tot_hum_spoken:.1f}% ({tot_key_leaks}/{tot_hum_spoken})"
+            if tot_hum_spoken > 0
+            else "0/0"
+        ),
+        "robotic_refusals": str(tot_refusals),
         "sim_s": _fmt_mean_std(sim_vals),
         "infer_s": _fmt_mean_std(infer_vals),
         "speech_s": _fmt_mean_std(speech_vals),
@@ -239,10 +312,10 @@ def format_markdown_table(rows: list[dict[str, Any]]) -> str:
         for r in rows
     )
     header = (
-        "| Arm | n | Valid | Pass | MCR | Sim (s) | Infer (s) | Speech (s) | HumSp (s) | ASR WER | Stale (s) | Timeliness | In-Flight Act | Chunks | Preempt | Barge-Ins | Idle Waits | WATCH T/L/M | Persona |"
+        "| Arm | n | Valid | Pass | MCR | ΔMCR | Sim (s) | Infer (s) | Speech (s) | HumSp (s) | ASR WER | Stale (s) | Timeliness | In-Flight Act | Chunks | Preempt | Barge-Ins | Idle Waits | WATCH T/L/M | KeyLeak | Refusals | Persona |"
     )
     align = (
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
     )
     if show_mode2:
         header += " Role | Sup Int |"
@@ -250,10 +323,10 @@ def format_markdown_table(rows: list[dict[str, Any]]) -> str:
     lines = [header, align]
     for r in rows:
         line = (
-            f"| {r['arm']} | {r['n']} | {r['valid_str']} | {r['pass_pct']} | {r['mcr_pct']} | "
+            f"| {r['arm']} | {r['n']} | {r['valid_str']} | {r['pass_pct']} | {r['mcr_pct']} | {r.get('delta_mcr_pct', '—')} | "
             f"{r['sim_s']} | {r['infer_s']} | {r['speech_s']} | {r['hum_speech_s']} | {r['asr_wer']} | {r['stale_s']} | "
             f"{r['timeliness']} | {r['inflight_act']} | {r['walk_chunks']} | {r['walk_preempted']} | {r['barge_ins']} | "
-            f"{r['idle_waits']} | {r['watch_tlm']} | {r['persona']} |"
+            f"{r['idle_waits']} | {r['watch_tlm']} | {r.get('key_leak_str', '—')} | {r.get('robotic_refusals', '—')} | {r['persona']} |"
         )
         if show_mode2:
             line += f" {r.get('role_mode') or '—'} | {r.get('sup_interrupts', '—')} |"

@@ -914,6 +914,45 @@ class HumanGuardAndMetricTests(unittest.TestCase):
         self.assertEqual(first_manip, "[Grab] <object_1> (1)")
         self.assertEqual(proto._pending_cmds, [])
 
+    def test_summarize_ablation_human_diagnostics_and_delta_mcr(self) -> None:
+        import json
+        import tempfile
+        from scripts import summarize_ablation as sa
+
+        with tempfile.TemporaryDirectory() as tmp:
+            arm_dir = Path(tmp) / "01_test"
+            arm_dir.mkdir(parents=True)
+            payload = {
+                "task_id": "FIND-13004",
+                "eval_valid": True,
+                "native_taskpack_outcome": {"strict_success": False},
+                "task_goal": {
+                    "met": False,
+                    "progress": 0.5,
+                    "sub_goals": [
+                        {"idx": 0, "ok": False},
+                        {"idx": 1, "ok": True, "baseline_excluded": True},
+                    ],
+                    "shared_score": {"progress": 0.0, "progress_achievements": 0.0},
+                },
+                "counters": {"say_redactions": 0},
+                "transcript": [
+                    {"human_say": "Please provide one visually grounded target and one motor action."},
+                    {"human_say": "Which object key refers to the shelf?"},
+                    {"human_say": "Should I grab wine_extra or the other bottle?"},
+                    {"human_say": "Okay, walking to the desk now."},
+                ],
+            }
+            (arm_dir / "FIND-13004_taskpack_eval.json").write_text(json.dumps(payload))
+            agg = sa._load_arm(arm_dir, {"FIND-13004": "FIND"})
+            self.assertEqual(agg["delta_mcr_pct"], "0.0%")
+            self.assertEqual(agg["key_leak_str"], "50.0% (2/4)")
+            self.assertEqual(agg["robotic_refusals"], "1")
+            md = sa.format_markdown_table([agg])
+            self.assertIn("ΔMCR", md)
+            self.assertIn("KeyLeak", md)
+            self.assertIn("Refusals", md)
+
 
 if __name__ == "__main__":
     unittest.main()
