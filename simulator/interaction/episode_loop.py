@@ -3676,9 +3676,8 @@ def run_episode(  # noqa: C901
         if not cmd:
             if current_turn_human_say or human_spoke_this_turn:
                 awaiting_reply_after_question = True
-            _same_tick_thinking_idle = (
+            _thinking_idle = (
                 sim_clock.in_flight is not None
-                and sim_clock.in_flight.dispatched_at_tick == tick
                 and sim_clock.in_flight.played_fraction(sim_clock.sim_time_s) <= 0.0
             )
             if (
@@ -3686,7 +3685,7 @@ def run_episode(  # noqa: C901
                 and sim_clock.config.barge_in
                 and sim_clock.has_in_flight
                 and current_turn_human_say
-                and not _same_tick_thinking_idle
+                and not _thinking_idle
             ):
                 if _apply_barge_in(
                     tick,
@@ -4421,6 +4420,7 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
         "n_queue_played": int(n.get("queue_played", 0)),
         "n_queue_interrupted": int(n.get("queue_interrupted", 0)),
         "n_idle_textonly_turns": int(n.get("idle_textonly_turns", 0)),
+        "speech_onset_pauses": int(n.get("speech_onset_pauses", 0)),
         "n_human_mute_idle": int(n.get("human_mute_idle", 0)),
         "n_human_none": int(n.get("human_none", 0)),
         "n_bad_command": int(n.get("bad_command", 0)),
