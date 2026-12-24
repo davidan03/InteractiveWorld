@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=iw_human_sft
+#SBATCH --account=krishna
+#SBATCH --partition=ckpt-all
+#SBATCH --gres=gpu:2
+#SBATCH --constraint=h200|a100|l40s|a40
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=128G
+#SBATCH --time=04:00:00
+#SBATCH --output=/mmfs1/gscratch/krishna/dan29/logs/iw_human_sft_%j.log
+
+# LoRA-SFT distills gpt-6.2-sol Human traces into a local Qwen3.5 VLM using
+# LLaMA-Factory (qwen3_5 template, enable_thinking=false), then exports a
+# standalone merged checkpoint for direct vLLM serving.
+
+set -euo pipefail
+
+REPO_ROOT="${REPO_ROOT:-/mmfs1/gscratch/krishna/dan29/interaction-models}"
+LF_BIN="/mmfs1/gscratch/krishna/dan29/conda/envs/llamafactory/bin"
+export PATH="${LF_BIN}:/mmfs1/gscratch/krishna/dan29/bin:${PATH}"
+export HF_HOME="/mmfs1/gscratch/krishna/dan29/hf"
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export WANDB_DISABLED=true
+export PYTHONUNBUFFERED=1
+export TOKENIZERS_PARALLELISM=false
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+MODEL_PATH="${MODEL_PATH:?MODEL_PATH must point to local HF snapshot dir}"
+DATASET_DIR="${DATASET_DIR:?DATASET_DIR must point to directory containing dataset_info.json}"
+TRAIN_DATASET="${TRAIN_DATASET:-human_sft_train}"
+EVAL_DATASET="${EVAL_DATASET:-human_sft_val_in_dist}"
+OUTPUT_DIR="${OUTPUT_DIR:?OUTPUT_DIR must be set on gscratch}"
+MERGED_DIR="${MERGED_DIR:-${OUTPUT_DIR}_merged}"
+
+LORA_RANK="${LORA_RANK:-32}"
+LORA_ALPHA="${LORA_ALPHA:-64}"
+LR="${LR:-1.0e-4}"
+EPOCHS="${EPOCHS:-3.0}"
+GRAD_ACCUM="${GRAD_ACCUM:-8}"
+PER_DEV_BS="${PER_DEV_BS:-1}"
+CUTOFF_LEN="${CUTOFF_LEN:-8192}"
+IMAGE_MAX_PIXELS="${IMAGE_MAX_PIXELS:-401408}"
+EVAL_STEPS="${EVAL_STEPS:-100}"
+SAVE_STEPS="${SAVE_STEPS:-100}"
+
+mkdir -p "${OUTPUT_DIR}"
+TRAIN_YAML="${OUTPUT_DIR}/train_sft.yaml"
+EXPORT_YAML="${OUTPUT_DIR}/export_merged.yaml"
+
+cat > "${TRAIN_YAML}" <<EOF
+### model
+model_name_or_path: ${MODEL_PATH}
+trust_remote_code: true
+image_max_pixels: ${IMAGE_MAX_PIXELS}
+video_max_pixels: 65536
+
+### method
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_rank: ${LORA_RANK}
+lora_alpha: ${LORA_ALPHA}
+lora_dropout: 0.05
+lora_target: all
+freeze_vision_tower: true
+freeze_multi_modal_projector: false
+
+### dataset
+dataset_dir: ${DATASET_DIR}
+dataset: ${TRAIN_DATASET}
+eval_dataset: ${EVAL_DATASET}
+template: qwen3_5
+enable_thinking: false
+cutoff_len: ${CUTOFF_LEN}
+overwrite_cache: true
+preprocessing_num_workers: 8
+dataloader_num_workers: 4
+
+### output
+output_dir: ${OUTPUT_DIR}
+logging_steps: 10
+save_steps: ${SAVE_STEPS}
+eval_steps: ${EVAL_STEPS}
+eval_strategy: steps
+save_strategy: steps
+save_total_limit: 2
+load_best_model_at_end: true
+metric_for_best_model: eval_loss
+greater_is_better: false
+plot_loss: false
+overwrite_output_dir: true
+report_to: none
+
+### train
+per_device_train_batch_size: ${PER_DEV_BS}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: ${GRAD_ACCUM}
+learning_rate: ${LR}
+num_train_epochs: ${EPOCHS}
+lr_scheduler_type: cosine
+warmup_ratio: 0.05
+bf16: true
+gradient_checkpointing: true
+ddp_timeout: 180000000
+seed: 42
+EOF
+
+echo "=== Starting LLaMA-Factory LoRA-SFT ==="
+echo "GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tr '\n' '; ')"
+echo "MODEL_PATH=${MODEL_PATH}"
+echo "DATASET_DIR=${DATASET_DIR}"
+echo "OUTPUT_DIR=${OUTPUT_DIR}"
+
+FORCE_TORCHRUN=1 "${LF_BIN}/llamafactory-cli" train "${TRAIN_YAML}"
+
+echo "=== Merging LoRA adapter -> ${MERGED_DIR} ==="
+mkdir -p "${MERGED_DIR}"
+cat > "${EXPORT_YAML}" <<EOF
+model_name_or_path: ${MODEL_PATH}
+adapter_name_or_path: ${OUTPUT_DIR}
+template: qwen3_5
+finetuning_type: lora
+trust_remote_code: true
+export_dir: ${MERGED_DIR}
+export_size: 5
+export_device: auto
+export_legacy_format: false
+EOF
+
+"${LF_BIN}/llamafactory-cli" export "${EXPORT_YAML}"
+echo "=== DONE: merged model saved at ${MERGED_DIR} ==="
