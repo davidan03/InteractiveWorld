@@ -30,7 +30,7 @@ HUMAN_MODEL_PATH="${HUMAN_MODEL_PATH:?HUMAN_MODEL_PATH must point to local model
 HUMAN_LORA_PATH="${HUMAN_LORA_PATH:-}"
 HUMAN_SERVED_NAME="${HUMAN_SERVED_NAME:-qwen35-human}"
 SERVER_BACKEND="${SERVER_BACKEND:-auto}"   # auto | hf | vllm
-ASSISTANT_CONTROL="${ASSISTANT_CONTROL:-oracle-verbal}"   # oracle-verbal | model
+ASSISTANT_CONTROL="${ASSISTANT_CONTROL:-model}"   # model | oracle-verbal
 ASSISTANT_PROVIDER="${ASSISTANT_PROVIDER:-openai}"
 ASSISTANT_MODEL="${ASSISTANT_MODEL:-gpt-6.2-sol}"
 TASK_IDS="${TASK_IDS:-ASK-13003,FIND-14002,GUIDE-14003,NARRATE-12801,ORCHESTRATE-13006,WATCH-14014}"
@@ -48,6 +48,19 @@ if [[ "${ASSISTANT_CONTROL}" == "model" && -z "${OPENAI_API_KEY:-}" ]]; then
   echo "ERROR: OPENAI_API_KEY is required when ASSISTANT_CONTROL=model" >&2
   exit 1
 fi
+
+IS_DRY_RUN=0
+FILTERED_EXTRA=()
+for _arg in "${EXTRA_ARGS[@]}"; do
+  if [[ "${_arg}" == "--dry-run" ]]; then
+    IS_DRY_RUN=1
+  else
+    FILTERED_EXTRA+=("${_arg}")
+  fi
+done
+EXTRA_ARGS=("${FILTERED_EXTRA[@]}")
+
+echo "=== Local Human Eval Config: ASSISTANT_CONTROL=${ASSISTANT_CONTROL} ASSISTANT_PROVIDER=${ASSISTANT_PROVIDER} ASSISTANT_MODEL=${ASSISTANT_MODEL} HUMAN=${HUMAN_SERVED_NAME} LORA=${HUMAN_LORA_PATH:-none} PERSONA=${PERSONA} TASKS=${TASK_IDS} ==="
 
 export PATH="/mmfs1/gscratch/krishna/dan29/bin:/mmfs1/sw/miniforge3/25.9.1-0/bin:${PATH}"
 export HF_HOME="/mmfs1/gscratch/krishna/dan29/hf"
@@ -115,13 +128,16 @@ trap cleanup EXIT
 # Auto-pick server backend: use lightweight HF server on Turing/rtx6k (sm < 80) or when LoRA path is supplied
 if [[ "${SERVER_BACKEND}" == "auto" ]]; then
   _cc_major="${GPU_ARCH%%_*}"
-  if [[ -n "${HUMAN_LORA_PATH}" ]] || [[ -n "${_cc_major}" && "${_cc_major}" -lt 8 ]]; then
+  if [[ -n "${HUMAN_LORA_PATH}" ]] || [[ "${_cc_major}" =~ ^[0-9]+$ && "${_cc_major}" -lt 8 ]]; then
     SERVER_BACKEND="hf"
   else
     SERVER_BACKEND="vllm"
   fi
 fi
 
+if [[ "${IS_DRY_RUN}" == "1" ]]; then
+  VLLM_PORT=18100
+else
 echo "=== Launching local ${SERVER_BACKEND} Human server on GPU=${VLLM_GPU}, port=${VLLM_PORT} ==="
 echo "MODEL=${HUMAN_MODEL_PATH} LORA=${HUMAN_LORA_PATH:-none} SERVED_NAME=${HUMAN_SERVED_NAME}"
 if [[ "${SERVER_BACKEND}" == "hf" ]]; then
@@ -179,6 +195,7 @@ if [[ "${READY}" != "1" ]]; then
   echo "ERROR: vLLM server timed out after 300s. Tail of ${VLLM_LOG}:" >&2
   tail -n 60 "${VLLM_LOG}" >&2 || true
   exit 1
+fi
 fi
 
 echo "git_commit=${GIT_SHA} assistant_control=${ASSISTANT_CONTROL} assistant_model=${ASSISTANT_MODEL} human_model=${HUMAN_SERVED_NAME} human_path=${HUMAN_MODEL_PATH} persona=${PERSONA} seed=${SEED} tasks=${TASK_IDS} arms=${ARMS} streaming=${STREAMING_SPEECH}" \
@@ -286,6 +303,12 @@ with open(matrix_json, "w", encoding="utf-8") as fh:
 PY
 
 cd "${REPO_ROOT}"
+if [[ "${IS_DRY_RUN}" == "1" ]]; then
+  cat "${MATRIX_JSON}"
+  /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 "${REPO_ROOT}/benchmark/evaluation/run_arm_matrix.py" \
+    --matrix "${MATRIX_JSON}" --dry-run
+  exit 0
+fi
 OVERALL_RC=0
 env -u CUDA_VISIBLE_DEVICES /mmfs1/gscratch/krishna/dan29/bin/isaac-python-5.1 \
   "${REPO_ROOT}/benchmark/evaluation/run_arm_matrix.py" \
