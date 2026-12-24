@@ -27,7 +27,9 @@ STAMP="$(date +%Y%m%d_%H%M%S)"
 GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
 
 HUMAN_MODEL_PATH="${HUMAN_MODEL_PATH:?HUMAN_MODEL_PATH must point to local model dir}"
+HUMAN_LORA_PATH="${HUMAN_LORA_PATH:-}"
 HUMAN_SERVED_NAME="${HUMAN_SERVED_NAME:-qwen35-human}"
+SERVER_BACKEND="${SERVER_BACKEND:-auto}"   # auto | hf | vllm
 ASSISTANT_CONTROL="${ASSISTANT_CONTROL:-oracle-verbal}"   # oracle-verbal | model
 ASSISTANT_PROVIDER="${ASSISTANT_PROVIDER:-openai}"
 ASSISTANT_MODEL="${ASSISTANT_MODEL:-gpt-6.2-sol}"
@@ -110,24 +112,53 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== Launching local vLLM Human server on GPU=${VLLM_GPU}, port=${VLLM_PORT}, mem_util=${VLLM_MEM_UTIL} ==="
-echo "MODEL=${HUMAN_MODEL_PATH} SERVED_NAME=${HUMAN_SERVED_NAME}"
-CUDA_VISIBLE_DEVICES="${VLLM_GPU}" \
-  LD_LIBRARY_PATH="${VLLM_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
-  "${VLLM_PYTHON}" -u -m vllm.entrypoints.openai.api_server \
-  --model "${HUMAN_MODEL_PATH}" \
-  --served-model-name "${HUMAN_SERVED_NAME}" \
-  --host 127.0.0.1 \
-  --port "${VLLM_PORT}" \
-  --dtype bfloat16 \
-  --max-model-len 16384 \
-  --gpu-memory-utilization "${VLLM_MEM_UTIL}" \
-  --enforce-eager \
-  --limit-mm-per-prompt '{"image": 16}' \
-  --default-chat-template-kwargs '{"enable_thinking": false}' \
-  --trust-remote-code \
-  > "${VLLM_LOG}" 2>&1 &
-VLLM_PID=$!
+# Auto-pick server backend: use lightweight HF server on Turing/rtx6k (sm < 80) or when LoRA path is supplied
+if [[ "${SERVER_BACKEND}" == "auto" ]]; then
+  _cc_major="${GPU_ARCH%%_*}"
+  if [[ -n "${HUMAN_LORA_PATH}" ]] || [[ -n "${_cc_major}" && "${_cc_major}" -lt 8 ]]; then
+    SERVER_BACKEND="hf"
+  else
+    SERVER_BACKEND="vllm"
+  fi
+fi
+
+echo "=== Launching local ${SERVER_BACKEND} Human server on GPU=${VLLM_GPU}, port=${VLLM_PORT} ==="
+echo "MODEL=${HUMAN_MODEL_PATH} LORA=${HUMAN_LORA_PATH:-none} SERVED_NAME=${HUMAN_SERVED_NAME}"
+if [[ "${SERVER_BACKEND}" == "hf" ]]; then
+  LF_PY="/mmfs1/gscratch/krishna/dan29/conda/envs/llamafactory/bin/python"
+  _hf_args=(
+    --model "${HUMAN_MODEL_PATH}"
+    --served-model-name "${HUMAN_SERVED_NAME}"
+    --host 127.0.0.1
+    --port "${VLLM_PORT}"
+    --max-pixels "${HUMAN_MAX_PIXELS:-401408}"
+  )
+  if [[ -n "${HUMAN_LORA_PATH}" ]]; then
+    _hf_args+=(--lora-path "${HUMAN_LORA_PATH}")
+  fi
+  CUDA_VISIBLE_DEVICES="${VLLM_GPU}" \
+    "${LF_PY}" -u "${REPO_ROOT}/scripts/serve_hf_vlm.py" \
+    "${_hf_args[@]}" \
+    > "${VLLM_LOG}" 2>&1 &
+  VLLM_PID=$!
+else
+  CUDA_VISIBLE_DEVICES="${VLLM_GPU}" \
+    LD_LIBRARY_PATH="${VLLM_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+    "${VLLM_PYTHON}" -u -m vllm.entrypoints.openai.api_server \
+    --model "${HUMAN_MODEL_PATH}" \
+    --served-model-name "${HUMAN_SERVED_NAME}" \
+    --host 127.0.0.1 \
+    --port "${VLLM_PORT}" \
+    --dtype bfloat16 \
+    --max-model-len 16384 \
+    --gpu-memory-utilization "${VLLM_MEM_UTIL}" \
+    --enforce-eager \
+    --limit-mm-per-prompt '{"image": 16}' \
+    --default-chat-template-kwargs '{"enable_thinking": false}' \
+    --trust-remote-code \
+    > "${VLLM_LOG}" 2>&1 &
+  VLLM_PID=$!
+fi
 
 # Wait up to 300s for vLLM readiness
 READY=0
