@@ -383,9 +383,14 @@ def _model_human_action_retry_decision(
         str(value.get("reason") or "").strip().upper() for value in failed_outcomes
     }
     reason_names.discard("")
-    if (reason_names and reason_names <= _MODEL_HUMAN_COMMAND_FAILURES) or (
-        failed_outcomes
-        and all(_is_deterministic_physical_command_failure(v) for v in failed_outcomes)
+    if (
+        (reason_names and bool(reason_names & _MODEL_HUMAN_COMMAND_FAILURES))
+        or (
+            failed_outcomes
+            and all(
+                _is_deterministic_physical_command_failure(v) for v in failed_outcomes
+            )
+        )
     ):
         return {
             "kind": "command_failure",

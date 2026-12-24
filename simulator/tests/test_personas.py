@@ -1074,6 +1074,20 @@ class HumanGuardAndMetricTests(unittest.TestCase):
             _model_human_action_retry_decision(before, after_transient)["kind"],
             "retryable_transient",
         )
+        # Multi-primitive [Open] on a non-articulated surface (PATH_BLOCKED + NOT_ARTICULATED)
+        # is a deterministic command_failure, not unattributed_failure.
+        after_non_articulated = {
+            "held": [],
+            "score": {"success": False},
+            "outcomes": [
+                {"ok": False, "reason": "PATH_BLOCKED", "detail": "no reachable place to stand near <surf_2>"},
+                {"ok": False, "reason": "NOT_ARTICULATED", "detail": "surf_2 has no registered openable controller"},
+            ],
+        }
+        self.assertEqual(
+            _model_human_action_retry_decision(before, after_non_articulated)["kind"],
+            "command_failure",
+        )
 
     def test_answerphone_watch_lifecycle_no_keyerror(self) -> None:
         from simulator.interaction.taskpack_interaction import (
