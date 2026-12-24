@@ -46,6 +46,18 @@ _REFUSAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_STUB_REASONING_RE = re.compile(
+    r"^(?:not\s+provided|withheld|\[withheld\]|not\s+shared|omitted|hidden|none|n/?a|no\s+reasoning|—|--|-|\.+|\s*)\.?$",
+    re.IGNORECASE,
+)
+
+
+def _is_stub_reasoning(rea: str) -> bool:
+    text = (rea or "").strip()
+    if len(text) < 12:
+        return True
+    return _STUB_REASONING_RE.match(text) is not None
+
 
 def _norm_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower())
@@ -104,6 +116,7 @@ def build_dataset(
     split_config_path: Path | None,
     allowed_human_models: set[str],
     drop_failed_actions: bool,
+    drop_stub_reasoning: bool = False,
     max_images: int,
     val_fraction: float,
     max_turns_per_task: int,
@@ -223,6 +236,9 @@ def build_dataset(
                     continue
                 if spk and _REFUSAL_RE.search(spk):
                     stats["dropped_reasons"]["refusal_in_speak"] += 1
+                    continue
+                if drop_stub_reasoning and _is_stub_reasoning(rea):
+                    stats["dropped_reasons"]["stub_reasoning"] += 1
                     continue
 
                 # Only the final human_input of a tick maps cleanly to env_result
@@ -424,6 +440,7 @@ def build_dataset(
         "final_split_counts": {k: len(v) for k, v in buckets.items()},
         "run_globs": run_globs,
         "drop_failed_actions": drop_failed_actions,
+        "drop_stub_reasoning": drop_stub_reasoning,
         "max_images": max_images,
         "max_turns_per_task": max_turns_per_task,
         "extra_train_jsons": extra_train_paths,
@@ -466,6 +483,12 @@ def main() -> None:
         help="Keep non-looping failed physical actions instead of dropping them",
     )
     parser.add_argument(
+        "--drop-stub-reasoning",
+        action="store_true",
+        default=False,
+        help="Drop turns with empty or placeholder <reasoning> (e.g., 'Not provided.', '—', 'Withheld.')",
+    )
+    parser.add_argument(
         "--max-images",
         type=int,
         default=8,
@@ -504,6 +527,7 @@ def main() -> None:
         split_config_path=Path(args.split_config) if args.split_config else None,
         allowed_human_models=set(args.human_models),
         drop_failed_actions=not args.keep_failed_actions,
+        drop_stub_reasoning=args.drop_stub_reasoning,
         max_images=args.max_images,
         val_fraction=args.val_fraction,
         max_turns_per_task=args.max_turns_per_task,

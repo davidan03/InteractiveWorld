@@ -33,8 +33,16 @@ from scripts.build_human_sft_dataset import (
     _REFUSAL_RE,
     _collect_eval_files,
     _extract_tags,
+    _is_stub_reasoning,
     _norm_text,
     _valid_action_block,
+)
+
+_TEACHER_EXPLICIT_PLAN_SUFFIX = (
+    "\n\nFormatting requirement for this distillation trace: inside <reasoning>...</reasoning>, "
+    "always write 1-2 brief, concrete sentences describing the relevant visual/spoken context and "
+    "why you chose this <action> and <speak>. Never write 'Not provided', 'Withheld', '—', or leave "
+    "<reasoning> blank."
 )
 from simulator.interaction.api_budget import (
     ApiBudgetExceededError,
@@ -303,6 +311,8 @@ def collect_dagger_labels(
     concurrency: int,
     seed: int,
     dry_run: bool,
+    drop_stub_reasoning: bool = True,
+    enforce_teacher_plan: bool = True,
 ) -> dict[str, Any]:
     candidates, scan_stats = scan_student_candidates(
         run_globs=run_globs,
@@ -384,8 +394,13 @@ def collect_dagger_labels(
             return None
         try:
             imgs_b64 = [_encode_image_b64(p) for p in cand["images"]]
+            teacher_sys = (
+                cand["system_prompt"] + _TEACHER_EXPLICIT_PLAN_SUFFIX
+                if enforce_teacher_plan
+                else cand["system_prompt"]
+            )
             req = {
-                "system": cand["system_prompt"],
+                "system": teacher_sys,
                 "messages": [
                     {
                         "role": "user",
@@ -469,6 +484,9 @@ def collect_dagger_labels(
         if spk and _REFUSAL_RE.search(spk):
             teacher_dropped["refusal_in_speak"] += 1
             continue
+        if drop_stub_reasoning and _is_stub_reasoning(rea):
+            teacher_dropped["stub_reasoning"] += 1
+            continue
 
         clean_target = (
             f"<reasoning>{rea}</reasoning>\n"
@@ -544,6 +562,8 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dry-run", action="store_true", default=False)
+    parser.add_argument("--allow-stub-reasoning", action="store_true", default=False)
+    parser.add_argument("--no-teacher-plan-prompt", action="store_true", default=False)
     args = parser.parse_args()
 
     manifest = collect_dagger_labels(
@@ -563,6 +583,8 @@ def main() -> None:
         concurrency=args.concurrency,
         seed=args.seed,
         dry_run=args.dry_run,
+        drop_stub_reasoning=not args.allow_stub_reasoning,
+        enforce_teacher_plan=not args.no_teacher_plan_prompt,
     )
     print(json.dumps(manifest, indent=2))
 

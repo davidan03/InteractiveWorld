@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 import unittest
 
-from scripts.build_human_sft_dataset import build_dataset
+from scripts.build_human_sft_dataset import _is_stub_reasoning, build_dataset
 from scripts.collect_dagger_labels import collect_dagger_labels
 
 
@@ -281,6 +281,16 @@ class DaggerPipelineIntegrationTest(unittest.TestCase):
                 )
                 self.assertEqual(ds_m["extra_train_turns_added"], 2)
                 self.assertEqual(ds_m["final_split_counts"]["train"], 3)
+                # Verify teacher request got the observable-plan suffix while student shard kept original sys prompt
+                self.assertIn("Formatting requirement for this distillation trace", received[0]["messages"][0]["content"])
+                dag_rows = json.loads((dagger_out / "dagger_train.json").read_text(encoding="utf-8"))
+                self.assertEqual(dag_rows[0]["messages"][0]["content"], "sys")
+                # Verify stub reasoning detection
+                self.assertTrue(_is_stub_reasoning("Not provided."))
+                self.assertTrue(_is_stub_reasoning("—"))
+                self.assertTrue(_is_stub_reasoning("Withheld."))
+                self.assertTrue(_is_stub_reasoning(""))
+                self.assertFalse(_is_stub_reasoning("The assistant asked me to walk toward the sink."))
         finally:
             server.shutdown()
             server.server_close()
