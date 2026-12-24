@@ -176,9 +176,9 @@ else
   VLLM_PID=$!
 fi
 
-# Wait up to 300s for vLLM readiness
+# Wait up to 600s for local VLM server readiness (gscratch safetensors contention)
 READY=0
-for i in $(seq 1 150); do
+for i in $(seq 1 300); do
   if ! kill -0 "${VLLM_PID}" 2>/dev/null; then
     echo "ERROR: vLLM server exited prematurely. Tail of ${VLLM_LOG}:" >&2
     tail -n 60 "${VLLM_LOG}" >&2 || true
@@ -192,7 +192,7 @@ for i in $(seq 1 150); do
   sleep 2
 done
 if [[ "${READY}" != "1" ]]; then
-  echo "ERROR: vLLM server timed out after 300s. Tail of ${VLLM_LOG}:" >&2
+  echo "ERROR: vLLM server timed out after 600s. Tail of ${VLLM_LOG}:" >&2
   tail -n 60 "${VLLM_LOG}" >&2 || true
   exit 1
 fi
