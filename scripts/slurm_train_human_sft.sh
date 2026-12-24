@@ -46,9 +46,23 @@ CUTOFF_LEN="${CUTOFF_LEN:-12288}"
 IMAGE_MAX_PIXELS="${IMAGE_MAX_PIXELS:-262144}"
 EVAL_STEPS="${EVAL_STEPS:-100}"
 SAVE_STEPS="${SAVE_STEPS:-100}"
+SAVE_TOTAL_LIMIT="${SAVE_TOTAL_LIMIT:-4}"
 PRECISION="${PRECISION:-bf16}"
 FLASH_ATTN="${FLASH_ATTN:-auto}"
 DEEPSPEED_CFG="${DEEPSPEED_CFG:-}"
+
+if (( SAVE_STEPS % EVAL_STEPS == 0 )); then
+  LOAD_BEST_YAML="load_best_model_at_end: true
+metric_for_best_model: eval_loss
+greater_is_better: false"
+else
+  LOAD_BEST_YAML="load_best_model_at_end: false"
+fi
+
+RESUME_YAML=""
+if [[ "${AUTO_RESUME:-1}" == "1" ]] && compgen -G "${OUTPUT_DIR}/checkpoint-*" >/dev/null 2>&1; then
+  RESUME_YAML="resume_from_checkpoint: true"
+fi
 
 if [[ "${PRECISION}" == "fp16" ]]; then
   PREC_YAML="fp16: true"
@@ -101,10 +115,9 @@ save_steps: ${SAVE_STEPS}
 eval_steps: ${EVAL_STEPS}
 eval_strategy: steps
 save_strategy: steps
-save_total_limit: 2
-load_best_model_at_end: true
-metric_for_best_model: eval_loss
-greater_is_better: false
+save_total_limit: ${SAVE_TOTAL_LIMIT}
+${LOAD_BEST_YAML}
+${RESUME_YAML}
 plot_loss: false
 overwrite_output_dir: true
 report_to: none
