@@ -39,9 +39,9 @@ MERGED_DIR="${MERGED_DIR:-${OUTPUT_DIR}_merged}"
 LORA_RANK="${LORA_RANK:-32}"
 LORA_ALPHA="${LORA_ALPHA:-64}"
 LR="${LR:-1.0e-4}"
-EPOCHS="${EPOCHS:-3.0}"
+EPOCHS="${EPOCHS:-${NUM_EPOCHS:-2.0}}"
 GRAD_ACCUM="${GRAD_ACCUM:-8}"
-PER_DEV_BS="${PER_DEV_BS:-1}"
+PER_DEV_BS="${PER_DEV_BS:-${PER_DEVICE_BS:-1}}"
 CUTOFF_LEN="${CUTOFF_LEN:-12288}"
 IMAGE_MAX_PIXELS="${IMAGE_MAX_PIXELS:-262144}"
 EVAL_STEPS="${EVAL_STEPS:-100}"
@@ -130,7 +130,20 @@ echo "MODEL_PATH=${MODEL_PATH}"
 echo "DATASET_DIR=${DATASET_DIR}"
 echo "OUTPUT_DIR=${OUTPUT_DIR}"
 
-FORCE_TORCHRUN=1 "${LF_BIN}/llamafactory-cli" train "${TRAIN_YAML}"
+NGPUS="$(nvidia-smi --query-gpu=name --format=csv,noheader | wc -l | tr -d '[:space:]')"
+MASTER_PORT="$(( 29500 + (${SLURM_JOB_ID:-$$} % 20000) ))"
+echo "NGPUS=${NGPUS} MASTER_PORT=${MASTER_PORT} PRECISION=${PRECISION} EPOCHS=${EPOCHS}"
+if [[ "${NGPUS}" -gt 1 ]]; then
+  "${LF_BIN}/torchrun" \
+    --nnodes 1 \
+    --node_rank 0 \
+    --nproc_per_node "${NGPUS}" \
+    --master_addr 127.0.0.1 \
+    --master_port "${MASTER_PORT}" \
+    "${REPO_ROOT}/scripts/run_lf_train.py" "${TRAIN_YAML}"
+else
+  "${LF_BIN}/python" "${REPO_ROOT}/scripts/run_lf_train.py" "${TRAIN_YAML}"
+fi
 
 echo "=== Merging LoRA adapter -> ${MERGED_DIR} ==="
 mkdir -p "${MERGED_DIR}"
