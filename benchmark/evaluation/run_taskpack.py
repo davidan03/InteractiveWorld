@@ -2361,6 +2361,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="optional 5-axis IVG-style persona preset for the simulated Human (e.g. classic_novice, speed_demon)",
     )
     parser.add_argument(
+        "--human-policy",
+        choices=("auto", "model", "scripted"),
+        default="auto",
+        help="Human policy mode: auto (scripted for oracle-verbal, model otherwise), model, or scripted",
+    )
+    parser.add_argument(
         "--human-policy-mode",
         default="strict",
         choices=("strict", "persona_audit", "natural"),
@@ -2441,7 +2447,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         watch_human_turn_guard="on",
         orchestrate_human_turn_guard="on",
         human_frame_policy="recent",
-        human_policy="auto",
         progress_line="off",
         action_retries=2,
         watch_preassistant_recovery_allowance=8,

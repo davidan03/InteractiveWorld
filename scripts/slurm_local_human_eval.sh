@@ -224,7 +224,8 @@ for name in [a for a in arms_s.split(",") if a]:
 
 common = [
     "--assistant", a_ctrl,
-    "--human-provider", "openai",
+    "--human-policy", "model",
+    "--human-provider", "openai-compatible",
     "--human-base-url", h_url,
     "--human-model", h_mod,
     "--human-api-key-env", "LOCAL_VLLM_DUMMY_KEY",

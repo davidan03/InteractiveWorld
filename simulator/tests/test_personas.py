@@ -1087,6 +1087,42 @@ class HumanGuardAndMetricTests(unittest.TestCase):
         self.assertIn("ANSWERPHONE", pos)
         self.assertEqual(pos["ANSWERPHONE"], 5)
 
+    def test_oracle_verbal_with_explicit_model_human_policy(self) -> None:
+        import os
+        from unittest import mock
+        from benchmark.evaluation import run_taskpack
+
+        a_auto = run_taskpack._parse_args(
+            ["--task-id", "ASK-13003", "--assistant", "oracle-verbal"]
+        )
+        self.assertEqual(run_taskpack._human_policy(a_auto), "scripted")
+        self.assertEqual(a_auto.human_model, "taskpack-control/scripted-human")
+
+        with mock.patch.dict(os.environ, {"LOCAL_VLLM_DUMMY_KEY": "test-dummy"}):
+            a_model = run_taskpack._parse_args(
+                [
+                    "--task-id",
+                    "ASK-13003",
+                    "--assistant",
+                    "oracle-verbal",
+                    "--human-policy",
+                    "model",
+                    "--human-provider",
+                    "openai-compatible",
+                    "--human-base-url",
+                    "http://127.0.0.1:18100/v1",
+                    "--human-model",
+                    "qwen35-9b-zs",
+                    "--human-api-key-env",
+                    "LOCAL_VLLM_DUMMY_KEY",
+                    "--human-policy-mode",
+                    "natural",
+                ]
+            )
+        self.assertEqual(run_taskpack._human_policy(a_model), "model")
+        self.assertEqual(a_model.human_model, "qwen35-9b-zs")
+        self.assertEqual(a_model.human_base_url, "http://127.0.0.1:18100/v1")
+
 
 if __name__ == "__main__":
     unittest.main()
