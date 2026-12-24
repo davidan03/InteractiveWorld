@@ -107,6 +107,7 @@ def build_dataset(
     max_images: int,
     val_fraction: float,
     max_turns_per_task: int,
+    max_total_chars: int = 0,
     seed: int,
 ) -> dict[str, Any]:
     holdout_tasks: set[str] = set()
@@ -285,6 +286,12 @@ def build_dataset(
                 else:
                     user_content = user_prompt
 
+                if max_total_chars > 0 and (
+                    len(sys_prompt) + len(user_content) + len(clean_target) > max_total_chars
+                ):
+                    stats["dropped_reasons"]["exceeds_max_total_chars"] += 1
+                    continue
+
                 record = {
                     "messages": [
                         {"role": "system", "content": sys_prompt},
@@ -436,6 +443,12 @@ def main() -> None:
         default=800,
         help="Cap train turns per task (preserving all persona turns first; 0=no cap)",
     )
+    parser.add_argument(
+        "--max-total-chars",
+        type=int,
+        default=0,
+        help="Drop extreme prompt-length outliers whose total char count exceeds this limit (0=no cap)",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -448,6 +461,7 @@ def main() -> None:
         max_images=args.max_images,
         val_fraction=args.val_fraction,
         max_turns_per_task=args.max_turns_per_task,
+        max_total_chars=args.max_total_chars,
         seed=args.seed,
     )
     print(json.dumps(manifest, indent=2))
