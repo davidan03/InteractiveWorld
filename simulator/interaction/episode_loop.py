@@ -3516,6 +3516,12 @@ def run_episode(  # noqa: C901
                 cmd, from_queue, interaction_turn = _interaction_human_command(
                     proto, interaction, turn_obs, a_out, human_frames
                 )
+                if not score_baseline_captured and interaction.score_baseline_ready():
+                    obs = {**obs, "score": env.capture_score_baseline()}
+                    assert_unscored_state(obs, "TaskPack continuous WATCH handoff")
+                    score_baseline_captured = True
+                    proto._n["score_baseline_captured"] = 1
+                    proto._n["score_baseline_tick"] = tick
             except HumanInvalidAttemptLimitError as exc:
                 if cap is not None:
                     _record_interaction_human_inputs(

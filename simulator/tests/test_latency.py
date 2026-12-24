@@ -2054,6 +2054,169 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             proto._sim_clock.summary()["streaming_early_reactions"], 1
         )
 
+    def test_continuous_watch_early_assistant_speech_captures_score_baseline(
+        self,
+    ) -> None:
+        from simulator.interaction.taskpack_interaction import (
+            TaskPackInteractionSession,
+        )
+
+        # 1. Verify TaskPackInteractionSession.score_baseline_ready() flips True on early speech.
+        session = TaskPackInteractionSession.__new__(TaskPackInteractionSession)
+        session.spec = types.SimpleNamespace(
+            family="WATCH",
+            opening=types.SimpleNamespace(
+                continuous_watch=True,
+                actions=("[Walk] <sink> (1)", "[Grab] <mug> (1)", "[Put] <mug> (1) <rack> (1)"),
+                watch_utterances=(),
+            ),
+            watch_interventions=(
+                types.SimpleNamespace(earliest_opening_action_index=2),
+            ),
+            default_commands=(),
+        )
+        session.opening_index = 0
+        session._watch_assistant_ever_spoken = False
+        self.assertFalse(session.score_baseline_ready())
+        session._watch_assistant_ever_spoken = True
+        self.assertTrue(session.score_baseline_ready())
+
+        # 2. Verify run_episode captures baseline BEFORE executing the Human's response step.
+        events: list[str] = []
+
+        class _OrderEnv(_MockEnv):
+            def capture_score_baseline(self) -> dict:
+                events.append("capture_score_baseline")
+                return {"success": False, "n_done": 0, "n_total": 1, "prohibitions_ok": True}
+
+            def step(self, cmd: str) -> dict:
+                events.append(f"step:{cmd}")
+                return super().step(cmd)
+
+        class _EarlyWatchInteraction:
+            answer_key = ()
+
+            def __init__(self) -> None:
+                self.opening = types.SimpleNamespace(
+                    continuous_watch=True,
+                    actions=("[Walk] <sink> (1)", "[Grab] <mug> (1)"),
+                    frame_policy="all",
+                    prelude_say="",
+                    handoff_say="",
+                    utterances=(),
+                )
+                self.spec = types.SimpleNamespace(
+                    family="WATCH",
+                    task_id="WATCH-TEST-EARLY",
+                    opening=self.opening,
+                )
+                self.opening_index = 0
+                self._watch_assistant_ever_spoken = False
+                self.successful_commands: list[str] = []
+                self.counters: dict[str, int] = {}
+                self.assistant_receives_opening_history = True
+
+            def pin_opening_intervals(self) -> bool:
+                return False
+
+            def keep_opening_start_frame(self) -> bool:
+                return True
+
+            def keep_opening_frame(self, idx: int) -> bool:
+                return True
+
+            def opening_utterances_before(self, idx: int) -> tuple:
+                return ()
+
+            def assert_tick_budget(self, max_ticks: int) -> None:
+                return None
+
+            def first_handoff_say(self) -> str:
+                return ""
+
+            def score_baseline_ready(self) -> bool:
+                return self.opening_index >= 2 or self._watch_assistant_ever_spoken
+
+            def assistant_observation(self, obs: dict, *, first: bool) -> dict:
+                return obs
+
+            def assistant_state(self, obs: dict) -> dict:
+                return {"goal_success": False, "waiting_for_assistant": False}
+
+            def note_assistant_turn(self, **kwargs) -> None:
+                return None
+
+            def note_opening_history(self, obs: dict) -> None:
+                return None
+
+            def progress_line(self) -> str:
+                return ""
+
+            def prepare_human_turn(self, assistant_say: str, pending_commands) -> object:
+                if assistant_say.strip():
+                    self._watch_assistant_ever_spoken = True
+                return types.SimpleNamespace(
+                    source="assistant_new" if assistant_say.strip() else "watch_opening",
+                    preempt_queue=False,
+                    new_assistant_speech=assistant_say,
+                    receives_frames=False,
+                    expected_watch_command="",
+                    private_plan="",
+                    planned_speech="",
+                    active_instruction=assistant_say,
+                )
+
+            def human_observation(self, obs: dict, turn: object) -> dict:
+                return obs
+
+            def translate_human_action(self, cmd: str, obs: dict) -> str:
+                return cmd
+
+            def record_human_action(self, *args, **kwargs) -> None:
+                return None
+
+            def note_human_idle(self, *args, **kwargs) -> None:
+                return None
+
+            def note_human_action_result(self, *args, **kwargs) -> None:
+                return None
+
+            def qualify_human_command(self, cmd: str) -> tuple[str, None]:
+                return cmd, None
+
+            def note_step(self, turn, cmd: str, *, succeeded: bool, **kwargs) -> None:
+                return None
+
+            def note_model_idle(self, turn, human_say: str) -> None:
+                return None
+
+        class _ScriptedProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=4)
+                self._interaction_human_policy = "model"
+
+            def _human_command(self, obs, say, frames):
+                self._last_human_say = ""
+                return "[Wait]"
+
+        env = _OrderEnv()
+        proto = _ScriptedProto()
+        interaction = _EarlyWatchInteraction()
+        run_episode(
+            env,
+            proto,
+            _MockBackend(["$interrupt$Put the mug on the desk instead.", "$done$"]),
+            _DummyLogger(),
+            _make_args(latency_mode="off", tts_mode="off", barge_in=False),
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+            interaction=interaction,
+        )
+        self.assertEqual(proto._n.get("score_baseline_captured"), 1)
+        self.assertIn("capture_score_baseline", events)
+        step_indices = [i for i, ev in enumerate(events) if ev.startswith("step:")]
+        self.assertTrue(step_indices)
+        self.assertLess(events.index("capture_score_baseline"), step_indices[0])
+
 
 if __name__ == "__main__":
     unittest.main()

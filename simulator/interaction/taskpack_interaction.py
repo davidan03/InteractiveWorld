@@ -9645,7 +9645,10 @@ class TaskPackInteractionSession:
         A continuous WATCH row may open its intervention window before the final
         authored opening action.  That action is the mistake the Assistant is
         expected to prevent, so the baseline must be captured immediately before
-        that window rather than after a successful recovery.
+        that window rather than after a successful recovery.  If the Assistant
+        intervenes earlier than the authored boundary, the episode has already
+        transitioned from setup to live collaboration and the baseline must be
+        captured immediately before the Human executes the Assistant-directed turn.
         """
         boundaries = [
             window.earliest_opening_action_index
@@ -9653,7 +9656,7 @@ class TaskPackInteractionSession:
             if window.earliest_opening_action_index is not None
         ]
         boundary = min(boundaries, default=len(self.spec.opening.actions))
-        return self.opening_index >= boundary
+        return self.opening_index >= boundary or self._watch_assistant_ever_spoken
 
     def keep_opening_frame(self, command: str, index: int, total: int) -> bool:
         if self.spec.opening.frame_policy == "all_actions_budgeted":
