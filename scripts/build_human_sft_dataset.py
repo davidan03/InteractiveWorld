@@ -108,6 +108,7 @@ def build_dataset(
     val_fraction: float,
     max_turns_per_task: int,
     max_total_chars: int = 0,
+    extra_train_jsons: list[Path] | None = None,
     seed: int,
 ) -> dict[str, Any]:
     holdout_tasks: set[str] = set()
@@ -349,6 +350,43 @@ def build_dataset(
         stats["train_by_persona"][rec["meta"]["persona"]] += 1
         stats["train_by_task"][rec["meta"]["task_id"]] += 1
 
+    extra_train_added = 0
+    extra_train_paths: list[str] = []
+    if extra_train_jsons:
+        seen_train_sigs: set[str] = set()
+        for rec in buckets["train"]:
+            msgs = rec.get("messages") or []
+            if len(msgs) >= 3:
+                sig = hashlib.sha1(
+                    (str(msgs[1].get("content") or "") + "\x00" + str(msgs[2].get("content") or "")).encode("utf-8")
+                ).hexdigest()
+                seen_train_sigs.add(sig)
+        for extra_path in extra_train_jsons:
+            extra_train_paths.append(str(extra_path))
+            rows_in = json.loads(extra_path.read_text(encoding="utf-8"))
+            for row in rows_in:
+                msgs = row.get("messages") or []
+                imgs = row.get("images") or []
+                if len(msgs) < 3:
+                    continue
+                tot_len = sum(len(str(m.get("content") or "")) for m in msgs)
+                if max_total_chars > 0 and tot_len > max_total_chars:
+                    stats["dropped_reasons"]["extra_exceeds_max_total_chars"] += 1
+                    continue
+                if any(not os.path.exists(str(im)) for im in imgs):
+                    stats["dropped_reasons"]["extra_missing_image"] += 1
+                    continue
+                sig = hashlib.sha1(
+                    (str(msgs[1].get("content") or "") + "\x00" + str(msgs[2].get("content") or "")).encode("utf-8")
+                ).hexdigest()
+                if sig in seen_train_sigs:
+                    stats["dropped_reasons"]["extra_duplicate_turn"] += 1
+                    continue
+                seen_train_sigs.add(sig)
+                buckets["train"].append({"messages": msgs, "images": imgs})
+                extra_train_added += 1
+        rng.shuffle(buckets["train"])
+
     output_dir.mkdir(parents=True, exist_ok=True)
     dataset_info: dict[str, Any] = {}
     for split_name, rows in buckets.items():
@@ -388,6 +426,8 @@ def build_dataset(
         "drop_failed_actions": drop_failed_actions,
         "max_images": max_images,
         "max_turns_per_task": max_turns_per_task,
+        "extra_train_jsons": extra_train_paths,
+        "extra_train_turns_added": extra_train_added,
     }
     (output_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -449,6 +489,12 @@ def main() -> None:
         default=0,
         help="Drop extreme prompt-length outliers whose total char count exceeds this limit (0=no cap)",
     )
+    parser.add_argument(
+        "--extra-train-jsons",
+        nargs="*",
+        default=[],
+        help="Optional extra ShareGPT train JSON shards (e.g., Online DAgger labels) to merge into train split",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -462,6 +508,7 @@ def main() -> None:
         val_fraction=args.val_fraction,
         max_turns_per_task=args.max_turns_per_task,
         max_total_chars=args.max_total_chars,
+        extra_train_jsons=[Path(p) for p in (args.extra_train_jsons or [])],
         seed=args.seed,
     )
     print(json.dumps(manifest, indent=2))
