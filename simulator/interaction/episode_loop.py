@@ -323,6 +323,52 @@ def _step_outcomes_and_failures(
     return outcomes, [value for value in failures if value and value != "OK"]
 
 
+_DETERMINISTIC_PATH_BLOCKED_MARKERS: tuple[str, ...] = (
+    "clear ahead",
+    "wall/furniture",
+    "ego-guided body may not be carried",
+    "fixture movement has zero length",
+)
+_DETERMINISTIC_UNREADABLE_LABEL_MARKERS: tuple[str, ...] = (
+    "too_small",
+    "distance=",
+    "occluded",
+    "out_of_view",
+    "too_far",
+    "pitch=",
+    "roll=",
+)
+_DETERMINISTIC_GRASP_PRECONDITION_MARKERS: tuple[str, ...] = (
+    "already holding",
+    "empty hand",
+    "hands full",
+    "hand is full",
+)
+
+
+def _is_deterministic_physical_command_failure(outcome: Mapping[str, object]) -> bool:
+    """Return True when a failed outcome is an ordinary physical/precondition result, not a simulator fault."""
+    reason = str(outcome.get("reason") or "").strip().upper()
+    if not reason:
+        return False
+    if reason in _MODEL_HUMAN_COMMAND_FAILURES:
+        return True
+    detail = str(outcome.get("detail") or "").strip().lower()
+    if not detail:
+        return False
+    if reason == "PATH_BLOCKED":
+        return any(marker in detail for marker in _DETERMINISTIC_PATH_BLOCKED_MARKERS)
+    if reason == "UNREADABLE_LABEL":
+        return any(
+            marker in detail for marker in _DETERMINISTIC_UNREADABLE_LABEL_MARKERS
+        )
+    if reason == "GRASP_FAILED":
+        return any(
+            marker in detail for marker in _DETERMINISTIC_GRASP_PRECONDITION_MARKERS
+        )
+    return False
+
+
 def _model_human_action_retry_decision(
     observation_before: Mapping[str, object],
     observation_after: Mapping[str, object],
@@ -337,7 +383,10 @@ def _model_human_action_retry_decision(
         str(value.get("reason") or "").strip().upper() for value in failed_outcomes
     }
     reason_names.discard("")
-    if reason_names and reason_names <= _MODEL_HUMAN_COMMAND_FAILURES:
+    if (reason_names and reason_names <= _MODEL_HUMAN_COMMAND_FAILURES) or (
+        failed_outcomes
+        and all(_is_deterministic_physical_command_failure(v) for v in failed_outcomes)
+    ):
         return {
             "kind": "command_failure",
             "retry": False,

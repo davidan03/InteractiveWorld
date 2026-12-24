@@ -791,6 +791,7 @@ _ASK_ACTION_CUES: Mapping[str, frozenset[str]] = {
     ),
 }
 _ASK_OMISSION_ACTION_CUES: Mapping[str, frozenset[str]] = {
+    "ANSWERPHONE": frozenset({"answer"}),
     "ATTACH": frozenset(
         {"assemble", "attach", "connect", "fasten", "install", "mount"}
     ),
@@ -2710,10 +2711,13 @@ def _watch_lifecycle_action_positions(
         action_kind: min(
             index
             for index, word in enumerate(words)
-            if word in _ASK_OMISSION_ACTION_CUES[action_kind]
+            if word in _ASK_OMISSION_ACTION_CUES.get(action_kind, ())
         )
         for action_kind in requested
-        if any(word in _ASK_OMISSION_ACTION_CUES[action_kind] for word in words)
+        if any(
+            word in _ASK_OMISSION_ACTION_CUES.get(action_kind, ())
+            for word in words
+        )
     }
     if "PLACE" in requested and "PLACE" not in positioned:
         placement_cue = next(

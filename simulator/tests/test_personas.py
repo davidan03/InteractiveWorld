@@ -1010,6 +1010,83 @@ class HumanGuardAndMetricTests(unittest.TestCase):
         narr_nat = human_system("NARRATE", human_policy_mode="natural")
         self.assertNotIn("Emit at most one action line per response", narr_nat)
 
+    def test_deterministic_physical_failures_do_not_void_episode(self) -> None:
+        from simulator.interaction.episode_loop import (
+            _model_human_action_retry_decision,
+            _note_model_human_retry_terminal,
+        )
+
+        before = {"held": [], "score": {"success": False}}
+        cases = [
+            {
+                "ok": False,
+                "reason": "PATH_BLOCKED",
+                "detail": "forward 0.60 m from (4.75,0.97) yaw=171: only 0.43 m clear ahead (wall/furniture)",
+            },
+            {
+                "ok": False,
+                "reason": "PATH_BLOCKED",
+                "detail": "ego-guided body may not be carried to <surf_1> (3.80,-0.83)",
+            },
+            {
+                "ok": False,
+                "reason": "UNREADABLE_LABEL",
+                "detail": "item_1: too_small; detail=5.8px/12px, pitch=+47.7deg, distance=1.20m",
+            },
+            {
+                "ok": False,
+                "reason": "GRASP_FAILED",
+                "detail": "PICK while already holding an object",
+            },
+        ]
+        for outcome in cases:
+            after = {"held": [], "score": {"success": False}, "outcomes": [outcome]}
+            dec = _model_human_action_retry_decision(before, after)
+            self.assertEqual(dec["kind"], "command_failure", msg=str(outcome))
+            self.assertFalse(dec["retry"], msg=str(outcome))
+
+            class _P:
+                _n: dict = {}
+
+            p = _P()
+            _note_model_human_retry_terminal(
+                p, 1, str(dec["kind"]), retry_enabled=True, invalidate_failure=True
+            )
+            self.assertEqual(p._n.get("action_retry_invalid", 0), 0)
+
+        # Unknown GRASP_FAILED (physics fault, not hands-full) stays unattributed_failure.
+        after_unknown = {
+            "held": [],
+            "score": {"success": False},
+            "outcomes": [{"ok": False, "reason": "GRASP_FAILED", "detail": "physics solver diverged"}],
+        }
+        self.assertEqual(
+            _model_human_action_retry_decision(before, after_unknown)["kind"],
+            "unattributed_failure",
+        )
+        # Non-collision PATH_BLOCKED stays retryable_transient.
+        after_transient = {
+            "held": [],
+            "score": {"success": False},
+            "outcomes": [{"ok": False, "reason": "PATH_BLOCKED", "detail": "transient navmesh jitter"}],
+        }
+        self.assertEqual(
+            _model_human_action_retry_decision(before, after_transient)["kind"],
+            "retryable_transient",
+        )
+
+    def test_answerphone_watch_lifecycle_no_keyerror(self) -> None:
+        from simulator.interaction.taskpack_interaction import (
+            _watch_lifecycle_action_positions,
+        )
+
+        pos = _watch_lifecycle_action_positions(
+            "return to the call table, answer the phone, and put it back on the table",
+            ["return", "to", "the", "call", "table", "answer", "the", "phone", "and", "put", "it", "back"],
+        )
+        self.assertIn("ANSWERPHONE", pos)
+        self.assertEqual(pos["ANSWERPHONE"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

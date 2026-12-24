@@ -1048,15 +1048,22 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
                 self._tick_idx += 1
                 self._last_human_scripted = False
                 if i == 0:
+                    # Advance sim_time_s by 3.0s into the assistant's speaking phase
+                    # (speech starts at t=1.0s, ends at t=5.0s -> played_fraction=0.5).
+                    self._last_human_say = ""
+                    return "[Wait]"
+                if i == 1:
+                    # At t=3.0s (< 5.0s), human starts a 2.5s utterance (ends at 5.5s >= 5.0s).
+                    # Barge-in MUST be evaluated at speech onset (t=3.0s), not after 5.5s!
                     self._last_human_say = "Hold on, wait!"
                     return None
                 self._last_human_say = ""
                 return None
 
-        env = _MockEnv(frames_per_step=12)
-        proto = _OnsetProto(max_ticks=4)
-        # Tick 0: assistant starts 1s think + 4s TTS -> deliver_at_s=5.0
-        # Tick 1: sim_time_s=0.0 < 5.0; human speaks 2.5s -> onset barge-in MUST fire!
+        env = _MockEnv(frames_per_step=36)
+        proto = _OnsetProto(max_ticks=5)
+        # Tick 0: assistant starts 1s think + 4s TTS -> deliver_at_s=5.0; human [Wait] advances to t=3.0s.
+        # Tick 1: sim_time_s=3.0 < 5.0 (speaking); human speaks 2.5s (3.0+2.5=5.5 >= 5.0) -> onset barge-in MUST fire!
         backend = _MockBackend(["$interrupt$Long advice one two three four five six.", "$done$"])
         args = _make_args(
             latency_mode="fixed",
