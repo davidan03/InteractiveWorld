@@ -50,6 +50,7 @@ SAVE_TOTAL_LIMIT="${SAVE_TOTAL_LIMIT:-4}"
 PRECISION="${PRECISION:-bf16}"
 FLASH_ATTN="${FLASH_ATTN:-auto}"
 DEEPSPEED_CFG="${DEEPSPEED_CFG:-}"
+ADAPTER_PATH="${ADAPTER_PATH:-}"
 
 if (( SAVE_STEPS % EVAL_STEPS == 0 )); then
   LOAD_BEST_YAML="load_best_model_at_end: true
@@ -59,6 +60,10 @@ else
   LOAD_BEST_YAML="load_best_model_at_end: false"
 fi
 
+ADAPTER_YAML=""
+if [[ -n "${ADAPTER_PATH}" ]]; then
+  ADAPTER_YAML="adapter_name_or_path: ${ADAPTER_PATH}"
+fi
 RESUME_YAML=""
 if [[ "${AUTO_RESUME:-1}" == "1" ]] && compgen -G "${OUTPUT_DIR}/checkpoint-*" >/dev/null 2>&1; then
   RESUME_YAML="resume_from_checkpoint: true"
@@ -81,6 +86,7 @@ EXPORT_YAML="${OUTPUT_DIR}/export_merged.yaml"
 cat > "${TRAIN_YAML}" <<EOF
 ### model
 model_name_or_path: ${MODEL_PATH}
+${ADAPTER_YAML}
 trust_remote_code: true
 image_max_pixels: ${IMAGE_MAX_PIXELS}
 video_max_pixels: 65536
