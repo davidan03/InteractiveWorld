@@ -3460,11 +3460,7 @@ def run_episode(  # noqa: C901
             and not resuming_walk
             and not a_out.get("partial_say")
         ):
-            wait_s = (
-                sim_clock.advance_for_streaming_wait()
-                if sim_clock.config.streaming_speech
-                else sim_clock.advance_for_idle_wait()
-            )
+            wait_s = sim_clock.advance_for_idle_wait()
             if not popped_ready_silence:
                 recovery_budget.semantic_ticks = max(
                     0, recovery_budget.semantic_ticks - 1
@@ -3791,11 +3787,7 @@ def run_episode(  # noqa: C901
             _advance_human_speech(pending_human_speech_dt_s)
             pending_human_speech_dt_s = 0.0
             if sim_clock.enabled and sim_clock.has_in_flight:
-                wait_s = (
-                    sim_clock.advance_for_streaming_wait()
-                    if sim_clock.config.streaming_speech
-                    else sim_clock.advance_for_idle_wait()
-                )
+                wait_s = sim_clock.advance_for_idle_wait()
                 if not popped_ready_silence:
                     recovery_budget.semantic_ticks = max(
                         0, recovery_budget.semantic_ticks - 1

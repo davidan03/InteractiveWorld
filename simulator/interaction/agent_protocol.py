@@ -1171,13 +1171,14 @@ class IsaacAgentLoop:
         if barge_in_partial and streaming_speech:
             barge_in_block = (
                 f'ASSISTANT CURRENTLY SPEAKING (live streaming, heard so far): "{barge_in_partial}..."\n'
-                "LIVE STREAMING SPEECH: You are hearing this in real time while the assistant is still "
-                "talking. If what you already heard is an urgent warning/stop signal (e.g. 'Stop', "
-                "'Wait', 'Don't...') or already gives a clear actionable first physical step, react "
-                "immediately in <action> (for example [Wait] to halt a mistake, or begin the instructed "
-                "step) without waiting for the sentence to finish. If you need the rest of the sentence "
-                "before acting, leave <action> and <speak> empty to keep listening. Speak in <speak> "
-                "only to interrupt/barge in if what you heard so far is wrong, outdated, or already done.\n"
+                "LIVE STREAMING SPEECH: The assistant is STILL SPEAKING right now (not cut off). "
+                "NEVER ask 'Could you finish the instruction?' or interrupt just because the sentence "
+                "is unfinished. If what you already heard is an urgent warning/stop signal (e.g. 'Stop', "
+                "'Wait', 'Don't...') or already gives a clear actionable physical change while you are "
+                "moving, react immediately in <action> (for example [Wait] to halt a mistake) with "
+                "<speak> empty so the assistant can finish talking. Otherwise leave <speak> empty to "
+                "let them finish; speak in <speak> ONLY to barge in if what you heard is factually wrong "
+                "or already done.\n"
             )
         elif barge_in_partial:
             barge_in_block = (
@@ -1468,11 +1469,11 @@ class IsaacAgentLoop:
         if barge_in_partial and streaming_speech:
             barge_in_block = (
                 f'ASSISTANT CURRENTLY SPEAKING (live streaming, heard so far): "{barge_in_partial}..."\n'
-                "LIVE STREAMING SPEECH: You are hearing this in real time while the assistant is still "
-                "talking. If what you already heard is an urgent warning/stop signal or already gives a "
-                "clear actionable first step, react immediately in <action> without waiting for the "
-                "sentence to finish. Otherwise leave <action> and <speak> empty to keep listening, or "
-                "speak in <speak> only to interrupt if what you heard is wrong or outdated.\n"
+                "LIVE STREAMING SPEECH: The assistant is STILL SPEAKING right now (not cut off). "
+                "NEVER ask them to finish or interrupt just because the sentence is unfinished. If what "
+                "you already heard is an urgent stop/warning while you are moving, react immediately in "
+                "<action> with <speak> empty so they can finish talking; otherwise leave <speak> empty "
+                "to let them finish.\n"
             )
         elif barge_in_partial:
             barge_in_block = (

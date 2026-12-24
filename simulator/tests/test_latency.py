@@ -1997,6 +1997,7 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             def __init__(self) -> None:
                 super().__init__(max_ticks=8)
                 self.seen_streaming_obs: list[tuple[bool, str]] = []
+                self._step_idx = 0
                 self._reacted = False
 
             def _human_command(self, obs, say, frames):
@@ -2005,6 +2006,11 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
                 prefix = str(obs.get("_interaction_barge_in_partial_say") or "")
                 self.seen_streaming_obs.append((is_stream, prefix))
                 self._last_human_say = ""
+                idx = self._step_idx
+                self._step_idx += 1
+                if idx == 0:
+                    # Human is actively moving (2.0s step) while assistant starts speaking at t=1.0s.
+                    return "[Forward]"
                 if is_stream and "Stop" in prefix and not self._reacted:
                     self._reacted = True
                     return "[Wait]"
@@ -2026,7 +2032,7 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         audio_mod.build_tts_adapter = lambda cfg: _LongTTS()
         try:
             run_episode(
-                _MockEnv(frames_per_step=12),
+                _MockEnv(frames_per_step=24),
                 proto,
                 _MockBackend(
                     [
