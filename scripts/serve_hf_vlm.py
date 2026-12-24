@@ -82,7 +82,12 @@ def main() -> None:
     elif args.dtype == "fp16":
         dtype = torch.float16
     else:
-        dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
+        native_bf16 = (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] >= 8
+            and torch.cuda.is_bf16_supported()
+        )
+        dtype = torch.bfloat16 if native_bf16 else torch.float16
 
     t0 = time.perf_counter()
     print(f"[serve_hf_vlm] Loading {args.model} (dtype={dtype}, max_pixels={args.max_pixels})...", flush=True)
@@ -153,6 +158,7 @@ def main() -> None:
                     add_generation_prompt=True,
                     enable_thinking=args.enable_thinking,
                 )
+                t_req = time.perf_counter()
                 with gen_lock:
                     inputs = processor(
                         text=[prompt_text],
@@ -164,6 +170,7 @@ def main() -> None:
                     gen_kwargs: dict[str, Any] = {
                         "max_new_tokens": max(1, min(max_tokens, 2048)),
                         "do_sample": temperature > 1e-4,
+                        "logits_to_keep": 1,
                     }
                     if gen_kwargs["do_sample"]:
                         gen_kwargs["temperature"] = temperature
@@ -174,6 +181,14 @@ def main() -> None:
                     text = processor.decode(new_ids, skip_special_tokens=True)
                     comp_len = int(new_ids.shape[0])
                     finish_reason = "length" if comp_len >= gen_kwargs["max_new_tokens"] else "stop"
+                    del inputs, out_ids, new_ids
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                dt_req = time.perf_counter() - t_req
+                print(
+                    f"[serve_hf_vlm] 200 imgs={len(images)} prompt={prompt_len} comp={comp_len} dt={dt_req:.2f}s",
+                    flush=True,
+                )
 
                 self._send_json(
                     200,
@@ -197,6 +212,12 @@ def main() -> None:
                     },
                 )
             except Exception as exc:
+                import traceback
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                print(f"[serve_hf_vlm] 500 {type(exc).__name__}: {exc}", flush=True)
+                traceback.print_exc()
                 self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
