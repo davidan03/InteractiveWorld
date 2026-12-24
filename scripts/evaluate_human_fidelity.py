@@ -69,20 +69,27 @@ def _spearman(xs: list[float], ys: list[float]) -> float | None:
 
 
 def _delta_mcr(ev: dict[str, Any]) -> float:
+    tg = ev.get("task_goal") or {}
+    shared = tg.get("shared_score")
+    if isinstance(shared, dict) and isinstance(shared.get("progress"), (int, float)):
+        return float(shared["progress"])
     rel = ev.get("release_rubric_outcome") or {}
     if isinstance(rel, dict) and rel.get("delta_mcr") is not None:
         return float(rel["delta_mcr"])
-    # Fallback: compute from task_goal / native_taskpack_outcome subgoals
-    native = ev.get("native_taskpack_outcome") or {}
-    subgoals = native.get("subgoals") or (ev.get("task_goal") or {}).get("subgoals") or []
+    subgoals = (
+        tg.get("sub_goals")
+        or tg.get("subgoals")
+        or (ev.get("native_taskpack_outcome") or {}).get("subgoals")
+        or []
+    )
     eligible = [s for s in subgoals if isinstance(s, dict) and not s.get("baseline_excluded")]
     if eligible:
-        met = sum(1 for s in eligible if s.get("met") is True)
+        met = sum(1 for s in eligible if (s.get("ok") is True or s.get("met") is True))
         return met / len(eligible)
-    prog = (ev.get("task_goal") or {}).get("progress")
+    prog = tg.get("progress")
     if isinstance(prog, (int, float)):
         return float(prog)
-    return 1.0 if bool((ev.get("task_goal") or {}).get("met")) else 0.0
+    return 1.0 if bool(tg.get("met")) else 0.0
 
 
 def _collect_eval_files(patterns: list[str]) -> list[str]:
