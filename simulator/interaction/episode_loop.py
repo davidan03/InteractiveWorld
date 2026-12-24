@@ -2128,6 +2128,8 @@ def _interaction_human_command(
         human_observation["_interaction_barge_in_partial_say"] = str(
             assistant["partial_prefix"]
         )
+    if assistant.get("_streaming_speech"):
+        human_observation["_interaction_streaming_speech"] = True
     if observation.get("_interaction_preempted_walk"):
         human_observation["_interaction_preempted_walk"] = str(
             observation["_interaction_preempted_walk"]
@@ -3044,7 +3046,9 @@ def run_episode(  # noqa: C901
                 fresh_frames = False
                 partial_say = ""
                 partial_prefix = ""
-                if sim_clock.config.barge_in and not recovery_budget.active_expected:
+                if (
+                    sim_clock.config.barge_in or sim_clock.config.streaming_speech
+                ) and not recovery_budget.active_expected:
                     partial = sim_clock.partial_playback_prefix()
                     if partial is not None:
                         _, prefix_text = partial
@@ -3057,6 +3061,9 @@ def run_episode(  # noqa: C901
                     "say": "",
                     "partial_say": partial_say,
                     "partial_prefix": partial_prefix,
+                    "_streaming_speech": bool(
+                        sim_clock.config.streaming_speech and partial_prefix
+                    ),
                     "_in_flight_wait": True,
                     "done": False,
                 }
@@ -3453,7 +3460,11 @@ def run_episode(  # noqa: C901
             and not resuming_walk
             and not a_out.get("partial_say")
         ):
-            wait_s = sim_clock.advance_for_idle_wait()
+            wait_s = (
+                sim_clock.advance_for_streaming_wait()
+                if sim_clock.config.streaming_speech
+                else sim_clock.advance_for_idle_wait()
+            )
             if not popped_ready_silence:
                 recovery_budget.semantic_ticks = max(
                     0, recovery_budget.semantic_ticks - 1
@@ -3569,6 +3580,11 @@ def run_episode(  # noqa: C901
                             a_out["partial_prefix"]
                         ),
                     }
+                if a_out.get("_streaming_speech"):
+                    base_human_obs = {
+                        **base_human_obs,
+                        "_interaction_streaming_speech": True,
+                    }
                 if preempted_walk_cmd:
                     base_human_obs = {
                         **base_human_obs,
@@ -3651,6 +3667,28 @@ def run_episode(  # noqa: C901
                 ),
             )
         if cmd:
+            if (
+                sim_clock.enabled
+                and sim_clock.config.streaming_speech
+                and assistant_in_flight_wait
+                and a_out.get("_streaming_speech")
+                and not resuming_walk
+            ):
+                expected_watch_cmd = (
+                    getattr(interaction_turn, "expected_watch_command", "")
+                    if interaction_turn is not None
+                    else ""
+                )
+                if not expected_watch_cmd or cmd.strip() != expected_watch_cmd.strip():
+                    sim_clock.streaming_early_reactions += 1
+                    proto._n["streaming_early_reactions"] = (
+                        proto._n.get("streaming_early_reactions", 0) + 1
+                    )
+                    dlog.marker(
+                        "streaming_early_reaction",
+                        text=cmd,
+                        ref=f"prefix={str(a_out.get('partial_prefix') or '')[:60]}",
+                    )
             awaiting_reply_after_question = False
             if not current_turn_human_say and not getattr(
                 proto, "_pending_human_say", ""
@@ -3753,7 +3791,11 @@ def run_episode(  # noqa: C901
             _advance_human_speech(pending_human_speech_dt_s)
             pending_human_speech_dt_s = 0.0
             if sim_clock.enabled and sim_clock.has_in_flight:
-                wait_s = sim_clock.advance_for_idle_wait()
+                wait_s = (
+                    sim_clock.advance_for_streaming_wait()
+                    if sim_clock.config.streaming_speech
+                    else sim_clock.advance_for_idle_wait()
+                )
                 if not popped_ready_silence:
                     recovery_budget.semantic_ticks = max(
                         0, recovery_budget.semantic_ticks - 1
@@ -4470,6 +4512,7 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
         "n_queue_interrupted": int(n.get("queue_interrupted", 0)),
         "n_idle_textonly_turns": int(n.get("idle_textonly_turns", 0)),
         "speech_onset_pauses": int(n.get("speech_onset_pauses", 0)),
+        "streaming_early_reactions": int(n.get("streaming_early_reactions", 0)),
         "n_human_mute_idle": int(n.get("human_mute_idle", 0)),
         "n_human_none": int(n.get("human_none", 0)),
         "n_bad_command": int(n.get("bad_command", 0)),

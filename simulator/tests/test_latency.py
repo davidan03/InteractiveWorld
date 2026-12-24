@@ -1926,6 +1926,128 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertEqual(proto._human_action_trace, [])
         self.assertEqual(proto._human_policy_mode, "strict")
 
+    def test_streaming_speech_incremental_chunks_and_early_reaction(self) -> None:
+        from benchmark.evaluation import run_taskpack
+        from simulator.interaction.audio import AudioUtterance
+
+        args = run_taskpack._parse_args(
+            [
+                "--task-id",
+                "WATCH-108002",
+                "--assistant",
+                "oracle-verbal",
+                "--latency-mode",
+                "measured",
+                "--streaming-speech",
+                "--streaming-chunk-s",
+                "1.2",
+            ]
+        )
+        self.assertTrue(args.streaming_speech)
+        self.assertAlmostEqual(args.streaming_chunk_s, 1.2)
+        lcfg = LatencyConfig.from_namespace(args)
+        self.assertTrue(lcfg.streaming_speech)
+        self.assertAlmostEqual(lcfg.streaming_chunk_s, 1.2)
+
+        # Clock unit check: advance_for_streaming_wait steps by chunk_s instead of jumping to end.
+        clk = SimulationClock(
+            LatencyConfig(
+                mode="fixed",
+                fixed_delay_s=1.0,
+                streaming_speech=True,
+                streaming_chunk_s=1.5,
+            )
+        )
+        clk.schedule_response(
+            tick=0,
+            a_out={
+                "mode": "error",
+                "say": "Stop! Don't touch the blue cup, turn off the stove first please.",
+            },
+            measured_gen_s=1.0,
+            speech_duration_s=6.0,
+        )
+        w1 = clk.advance_for_streaming_wait()
+        self.assertAlmostEqual(w1, 2.5)  # 1.0s infer + 1.5s first speech chunk
+        self.assertFalse(clk.is_delivery_ready())
+        p1 = clk.partial_playback_prefix()
+        self.assertIsNotNone(p1)
+        assert p1 is not None
+        self.assertIn("Stop!", p1[1])
+        w2 = clk.advance_for_streaming_wait()
+        self.assertAlmostEqual(w2, 1.5)
+        self.assertAlmostEqual(clk.sim_time_s, 4.0)
+        # Remaining 3.0s drains in 2 more chunks cleanly to deliver_at_s=7.0
+        clk.advance_for_streaming_wait()
+        clk.advance_for_streaming_wait()
+        self.assertTrue(clk.is_delivery_ready())
+
+        # End-to-end episode check: human receives live streaming chunk & reacts early.
+        class _LongTTS:
+            def synthesize(self, text: str, *, speaker: str):
+                return AudioUtterance(
+                    speaker=speaker,
+                    text=text,
+                    sample_rate=16000,
+                    duration_s=6.0,
+                    pcm_bytes=b"\x00\x00" * 160,
+                )
+
+        class _StreamingReactProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=8)
+                self.seen_streaming_obs: list[tuple[bool, str]] = []
+                self._reacted = False
+
+            def _human_command(self, obs, say, frames):
+                del frames
+                is_stream = bool(obs.get("_interaction_streaming_speech"))
+                prefix = str(obs.get("_interaction_barge_in_partial_say") or "")
+                self.seen_streaming_obs.append((is_stream, prefix))
+                self._last_human_say = ""
+                if is_stream and "Stop" in prefix and not self._reacted:
+                    self._reacted = True
+                    return "[Wait]"
+                return None
+
+        proto = _StreamingReactProto()
+        ep_args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=1.0,
+            tts_mode="estimated",
+            barge_in=True,
+            streaming_speech=True,
+            streaming_chunk_s=1.5,
+            render_fps=12.0,
+        )
+        from simulator.interaction import audio as audio_mod
+
+        orig_tts = audio_mod.build_tts_adapter
+        audio_mod.build_tts_adapter = lambda cfg: _LongTTS()
+        try:
+            run_episode(
+                _MockEnv(frames_per_step=12),
+                proto,
+                _MockBackend(
+                    [
+                        "$error$Stop! Do not touch the blue cup, turn off the kitchen stove right away.",
+                        "$done$",
+                    ]
+                ),
+                _DummyLogger(),
+                ep_args,
+                {"frames": ["init_0"], "held": [], "score": {"success": False}},
+            )
+        finally:
+            audio_mod.build_tts_adapter = orig_tts
+
+        self.assertTrue(any(s and "Stop" in p for s, p in proto.seen_streaming_obs))
+        self.assertGreaterEqual(proto._sim_clock.streaming_early_reactions, 1)
+        self.assertEqual(proto._sim_clock.summary()["streaming_speech_enabled"], True)
+        self.assertGreaterEqual(
+            proto._sim_clock.summary()["streaming_early_reactions"], 1
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

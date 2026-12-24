@@ -1138,6 +1138,8 @@ class IsaacAgentLoop:
                 "For an assistant instruction, <action> may contain the short local sequence "
                 "needed to carry it out."
             )
+        barge_in_partial = str(obs.get("_interaction_barge_in_partial_say") or "").strip()
+        streaming_speech = bool(obs.get("_interaction_streaming_speech"))
         watch_turn_policy = ""
         if interaction_family == "WATCH":
             if turn_source in {"assistant_new", "assistant_active", "queued"}:
@@ -1150,7 +1152,9 @@ class IsaacAgentLoop:
                     "that instruction's first unfinished clause. Only when neither field contains "
                     "an unfinished motor request should you continue the exact current private action. "
                 )
-            elif turn_source in {"watch_opening", "watch_default"}:
+            elif turn_source in {"watch_opening", "watch_default"} and not (
+                streaming_speech and barge_in_partial
+            ):
                 watch_turn_policy = (
                     "Continue the private no-advice plan by emitting exactly the current supplied "
                     "action; do not add another. Do not mechanically replay a step the Assistant "
@@ -1164,16 +1168,27 @@ class IsaacAgentLoop:
             if preempted_walk
             else ""
         )
-        barge_in_partial = str(obs.get("_interaction_barge_in_partial_say") or "").strip()
-        barge_in_block = (
-            f'ASSISTANT CURRENTLY SPEAKING (in progress, heard so far): "{barge_in_partial}..."\n'
-            "FULL-DUPLEX BARGE-IN: The assistant has not finished speaking yet. You may continue "
-            "your action in <action> and/or interrupt right now by speaking in <speak> if what "
-            "you heard so far is outdated, wrong, unclear, or already handled (keep <speak> empty "
-            "to let the assistant finish).\n"
-            if barge_in_partial
-            else ""
-        )
+        if barge_in_partial and streaming_speech:
+            barge_in_block = (
+                f'ASSISTANT CURRENTLY SPEAKING (live streaming, heard so far): "{barge_in_partial}..."\n'
+                "LIVE STREAMING SPEECH: You are hearing this in real time while the assistant is still "
+                "talking. If what you already heard is an urgent warning/stop signal (e.g. 'Stop', "
+                "'Wait', 'Don't...') or already gives a clear actionable first physical step, react "
+                "immediately in <action> (for example [Wait] to halt a mistake, or begin the instructed "
+                "step) without waiting for the sentence to finish. If you need the rest of the sentence "
+                "before acting, leave <action> and <speak> empty to keep listening. Speak in <speak> "
+                "only to interrupt/barge in if what you heard so far is wrong, outdated, or already done.\n"
+            )
+        elif barge_in_partial:
+            barge_in_block = (
+                f'ASSISTANT CURRENTLY SPEAKING (in progress, heard so far): "{barge_in_partial}..."\n'
+                "FULL-DUPLEX BARGE-IN: The assistant has not finished speaking yet. You may continue "
+                "your action in <action> and/or interrupt right now by speaking in <speak> if what "
+                "you heard so far is outdated, wrong, unclear, or already handled (keep <speak> empty "
+                "to let the assistant finish).\n"
+            )
+        else:
+            barge_in_block = ""
         return (
             f"TASK CONTEXT: {task_context}\n"
             f"TURN MODE: {turn_source}\n"
@@ -1449,15 +1464,26 @@ class IsaacAgentLoop:
             else ""
         )
         barge_in_partial = str(obs.get("_interaction_barge_in_partial_say") or "").strip()
-        barge_in_block = (
-            f'ASSISTANT CURRENTLY SPEAKING (in progress, heard so far): "{barge_in_partial}..."\n'
-            "FULL-DUPLEX BARGE-IN: The assistant has not finished speaking yet. You may continue "
-            "your action in <action> and/or interrupt right now by speaking in <speak> if what "
-            "you heard so far is outdated, wrong, unclear, or already handled (keep <speak> empty "
-            "to let the assistant finish).\n"
-            if barge_in_partial
-            else ""
-        )
+        streaming_speech = bool(obs.get("_interaction_streaming_speech"))
+        if barge_in_partial and streaming_speech:
+            barge_in_block = (
+                f'ASSISTANT CURRENTLY SPEAKING (live streaming, heard so far): "{barge_in_partial}..."\n'
+                "LIVE STREAMING SPEECH: You are hearing this in real time while the assistant is still "
+                "talking. If what you already heard is an urgent warning/stop signal or already gives a "
+                "clear actionable first step, react immediately in <action> without waiting for the "
+                "sentence to finish. Otherwise leave <action> and <speak> empty to keep listening, or "
+                "speak in <speak> only to interrupt if what you heard is wrong or outdated.\n"
+            )
+        elif barge_in_partial:
+            barge_in_block = (
+                f'ASSISTANT CURRENTLY SPEAKING (in progress, heard so far): "{barge_in_partial}..."\n'
+                "FULL-DUPLEX BARGE-IN: The assistant has not finished speaking yet. You may continue "
+                "your action in <action> and/or interrupt right now by speaking in <speak> if what "
+                "you heard so far is outdated, wrong, unclear, or already handled (keep <speak> empty "
+                "to let the assistant finish).\n"
+            )
+        else:
+            barge_in_block = ""
         user_text = (
             self._objlist_block(objs, desc, vis_only)
             + f"You are holding: {(', '.join(held) if held else 'nothing')}.\n"

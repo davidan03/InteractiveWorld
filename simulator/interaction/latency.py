@@ -72,6 +72,8 @@ class LatencyConfig:
     max_sim_time_s: float = 0.0
     barge_in: bool = False
     speech_onset_pause: bool = False
+    streaming_speech: bool = False
+    streaming_chunk_s: float = 1.5
     action_chunk_s: float = 0.0
     role_mode: str = "wearable_assistant"
     supervisor_view: str = "tpv"
@@ -100,6 +102,7 @@ class LatencyConfig:
             "min_action_duration_s",
             "max_sim_time_s",
             "action_chunk_s",
+            "streaming_chunk_s",
         ):
             if not math.isfinite(getattr(self, name)):
                 raise ValueError(f"{name} must be finite")
@@ -119,6 +122,8 @@ class LatencyConfig:
             raise ValueError("max_sim_time_s must be >= 0")
         if self.action_chunk_s < 0.0:
             raise ValueError("action_chunk_s must be >= 0")
+        if self.streaming_chunk_s <= 0.0:
+            raise ValueError("streaming_chunk_s must be > 0")
 
     @property
     def enabled(self) -> bool:
@@ -155,6 +160,12 @@ class LatencyConfig:
             max_sim_time_s=float(getattr(args, "max_sim_time_s", 0.0) or 0.0),
             barge_in=bool(getattr(args, "barge_in", False)),
             speech_onset_pause=bool(getattr(args, "speech_onset_pause", False)),
+            streaming_speech=bool(getattr(args, "streaming_speech", False)),
+            streaming_chunk_s=float(
+                getattr(args, "streaming_chunk_s", 1.5)
+                if getattr(args, "streaming_chunk_s", None) is not None
+                else 1.5
+            ),
             action_chunk_s=float(getattr(args, "action_chunk_s", 0.0) or 0.0),
             role_mode=str(
                 getattr(args, "role_mode", "wearable_assistant") or "wearable_assistant"
@@ -186,6 +197,7 @@ class InFlightResponse:
     dispatched_msgs: list[dict[str, Any]] | None = None
     actions_elapsed_while_inflight: int = 0
     commands_while_inflight: list[str] = field(default_factory=list)
+    streaming_chunks_delivered: int = 0
 
     @property
     def total_delay_s(self) -> float:
@@ -220,6 +232,7 @@ class SimulationClock:
         self.in_flight: InFlightResponse | None = None
         self.deliveries: list[dict[str, Any]] = []
         self.barge_ins: list[dict[str, Any]] = []
+        self.streaming_early_reactions: int = 0
         self._last_action_duration_s: float = 0.0
 
     @property
@@ -452,6 +465,31 @@ class SimulationClock:
             self.total_idle_wait_s += wait_s
         return wait_s
 
+    def advance_for_streaming_wait(self) -> float:
+        """Advance clock to the next incremental speech chunk boundary (or full delivery)."""
+        if self.in_flight is None:
+            return 0.0
+        item = self.in_flight
+        if (
+            not self.config.streaming_speech
+            or item.a_out.get("mode") in {"silence", "done"}
+            or not str(item.a_out.get("say") or "").strip()
+            or item.speech_duration_s <= self.config.streaming_chunk_s
+        ):
+            return self.advance_for_idle_wait()
+        speech_start_s = item.dispatched_at_s + item.inference_latency_s
+        first_chunk_s = speech_start_s + self.config.streaming_chunk_s
+        if self.sim_time_s < first_chunk_s - 1e-9:
+            target_s = min(item.deliver_at_s, first_chunk_s)
+        else:
+            target_s = min(item.deliver_at_s, self.sim_time_s + self.config.streaming_chunk_s)
+        wait_s = max(0.0, target_s - self.sim_time_s)
+        if wait_s > 0.0:
+            self.sim_time_s = target_s
+            self.total_idle_wait_s += wait_s
+            item.streaming_chunks_delivered += 1
+        return wait_s
+
     def advance_for_human_speech(self, speech_duration_s: float) -> float:
         """Advance simulation clock by the human's spoken utterance duration."""
         if not self.enabled:
@@ -521,6 +559,14 @@ class SimulationClock:
                 )
                 if self.barge_ins
                 else 0.0
+            ),
+            **(
+                {
+                    "streaming_speech_enabled": True,
+                    "streaming_early_reactions": self.streaming_early_reactions,
+                }
+                if self.config.streaming_speech
+                else {}
             ),
             **(
                 {

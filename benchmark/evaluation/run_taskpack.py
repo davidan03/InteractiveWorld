@@ -2332,6 +2332,18 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="cooperative human pauses to listen once assistant speech playback starts (played_fraction > 0)",
     )
     parser.add_argument(
+        "--streaming-speech",
+        action="store_true",
+        default=False,
+        help="deliver incremental in-progress assistant speech chunks to the human so they can react before full TTS finishes",
+    )
+    parser.add_argument(
+        "--streaming-chunk-s",
+        type=float,
+        default=1.5,
+        help="sim-seconds between incremental streaming speech chunks when human is listening (default: 1.5)",
+    )
+    parser.add_argument(
         "--duplex-aware-assistant",
         action="store_true",
         default=False,
