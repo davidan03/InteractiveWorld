@@ -17,7 +17,10 @@ set -euo pipefail
 
 REPO_ROOT="${REPO_ROOT:-/mmfs1/gscratch/krishna/dan29/interaction-models}"
 LF_BIN="/mmfs1/gscratch/krishna/dan29/conda/envs/llamafactory/bin"
-export PATH="${LF_BIN}:/mmfs1/gscratch/krishna/dan29/bin:${PATH}"
+export CUDA_HOME="${CUDA_HOME:-/mmfs1/sw/cuda/13.4.2}"
+export PATH="${LF_BIN}:${CUDA_HOME}/bin:/mmfs1/gscratch/krishna/dan29/bin:${PATH}"
+export LD_LIBRARY_PATH="${CUDA_HOME}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export DS_SKIP_CUDA_CHECK=1
 export HF_HOME="/mmfs1/gscratch/krishna/dan29/hf"
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
@@ -43,6 +46,19 @@ CUTOFF_LEN="${CUTOFF_LEN:-8192}"
 IMAGE_MAX_PIXELS="${IMAGE_MAX_PIXELS:-401408}"
 EVAL_STEPS="${EVAL_STEPS:-100}"
 SAVE_STEPS="${SAVE_STEPS:-100}"
+PRECISION="${PRECISION:-bf16}"
+FLASH_ATTN="${FLASH_ATTN:-auto}"
+DEEPSPEED_CFG="${DEEPSPEED_CFG:-}"
+
+if [[ "${PRECISION}" == "fp16" ]]; then
+  PREC_YAML="fp16: true"
+else
+  PREC_YAML="bf16: true"
+fi
+DS_YAML=""
+if [[ -n "${DEEPSPEED_CFG}" ]]; then
+  DS_YAML="deepspeed: ${DEEPSPEED_CFG}"
+fi
 
 mkdir -p "${OUTPUT_DIR}"
 TRAIN_YAML="${OUTPUT_DIR}/train_sft.yaml"
@@ -54,6 +70,7 @@ model_name_or_path: ${MODEL_PATH}
 trust_remote_code: true
 image_max_pixels: ${IMAGE_MAX_PIXELS}
 video_max_pixels: 65536
+flash_attn: ${FLASH_ATTN}
 
 ### method
 stage: sft
@@ -100,7 +117,8 @@ learning_rate: ${LR}
 num_train_epochs: ${EPOCHS}
 lr_scheduler_type: cosine
 warmup_ratio: 0.05
-bf16: true
+${PREC_YAML}
+${DS_YAML}
 gradient_checkpointing: true
 ddp_timeout: 180000000
 seed: 42
