@@ -115,6 +115,8 @@ def build_dataset(
     output_dir: Path,
     split_config_path: Path | None,
     allowed_human_models: set[str],
+    allowed_arms: set[str] | None = None,
+    excluded_assistant_models: set[str] | None = None,
     drop_failed_actions: bool,
     drop_stub_reasoning: bool = False,
     max_images: int,
@@ -165,11 +167,24 @@ def build_dataset(
 
         policy_mode = str(ev.get("human_policy_mode") or "")
         human_model = str(ev.get("human_model") or "")
+        assistant_model = str(ev.get("assistant_model") or "")
+        p_eval = Path(eval_path)
+        arm_dir = (
+            p_eval.parent.parent.parent.name
+            if p_eval.parent.parent.name == "workers"
+            else str(ev.get("arm") or "")
+        )
         if policy_mode != "natural":
             stats["dropped_reasons"][f"policy_mode:{policy_mode}"] += 1
             continue
         if allowed_human_models and human_model not in allowed_human_models:
             stats["dropped_reasons"][f"human_model:{human_model}"] += 1
+            continue
+        if allowed_arms and arm_dir not in allowed_arms:
+            stats["dropped_reasons"][f"arm:{arm_dir}"] += 1
+            continue
+        if excluded_assistant_models and assistant_model in excluded_assistant_models:
+            stats["dropped_reasons"][f"assistant_model:{assistant_model}"] += 1
             continue
 
         io_dir = eval_path.replace("_eval.json", "_io")
@@ -477,6 +492,18 @@ def main() -> None:
         help="Allowed teacher human_model IDs",
     )
     parser.add_argument(
+        "--arms",
+        nargs="*",
+        default=[],
+        help="Optional allowed arm directory names (e.g., 03_full_duplex); empty=all arms",
+    )
+    parser.add_argument(
+        "--exclude-assistant-models",
+        nargs="*",
+        default=[],
+        help="Optional assistant_model IDs to exclude (e.g., gpt-realtime-2.1)",
+    )
+    parser.add_argument(
         "--keep-failed-actions",
         action="store_true",
         default=False,
@@ -526,6 +553,12 @@ def main() -> None:
         output_dir=Path(args.output_dir),
         split_config_path=Path(args.split_config) if args.split_config else None,
         allowed_human_models=set(args.human_models),
+        allowed_arms=set(args.arms) if args.arms else None,
+        excluded_assistant_models=(
+            set(args.exclude_assistant_models)
+            if args.exclude_assistant_models
+            else None
+        ),
         drop_failed_actions=not args.keep_failed_actions,
         drop_stub_reasoning=args.drop_stub_reasoning,
         max_images=args.max_images,
