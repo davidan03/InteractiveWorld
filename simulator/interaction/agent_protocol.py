@@ -37,6 +37,13 @@ _INTERACTION_DIR = os.path.dirname(os.path.abspath(__file__))
 _SIMULATOR_DIR = os.path.dirname(_INTERACTION_DIR)
 _GRAMMAR_DIR = os.path.join(_SIMULATOR_DIR, "physical_world")
 
+_TEACHER_EXPLICIT_PLAN_SUFFIX = (
+    "\n\nFormatting requirement for this distillation trace: inside <reasoning>...</reasoning>, "
+    "always write 1-2 brief, concrete sentences describing the relevant visual/spoken context and "
+    "why you chose this <action> and <speak>. Never write 'Not provided', 'Withheld', '—', or leave "
+    "<reasoning> blank."
+)
+
 
 _ASK_HUMAN_REPROMPT_GUARDS = frozenset(
     {
@@ -1917,8 +1924,15 @@ class IsaacAgentLoop:
             frames = []
         if frames:
             msg["images_b64"] = frames
+        req_system = system
+        if os.getenv("IW_HUMAN_TEACHER_EXPLICIT_PLAN", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }:
+            req_system = system + _TEACHER_EXPLICIT_PLAN_SUFFIX
         req = {
-            "system": system,
+            "system": req_system,
             "messages": [msg],
             "max_new_tokens": int(os.getenv("ISAAC_HUMAN_MAX_TOK", "320")),
             "temperature": 0.0,
