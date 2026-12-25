@@ -36,8 +36,11 @@ EVAL_DATASET="${EVAL_DATASET:-human_sft_val_in_dist}"
 OUTPUT_DIR="${OUTPUT_DIR:?OUTPUT_DIR must be set on gscratch}"
 MERGED_DIR="${MERGED_DIR:-${OUTPUT_DIR}_merged}"
 
+FINETUNING_TYPE="${FINETUNING_TYPE:-lora}"
 LORA_RANK="${LORA_RANK:-32}"
 LORA_ALPHA="${LORA_ALPHA:-64}"
+FREEZE_VISION_TOWER="${FREEZE_VISION_TOWER:-true}"
+FREEZE_PROJECTOR="${FREEZE_PROJECTOR:-false}"
 LR="${LR:-1.0e-4}"
 EPOCHS="${EPOCHS:-${NUM_EPOCHS:-2.0}}"
 GRAD_ACCUM="${GRAD_ACCUM:-8}"
@@ -60,8 +63,22 @@ else
   LOAD_BEST_YAML="load_best_model_at_end: false"
 fi
 
+if [[ "${FINETUNING_TYPE}" == "full" ]]; then
+  METHOD_YAML="finetuning_type: full
+freeze_vision_tower: ${FREEZE_VISION_TOWER}
+freeze_multi_modal_projector: ${FREEZE_PROJECTOR}"
+else
+  METHOD_YAML="finetuning_type: lora
+lora_rank: ${LORA_RANK}
+lora_alpha: ${LORA_ALPHA}
+lora_dropout: 0.05
+lora_target: all
+freeze_vision_tower: ${FREEZE_VISION_TOWER}
+freeze_multi_modal_projector: ${FREEZE_PROJECTOR}"
+fi
+
 ADAPTER_YAML=""
-if [[ -n "${ADAPTER_PATH}" ]]; then
+if [[ -n "${ADAPTER_PATH}" && "${FINETUNING_TYPE}" != "full" ]]; then
   ADAPTER_YAML="adapter_name_or_path: ${ADAPTER_PATH}"
 fi
 RESUME_YAML=""
@@ -95,13 +112,7 @@ flash_attn: ${FLASH_ATTN}
 ### method
 stage: sft
 do_train: true
-finetuning_type: lora
-lora_rank: ${LORA_RANK}
-lora_alpha: ${LORA_ALPHA}
-lora_dropout: 0.05
-lora_target: all
-freeze_vision_tower: true
-freeze_multi_modal_projector: false
+${METHOD_YAML}
 
 ### dataset
 dataset_dir: ${DATASET_DIR}
@@ -143,7 +154,7 @@ ddp_timeout: 180000000
 seed: 42
 EOF
 
-echo "=== Starting LLaMA-Factory LoRA-SFT ==="
+echo "=== Starting LLaMA-Factory ${FINETUNING_TYPE}-SFT ==="
 echo "GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tr '\n' '; ')"
 echo "MODEL_PATH=${MODEL_PATH}"
 echo "DATASET_DIR=${DATASET_DIR}"
@@ -162,6 +173,11 @@ if [[ "${NGPUS}" -gt 1 ]]; then
     "${REPO_ROOT}/scripts/run_lf_train.py" "${TRAIN_YAML}"
 else
   "${LF_BIN}/python" "${REPO_ROOT}/scripts/run_lf_train.py" "${TRAIN_YAML}"
+fi
+
+if [[ "${FINETUNING_TYPE}" == "full" ]]; then
+  echo "=== DONE: full-FT checkpoints saved directly under ${OUTPUT_DIR} ==="
+  exit 0
 fi
 
 echo "=== Merging LoRA adapter -> ${MERGED_DIR} ==="
