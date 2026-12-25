@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gc
 import io
 import json
 import threading
@@ -109,6 +110,9 @@ def main() -> None:
         print(f"[serve_hf_vlm] Loading LoRA adapter from {args.lora_path}...", flush=True)
         model = PeftModel.from_pretrained(model, args.lora_path)
         model = model.merge_and_unload()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     model.eval()
     print(f"[serve_hf_vlm] Model ready in {time.perf_counter() - t0:.1f}s on {model.device}", flush=True)
 

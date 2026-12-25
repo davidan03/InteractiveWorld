@@ -18,6 +18,7 @@ set -euo pipefail
 set +u
 source ~/.bashrc >/dev/null 2>&1 || true
 set -u
+export TMPDIR="${IW_TMPDIR:-/tmp}"
 
 REPO_ROOT="${REPO_ROOT:-/mmfs1/gscratch/krishna/dan29/interaction-models}"
 ASSETS_ENV="/mmfs1/gscratch/krishna/dan29/interactiveworld-assets/env.sh"

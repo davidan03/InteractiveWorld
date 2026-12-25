@@ -18,6 +18,7 @@ set -euo pipefail
 set +u
 source ~/.bashrc >/dev/null 2>&1 || true
 set -u
+export TMPDIR="${IW_TMPDIR:-/tmp}"
 if [[ -z "${OPENAI_API_KEY:-}" ]]; then
   echo "ERROR: OPENAI_API_KEY is unset after sourcing ~/.bashrc" >&2
   exit 1

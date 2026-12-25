@@ -22,12 +22,14 @@ export PATH="${LF_BIN}:${CUDA_HOME}/bin:/mmfs1/gscratch/krishna/dan29/bin:${PATH
 export LD_LIBRARY_PATH="${CUDA_HOME}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export DS_SKIP_CUDA_CHECK=1
 export HF_HOME="/mmfs1/gscratch/krishna/dan29/hf"
+export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-${HF_HOME}/datasets}"
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export WANDB_DISABLED=true
 export PYTHONUNBUFFERED=1
 export TOKENIZERS_PARALLELISM=false
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export TMPDIR="${IW_TMPDIR:-/tmp}"
 
 MODEL_PATH="${MODEL_PATH:?MODEL_PATH must point to local HF snapshot dir}"
 DATASET_DIR="${DATASET_DIR:?DATASET_DIR must point to directory containing dataset_info.json}"
