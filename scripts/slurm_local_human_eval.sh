@@ -147,7 +147,7 @@ if [[ "${SERVER_BACKEND}" == "hf" ]]; then
     --served-model-name "${HUMAN_SERVED_NAME}"
     --host 127.0.0.1
     --port "${VLLM_PORT}"
-    --max-pixels "${HUMAN_MAX_PIXELS:-401408}"
+    --max-pixels "${HUMAN_MAX_PIXELS:-131072}"
   )
   if [[ -n "${HUMAN_LORA_PATH}" ]]; then
     _hf_args+=(--lora-path "${HUMAN_LORA_PATH}")
