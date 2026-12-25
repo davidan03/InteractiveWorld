@@ -42,6 +42,7 @@ LORA_ALPHA="${LORA_ALPHA:-64}"
 FREEZE_VISION_TOWER="${FREEZE_VISION_TOWER:-true}"
 FREEZE_PROJECTOR="${FREEZE_PROJECTOR:-false}"
 LR="${LR:-1.0e-4}"
+OPTIM="${OPTIM:-adamw_torch}"
 EPOCHS="${EPOCHS:-${NUM_EPOCHS:-2.0}}"
 GRAD_ACCUM="${GRAD_ACCUM:-8}"
 PER_DEV_BS="${PER_DEV_BS:-${PER_DEVICE_BS:-1}}"
@@ -144,6 +145,7 @@ per_device_train_batch_size: ${PER_DEV_BS}
 per_device_eval_batch_size: 1
 gradient_accumulation_steps: ${GRAD_ACCUM}
 learning_rate: ${LR}
+optim: ${OPTIM}
 num_train_epochs: ${EPOCHS}
 lr_scheduler_type: cosine
 warmup_ratio: 0.05
