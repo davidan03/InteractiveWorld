@@ -33,6 +33,20 @@ _REFUSAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_REASONING_RE = re.compile(r"<reasoning>(.*?)</reasoning>", re.DOTALL | re.IGNORECASE)
+_STUB_REASONING_RE = re.compile(
+    r"^(?:not\s+provided|withheld|\[withheld\]|not\s+shared|omitted|hidden|none|n/?a|no\s+reasoning|—|--|-|\.+|\s*)\.?$",
+    re.IGNORECASE,
+)
+
+
+def _is_stub_reasoning(raw: str) -> bool:
+    m = _REASONING_RE.search(raw or "")
+    text = (m.group(1) if m else "").strip()
+    if len(text) < 12:
+        return True
+    return _STUB_REASONING_RE.match(text) is not None
+
 
 def _rank(values: list[float]) -> list[float]:
     order = sorted(range(len(values)), key=lambda i: values[i])
@@ -144,6 +158,7 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
         model_turns = [t for t in transcript if t.get("human_model_call") is True]
         n_model_turns = len(model_turns)
         n_valid_xml = 0
+        n_stub_cot = 0
         n_spoken = 0
         n_key_leak = 0
         n_refusal = 0
@@ -152,6 +167,8 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
             raw = str(t.get("human_raw") or "")
             if "<action>" in raw and "</action>" in raw and "<speak>" in raw and "</speak>" in raw:
                 n_valid_xml += 1
+            if _is_stub_reasoning(raw):
+                n_stub_cot += 1
             spk = str(t.get("human_say") or "").strip()
             if spk:
                 n_spoken += 1
@@ -194,6 +211,7 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
                 "delta_mcr": _delta_mcr(ev),
                 "n_model_turns": n_model_turns,
                 "n_valid_xml": n_valid_xml,
+                "n_stub_cot": n_stub_cot,
                 "n_act": n_act,
                 "n_act_ok": n_act_ok,
                 "n_act_fail": n_act_fail,
@@ -223,6 +241,7 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
     dmcrs = [r["delta_mcr"] for r in ok_rows]
     tot_turns = sum(r["n_model_turns"] for r in ok_rows)
     tot_xml = sum(r["n_valid_xml"] for r in ok_rows)
+    tot_stub = sum(r["n_stub_cot"] for r in ok_rows)
     tot_act = sum(r["n_act"] for r in ok_rows)
     tot_act_ok = sum(r["n_act_ok"] for r in ok_rows)
     tot_rep = sum(r["n_repeat_fail_cmd"] for r in ok_rows)
@@ -246,6 +265,7 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
         "mean_dmcr": statistics.mean(dmcrs),
         "std_dmcr": statistics.stdev(dmcrs) if n > 1 else 0.0,
         "xml_valid_rate": tot_xml / tot_turns if tot_turns else 0.0,
+        "stub_cot_rate": tot_stub / tot_turns if tot_turns else 0.0,
         "act_ok_rate": tot_act_ok / tot_act if tot_act else 0.0,
         "repeat_fail_rate": tot_rep / tot_act if tot_act else 0.0,
         "key_leak_rate": tot_leak / tot_spk if tot_spk else 0.0,
@@ -289,11 +309,11 @@ def main() -> None:
 
     ref = by_label.get(args.reference) if args.reference else None
 
-    print("| Group | n | Valid | World | Pass | ΔMCR ± std | XML OK | Act OK | LoopFail | KeyLeak | Refus | Turns/ep | Barge | StreamR | HumLat(s) | vsRef MAE / ρ |")
-    print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| Group | n | Valid | World | Pass | ΔMCR ± std | XML OK | StubCoT | Act OK | LoopFail | KeyLeak | Refus | Turns/ep | Barge | StreamR | HumLat(s) | vsRef MAE / ρ |")
+    print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in results:
         if r["n"] == 0:
-            print(f"| {r['label']} | 0 (err={r['errors']}) | — | — | — | — | — | — | — | — | — | — | — | — | — | — |")
+            print(f"| {r['label']} | 0 (err={r['errors']}) | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |")
             continue
         vs_ref = "—"
         if ref and ref["n"] > 0 and r["label"] != ref["label"]:
@@ -309,7 +329,7 @@ def main() -> None:
         print(
             f"| {r['label']} | {r['n']} | {r['valid_n']}/{r['n']} | {r['world_ok_n']}/{r['n']} | {r['pass_n']}/{r['n']} "
             f"| {r['mean_dmcr']*100:.1f}% ± {r['std_dmcr']*100:.1f}% "
-            f"| {r['xml_valid_rate']*100:.1f}% | {r['act_ok_rate']*100:.1f}% | {r['repeat_fail_rate']*100:.1f}% "
+            f"| {r['xml_valid_rate']*100:.1f}% | {r['stub_cot_rate']*100:.1f}% | {r['act_ok_rate']*100:.1f}% | {r['repeat_fail_rate']*100:.1f}% "
             f"| {r['key_leak_rate']*100:.1f}% | {r['refusals']} "
             f"| {r['turns_per_ep']:.1f} | {r['barge_ins_per_ep']:.1f} | {r['stream_react_per_ep']:.1f} "
             f"| {hl} | {vs_ref} |"
