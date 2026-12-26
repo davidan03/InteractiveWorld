@@ -51,6 +51,8 @@ PER_DEV_BS="${PER_DEV_BS:-${PER_DEVICE_BS:-1}}"
 CUTOFF_LEN="${CUTOFF_LEN:-12288}"
 IMAGE_MAX_PIXELS="${IMAGE_MAX_PIXELS:-262144}"
 EVAL_STEPS="${EVAL_STEPS:-100}"
+EVAL_STRATEGY="${EVAL_STRATEGY:-steps}"
+LOAD_BEST_MODEL_AT_END="${LOAD_BEST_MODEL_AT_END:-auto}"
 SAVE_STEPS="${SAVE_STEPS:-100}"
 SAVE_TOTAL_LIMIT="${SAVE_TOTAL_LIMIT:-4}"
 PRECISION="${PRECISION:-bf16}"
@@ -58,12 +60,23 @@ FLASH_ATTN="${FLASH_ATTN:-auto}"
 DEEPSPEED_CFG="${DEEPSPEED_CFG:-}"
 ADAPTER_PATH="${ADAPTER_PATH:-}"
 
-if (( SAVE_STEPS % EVAL_STEPS == 0 )); then
-  LOAD_BEST_YAML="load_best_model_at_end: true
+if [[ "${EVAL_STRATEGY}" == "no" ]]; then
+  EVAL_DATASET_YAML=""
+  EVAL_YAML="eval_strategy: \"no\""
+  LOAD_BEST_YAML="load_best_model_at_end: false"
+else
+  EVAL_DATASET_YAML="eval_dataset: ${EVAL_DATASET}"
+  EVAL_YAML="eval_steps: ${EVAL_STEPS}
+eval_strategy: ${EVAL_STRATEGY}"
+  if [[ "${LOAD_BEST_MODEL_AT_END}" == "false" ]]; then
+    LOAD_BEST_YAML="load_best_model_at_end: false"
+  elif [[ "${LOAD_BEST_MODEL_AT_END}" == "true" ]] || (( SAVE_STEPS % EVAL_STEPS == 0 )); then
+    LOAD_BEST_YAML="load_best_model_at_end: true
 metric_for_best_model: eval_loss
 greater_is_better: false"
-else
-  LOAD_BEST_YAML="load_best_model_at_end: false"
+  else
+    LOAD_BEST_YAML="load_best_model_at_end: false"
+  fi
 fi
 
 if [[ "${FINETUNING_TYPE}" == "full" ]]; then
@@ -120,7 +133,7 @@ ${METHOD_YAML}
 ### dataset
 dataset_dir: ${DATASET_DIR}
 dataset: ${TRAIN_DATASET}
-eval_dataset: ${EVAL_DATASET}
+${EVAL_DATASET_YAML}
 template: qwen3_5
 enable_thinking: false
 cutoff_len: ${CUTOFF_LEN}
@@ -132,8 +145,7 @@ dataloader_num_workers: 4
 output_dir: ${OUTPUT_DIR}
 logging_steps: 10
 save_steps: ${SAVE_STEPS}
-eval_steps: ${EVAL_STEPS}
-eval_strategy: steps
+${EVAL_YAML}
 save_strategy: steps
 save_total_limit: ${SAVE_TOTAL_LIMIT}
 ${LOAD_BEST_YAML}
