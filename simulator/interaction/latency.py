@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 LATENCY_MODES: tuple[str, ...] = ("off", "fixed", "measured")
+HUMAN_REACTION_MODES: tuple[str, ...] = ("off", "fixed", "measured", "persona")
 ROLE_MODES: tuple[str, ...] = ("wearable_assistant", "embodied_assistant")
 SUPERVISOR_VIEWS: tuple[str, ...] = ("tpv", "fpv", "both")
 DEFAULT_RENDER_FPS: float = 12.0
@@ -71,9 +72,16 @@ class LatencyConfig:
     min_action_duration_s: float = DEFAULT_MIN_ACTION_DURATION_S
     max_sim_time_s: float = 0.0
     barge_in: bool = False
+    simultaneous_talk_over: bool = False
     speech_onset_pause: bool = False
     streaming_speech: bool = False
     streaming_chunk_s: float = 1.5
+    streaming_word_by_word: bool = False
+    human_reaction_mode: str = "off"
+    human_reaction_s: float = 0.0
+    human_reaction_scale: float = 1.0
+    human_reaction_min_s: float = 0.0
+    human_reaction_max_s: float = 5.0
     action_chunk_s: float = 0.0
     role_mode: str = "wearable_assistant"
     supervisor_view: str = "tpv"
@@ -84,6 +92,11 @@ class LatencyConfig:
         if self.mode not in LATENCY_MODES:
             raise ValueError(
                 f"invalid latency mode {self.mode!r}; expected one of {LATENCY_MODES}"
+            )
+        if self.human_reaction_mode not in HUMAN_REACTION_MODES:
+            raise ValueError(
+                f"invalid human_reaction_mode {self.human_reaction_mode!r}; "
+                f"expected one of {HUMAN_REACTION_MODES}"
             )
         if self.role_mode not in ROLE_MODES:
             raise ValueError(
@@ -103,9 +116,22 @@ class LatencyConfig:
             "max_sim_time_s",
             "action_chunk_s",
             "streaming_chunk_s",
+            "human_reaction_s",
+            "human_reaction_scale",
+            "human_reaction_min_s",
+            "human_reaction_max_s",
         ):
             if not math.isfinite(getattr(self, name)):
                 raise ValueError(f"{name} must be finite")
+        if self.human_reaction_s < 0.0 or self.human_reaction_scale < 0.0:
+            raise ValueError("human_reaction_s and human_reaction_scale must be >= 0")
+        if self.human_reaction_min_s < 0.0 or self.human_reaction_max_s < 0.0:
+            raise ValueError("human_reaction_min_s and human_reaction_max_s must be >= 0")
+        if (
+            self.human_reaction_max_s > 0.0
+            and self.human_reaction_max_s < self.human_reaction_min_s
+        ):
+            raise ValueError("human_reaction_max_s must be >= human_reaction_min_s")
         if self.fixed_delay_s < 0.0:
             raise ValueError("fixed_delay_s must be >= 0")
         if self.latency_scale < 0.0:
@@ -159,12 +185,33 @@ class LatencyConfig:
             ),
             max_sim_time_s=float(getattr(args, "max_sim_time_s", 0.0) or 0.0),
             barge_in=bool(getattr(args, "barge_in", False)),
+            simultaneous_talk_over=bool(getattr(args, "simultaneous_talk_over", False)),
             speech_onset_pause=bool(getattr(args, "speech_onset_pause", False)),
             streaming_speech=bool(getattr(args, "streaming_speech", False)),
             streaming_chunk_s=float(
                 getattr(args, "streaming_chunk_s", 1.5)
                 if getattr(args, "streaming_chunk_s", None) is not None
                 else 1.5
+            ),
+            streaming_word_by_word=bool(getattr(args, "streaming_word_by_word", False)),
+            human_reaction_mode=str(
+                getattr(args, "human_reaction_mode", "off") or "off"
+            )
+            .strip()
+            .lower(),
+            human_reaction_s=float(getattr(args, "human_reaction_s", 0.0) or 0.0),
+            human_reaction_scale=float(
+                getattr(args, "human_reaction_scale", 1.0)
+                if getattr(args, "human_reaction_scale", None) is not None
+                else 1.0
+            ),
+            human_reaction_min_s=float(
+                getattr(args, "human_reaction_min_s", 0.0) or 0.0
+            ),
+            human_reaction_max_s=float(
+                getattr(args, "human_reaction_max_s", 5.0)
+                if getattr(args, "human_reaction_max_s", None) is not None
+                else 5.0
             ),
             action_chunk_s=float(getattr(args, "action_chunk_s", 0.0) or 0.0),
             role_mode=str(
@@ -235,11 +282,15 @@ class SimulationClock:
         self.total_idle_wait_s: float = 0.0
         self.total_action_time_s: float = 0.0
         self.total_human_speech_time_s: float = 0.0
+        self.total_human_reaction_time_s: float = 0.0
+        self.human_reaction_count: int = 0
         self.total_actions: int = 0
         self.total_walk_chunks: int = 0
         self.in_flight: InFlightResponse | None = None
         self.deliveries: list[dict[str, Any]] = []
         self.barge_ins: list[dict[str, Any]] = []
+        self.talk_overs: list[dict[str, Any]] = []
+        self.total_talk_over_s: float = 0.0
         self.streaming_early_reactions: int = 0
         self._last_action_duration_s: float = 0.0
 
@@ -319,31 +370,47 @@ class SimulationClock:
             return False
         return self.sim_time_s + 1e-9 >= self.in_flight.deliver_at_s
 
-    def partial_playback_prefix(self) -> tuple[float, str] | None:
-        """Return ``(played_fraction, played_prefix)`` if in-flight TTS is mid-speech.
-
-        Returns ``None`` if nothing is in flight, the assistant is still thinking
-        (``played_fraction <= 0``), or playback has already completed.
-        """
+    def partial_playback_state(self) -> dict[str, Any] | None:
+        """Return detailed word-aligned mid-speech state on the shared clock."""
         if self.in_flight is None or self.is_delivery_ready():
             return None
         item = self.in_flight
         frac = item.played_fraction(self.sim_time_s)
         if frac <= 0.0 or frac >= 1.0:
             return None
+        elapsed_s = max(0.0, self.sim_time_s - item.speech_onset_s)
         if item.audio_utterance is not None and hasattr(
-            item.audio_utterance, "slice_by_fraction"
+            item.audio_utterance, "words_heard_by"
         ):
-            sliced = item.audio_utterance.slice_by_fraction(frac)
-            prefix = (
-                sliced.delivered_text()
-                if hasattr(sliced, "delivered_text")
-                else sliced.text
-            )
+            prefix, n_heard, n_total = item.audio_utterance.words_heard_by(elapsed_s)
         else:
             words = str(item.a_out.get("say") or "").strip().split()
-            prefix = " ".join(words[: max(1, int(len(words) * frac))]) if words else ""
-        return (frac, prefix) if prefix else None
+            n_total = len(words)
+            if not words:
+                return None
+            n_heard = max(1, int(len(words) * frac))
+            prefix = " ".join(words[:n_heard])
+        if not prefix:
+            return None
+        return {
+            "played_fraction": round(frac, 4),
+            "prefix": prefix,
+            "n_words_heard": n_heard,
+            "total_words": n_total,
+            "elapsed_s": round(elapsed_s, 3),
+            "speech_duration_s": round(item.speech_duration_s, 3),
+        }
+
+    def partial_playback_prefix(self) -> tuple[float, str] | None:
+        """Return ``(played_fraction, played_prefix)`` if in-flight TTS is mid-speech.
+
+        Returns ``None`` if nothing is in flight, the assistant is still thinking
+        (``played_fraction <= 0``), or playback has already completed.
+        """
+        state = self.partial_playback_state()
+        if state is None:
+            return None
+        return (float(state["played_fraction"]), str(state["prefix"]))
 
     def pop_ready_response(self, tick: int) -> tuple[InFlightResponse, dict[str, Any]] | None:
         """Deliver and record the in-flight response if ``sim_time_s >= deliver_at_s``."""
@@ -495,7 +562,7 @@ class SimulationClock:
         return wait_s
 
     def advance_for_streaming_wait(self) -> float:
-        """Advance clock to the next incremental speech chunk boundary (or full delivery)."""
+        """Advance clock to the next incremental speech chunk or word boundary (or full delivery)."""
         if self.in_flight is None:
             return 0.0
         item = self.in_flight
@@ -503,21 +570,120 @@ class SimulationClock:
             not self.config.streaming_speech
             or item.a_out.get("mode") in {"silence", "done"}
             or not str(item.a_out.get("say") or "").strip()
-            or item.speech_duration_s <= self.config.streaming_chunk_s
+            or (
+                not self.config.streaming_word_by_word
+                and item.speech_duration_s <= self.config.streaming_chunk_s
+            )
         ):
             return self.advance_for_idle_wait()
-        speech_start_s = item.dispatched_at_s + item.inference_latency_s
-        first_chunk_s = speech_start_s + self.config.streaming_chunk_s
-        if self.sim_time_s < first_chunk_s - 1e-9:
-            target_s = min(item.deliver_at_s, first_chunk_s)
+        speech_start_s = item.speech_onset_s
+        if self.config.streaming_word_by_word:
+            elapsed_s = max(0.0, self.sim_time_s - speech_start_s)
+            next_boundary: float | None = None
+            if item.audio_utterance is not None and hasattr(
+                item.audio_utterance, "next_word_boundary_s"
+            ):
+                next_boundary = item.audio_utterance.next_word_boundary_s(elapsed_s)
+            else:
+                words = str(item.a_out.get("say") or "").strip().split()
+                if words and item.speech_duration_s > 0.0:
+                    step = item.speech_duration_s / float(len(words))
+                    k = int(math.floor((elapsed_s + 1e-6) / step)) + 1
+                    next_boundary = min(item.speech_duration_s, k * step)
+            target_s = (
+                min(item.deliver_at_s, speech_start_s + next_boundary)
+                if next_boundary is not None
+                else item.deliver_at_s
+            )
         else:
-            target_s = min(item.deliver_at_s, self.sim_time_s + self.config.streaming_chunk_s)
+            first_chunk_s = speech_start_s + self.config.streaming_chunk_s
+            if self.sim_time_s < first_chunk_s - 1e-9:
+                target_s = min(item.deliver_at_s, first_chunk_s)
+            else:
+                target_s = min(
+                    item.deliver_at_s, self.sim_time_s + self.config.streaming_chunk_s
+                )
         wait_s = max(0.0, target_s - self.sim_time_s)
         if wait_s > 0.0:
             self.sim_time_s = target_s
             self.total_idle_wait_s += wait_s
             item.streaming_chunks_delivered += 1
         return wait_s
+
+    def compute_human_reaction_s(
+        self, measured_human_s: float, *, persona_speed: float = 1.0
+    ) -> float:
+        """Compute simulated human cognitive/reaction delay in seconds."""
+        if not self.enabled or self.config.human_reaction_mode == "off":
+            return 0.0
+        mode = self.config.human_reaction_mode
+        if mode == "fixed":
+            delay = self.config.human_reaction_s
+        elif mode == "persona":
+            base = (
+                self.config.human_reaction_s
+                if self.config.human_reaction_s > 0.0
+                else 0.5
+            )
+            spd = max(0.5, float(persona_speed or 1.0))
+            delay = base / spd
+        else:
+            delay = max(0.0, float(measured_human_s)) * self.config.human_reaction_scale
+        if self.config.human_reaction_min_s > 0.0:
+            delay = max(delay, self.config.human_reaction_min_s)
+        if self.config.human_reaction_max_s > 0.0:
+            delay = min(delay, self.config.human_reaction_max_s)
+        return max(0.0, delay)
+
+    def advance_for_human_reaction(self, reaction_s: float) -> float:
+        """Advance simulation clock by the human's cognitive/reaction time."""
+        if not self.enabled:
+            return 0.0
+        dt = max(0.0, float(reaction_s))
+        if dt > 0.0:
+            self.sim_time_s += dt
+            self.total_human_reaction_time_s += dt
+            self.human_reaction_count += 1
+        return dt
+
+    def record_talk_over(
+        self,
+        tick: int,
+        *,
+        human_say: str,
+        human_duration_s: float,
+    ) -> dict[str, Any] | None:
+        """Record true simultaneous talk-over without cancelling in-flight assistant speech."""
+        if self.in_flight is None or self.is_delivery_ready():
+            return None
+        item = self.in_flight
+        h_start = self.sim_time_s
+        h_dur = max(0.0, float(human_duration_s))
+        h_end = h_start + h_dur
+        a_start = item.speech_onset_s
+        a_end = item.deliver_at_s
+        ov_start = max(h_start, a_start)
+        ov_end = min(h_end, a_end)
+        overlap_s = max(0.0, ov_end - ov_start)
+        frac = item.played_fraction(self.sim_time_s)
+        state = self.partial_playback_state()
+        played_prefix = str(state["prefix"]) if state is not None else ""
+        rec = {
+            "dispatched_at_tick": item.dispatched_at_tick,
+            "tick": int(tick),
+            "human_start_s": round(h_start, 3),
+            "human_end_s": round(h_end, 3),
+            "assistant_start_s": round(a_start, 3),
+            "assistant_end_s": round(a_end, 3),
+            "overlap_s": round(overlap_s, 3),
+            "played_fraction_at_onset": round(frac, 4),
+            "played_prefix_at_onset": played_prefix,
+            "human_say": str(human_say or ""),
+            "assistant_say": str(item.a_out.get("say") or ""),
+        }
+        self.talk_overs.append(rec)
+        self.total_talk_over_s += overlap_s
+        return rec
 
     def advance_for_human_speech(self, speech_duration_s: float) -> float:
         """Advance simulation clock by the human's spoken utterance duration."""
@@ -616,9 +782,41 @@ class SimulationClock:
             **(
                 {
                     "streaming_speech_enabled": True,
+                    "streaming_word_by_word": bool(self.config.streaming_word_by_word),
                     "streaming_early_reactions": self.streaming_early_reactions,
                 }
                 if self.config.streaming_speech
+                else {}
+            ),
+            **(
+                {
+                    "simultaneous_talk_over_enabled": True,
+                    "talk_over_count": len(self.talk_overs),
+                    "total_talk_over_s": round(self.total_talk_over_s, 3),
+                }
+                if (self.config.simultaneous_talk_over or self.talk_overs)
+                else {}
+            ),
+            **(
+                {
+                    "human_reaction_mode": self.config.human_reaction_mode,
+                    "total_human_reaction_time_s": round(
+                        self.total_human_reaction_time_s, 3
+                    ),
+                    "mean_human_reaction_s": (
+                        round(
+                            self.total_human_reaction_time_s
+                            / float(self.human_reaction_count),
+                            3,
+                        )
+                        if self.human_reaction_count > 0
+                        else 0.0
+                    ),
+                }
+                if (
+                    self.config.human_reaction_mode != "off"
+                    or self.human_reaction_count > 0
+                )
                 else {}
             ),
             **(

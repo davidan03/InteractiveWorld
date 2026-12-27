@@ -2326,6 +2326,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="allow human speech to interrupt in-flight assistant thinking or TTS playback",
     )
     parser.add_argument(
+        "--simultaneous-talk-over",
+        action="store_true",
+        default=False,
+        help="allow human and assistant speech to overlap concurrently on the shared clock without cancelling assistant playback",
+    )
+    parser.add_argument(
         "--speech-onset-pause",
         action="store_true",
         default=False,
@@ -2342,6 +2348,42 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=float,
         default=1.5,
         help="sim-seconds between incremental streaming speech chunks when human is listening (default: 1.5)",
+    )
+    parser.add_argument(
+        "--streaming-word-by-word",
+        action="store_true",
+        default=False,
+        help="stream assistant speech word-by-word along word timing boundaries on the shared clock",
+    )
+    parser.add_argument(
+        "--human-reaction-mode",
+        default="off",
+        choices=("off", "fixed", "measured", "persona"),
+        help="human cognitive/reaction-time latency mode on the shared clock (default: off)",
+    )
+    parser.add_argument(
+        "--human-reaction-s",
+        type=float,
+        default=0.0,
+        help="fixed or base human cognitive/reaction delay in seconds (default: 0.0)",
+    )
+    parser.add_argument(
+        "--human-reaction-scale",
+        type=float,
+        default=1.0,
+        help="multiplier on measured human wall time when --human-reaction-mode=measured (default: 1.0)",
+    )
+    parser.add_argument(
+        "--human-reaction-min-s",
+        type=float,
+        default=0.0,
+        help="minimum clamped human reaction latency in seconds (default: 0.0)",
+    )
+    parser.add_argument(
+        "--human-reaction-max-s",
+        type=float,
+        default=5.0,
+        help="maximum clamped human reaction latency in seconds (default: 5.0)",
     )
     parser.add_argument(
         "--duplex-aware-assistant",

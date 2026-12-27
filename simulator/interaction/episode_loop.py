@@ -2841,6 +2841,11 @@ def run_episode(  # noqa: C901
         + recovery_budget.allowance
         + (proto.max_ticks * 2 if sim_clock.enabled else 0)
         + (proto.max_ticks * 12 if sim_clock.config.action_chunk_s > 0.0 else 0)
+        + (
+            proto.max_ticks * 12
+            if sim_clock.config.streaming_speech and sim_clock.config.streaming_word_by_word
+            else (proto.max_ticks * 4 if sim_clock.config.streaming_speech else 0)
+        )
     )
     def _apply_barge_in(
         cur_tick: int, raw_say: str, *, prior_buffered: str = ""
@@ -3055,21 +3060,28 @@ def run_episode(  # noqa: C901
                 fresh_frames = False
                 partial_say = ""
                 partial_prefix = ""
+                partial_progress = ""
                 if (
-                    sim_clock.config.barge_in or sim_clock.config.streaming_speech
+                    sim_clock.config.barge_in
+                    or sim_clock.config.streaming_speech
+                    or sim_clock.config.simultaneous_talk_over
                 ) and not recovery_budget.active_expected:
-                    partial = sim_clock.partial_playback_prefix()
-                    if partial is not None:
-                        _, prefix_text = partial
-                        partial_prefix = prefix_text
+                    pstate = sim_clock.partial_playback_state()
+                    if pstate is not None:
+                        partial_prefix = str(pstate["prefix"])
+                        partial_progress = (
+                            f"{pstate['n_words_heard']}/{pstate['total_words']} words"
+                        )
                         partial_say = (
-                            f'[Assistant is currently speaking — heard so far: "{prefix_text}..."]'
+                            f'[Assistant is currently speaking ({partial_progress}) — '
+                            f'heard so far: "{partial_prefix}..."]'
                         )
                 a_out = {
                     "mode": "silence",
                     "say": "",
                     "partial_say": partial_say,
                     "partial_prefix": partial_prefix,
+                    "partial_progress": partial_progress,
                     "_streaming_speech": bool(
                         sim_clock.config.streaming_speech and partial_prefix
                     ),
@@ -3659,7 +3671,27 @@ def run_episode(  # noqa: C901
                     human_frames,
                 )
                 proto._n["human_calls"] += 1
-                proto._tk["t_human_s"].append(round(proto._tadd("t_human_s", t0), 3))
+                human_wall_s = proto._tadd("t_human_s", t0)
+                proto._tk["t_human_s"].append(round(human_wall_s, 3))
+                if (
+                    sim_clock.enabled
+                    and sim_clock.config.human_reaction_mode != "off"
+                ):
+                    react_dt_s = sim_clock.compute_human_reaction_s(
+                        human_wall_s,
+                        persona_speed=(
+                            human_persona.kokoro_speed
+                            if human_persona is not None
+                            else 1.0
+                        ),
+                    )
+                    if react_dt_s > 0.0:
+                        sim_clock.advance_for_human_reaction(react_dt_s)
+                        dlog.marker(
+                            "human_reaction_time",
+                            text=f"{react_dt_s:.2f}s",
+                            ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                        )
         command_before_qualification = (
             command_before_qualification if resuming_walk else cmd
         )
@@ -3831,6 +3863,34 @@ def run_episode(  # noqa: C901
             )
             if (
                 sim_clock.enabled
+                and sim_clock.config.simultaneous_talk_over
+                and sim_clock.has_in_flight
+                and current_turn_human_say
+            ):
+                ov_rec = sim_clock.record_talk_over(
+                    tick,
+                    human_say=current_turn_human_say,
+                    human_duration_s=pending_human_speech_dt_s,
+                )
+                if ov_rec is not None:
+                    proto._n["talk_over_count"] = (
+                        proto._n.get("talk_over_count", 0) + 1
+                    )
+                    dlog.marker(
+                        "simultaneous_talk_over",
+                        text=f"overlap={ov_rec['overlap_s']:.2f}s",
+                        ref=ov_rec["played_prefix_at_onset"][:80],
+                    )
+                    if ov_rec["played_prefix_at_onset"]:
+                        proto._barge_in_notice = (
+                            f'[Simultaneous talk-over ({ov_rec["overlap_s"]:.1f}s overlap '
+                            f'while you were saying: "{ov_rec["played_prefix_at_onset"]}...")]'
+                        )
+                        proto._last_human_say = (
+                            f"{proto._barge_in_notice} {current_turn_human_say}"
+                        )
+            elif (
+                sim_clock.enabled
                 and sim_clock.config.barge_in
                 and sim_clock.has_in_flight
                 and current_turn_human_say
@@ -3853,7 +3913,10 @@ def run_episode(  # noqa: C901
             _advance_human_speech(pending_human_speech_dt_s)
             pending_human_speech_dt_s = 0.0
             if sim_clock.enabled and sim_clock.has_in_flight:
-                wait_s = sim_clock.advance_for_idle_wait()
+                if sim_clock.config.streaming_speech:
+                    wait_s = sim_clock.advance_for_streaming_wait()
+                else:
+                    wait_s = sim_clock.advance_for_idle_wait()
                 if not popped_ready_silence:
                     recovery_budget.semantic_ticks = max(
                         0, recovery_budget.semantic_ticks - 1
@@ -3863,7 +3926,9 @@ def run_episode(  # noqa: C901
                     proto._n.get("latency_idle_wait_ticks", 0) + 1
                 )
                 dlog.marker(
-                    "latency_idle_wait",
+                    "latency_streaming_wait"
+                    if sim_clock.config.streaming_speech
+                    else "latency_idle_wait",
                     text=f"{wait_s:.2f}s",
                     ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
                 )
@@ -3891,6 +3956,34 @@ def run_episode(  # noqa: C901
         # Apply barge-in and human speech time BEFORE executing the action so sim_clock
         # reflects the speech timestamp rather than post-action time.
         if (
+            sim_clock.enabled
+            and sim_clock.config.simultaneous_talk_over
+            and sim_clock.has_in_flight
+            and current_turn_human_say
+        ):
+            ov_rec = sim_clock.record_talk_over(
+                tick,
+                human_say=current_turn_human_say,
+                human_duration_s=pending_human_speech_dt_s,
+            )
+            if ov_rec is not None:
+                proto._n["talk_over_count"] = (
+                    proto._n.get("talk_over_count", 0) + 1
+                )
+                dlog.marker(
+                    "simultaneous_talk_over",
+                    text=f"overlap={ov_rec['overlap_s']:.2f}s",
+                    ref=ov_rec["played_prefix_at_onset"][:80],
+                )
+                if ov_rec["played_prefix_at_onset"]:
+                    proto._barge_in_notice = (
+                        f'[Simultaneous talk-over ({ov_rec["overlap_s"]:.1f}s overlap '
+                        f'while you were saying: "{ov_rec["played_prefix_at_onset"]}...")]'
+                    )
+                    proto._last_human_say = (
+                        f"{proto._barge_in_notice} {current_turn_human_say}"
+                    )
+        elif (
             sim_clock.enabled
             and sim_clock.config.barge_in
             and sim_clock.has_in_flight
@@ -4215,6 +4308,26 @@ def run_episode(  # noqa: C901
                         deferred_dt_s = float(human_utt.duration_s)
                 raw_human_say_for_interaction = released_human_say
                 if (
+                    sim_clock.enabled
+                    and sim_clock.config.simultaneous_talk_over
+                    and sim_clock.has_in_flight
+                    and (released_human_say or deferred_dt_s > 0.0)
+                ):
+                    ov_rec = sim_clock.record_talk_over(
+                        tick,
+                        human_say=released_human_say,
+                        human_duration_s=deferred_dt_s,
+                    )
+                    if ov_rec is not None:
+                        proto._n["talk_over_count"] = (
+                            proto._n.get("talk_over_count", 0) + 1
+                        )
+                        dlog.marker(
+                            "simultaneous_talk_over",
+                            text=f"overlap={ov_rec['overlap_s']:.2f}s",
+                            ref=ov_rec["played_prefix_at_onset"][:80],
+                        )
+                elif (
                     sim_clock.enabled
                     and sim_clock.config.barge_in
                     and sim_clock.has_in_flight

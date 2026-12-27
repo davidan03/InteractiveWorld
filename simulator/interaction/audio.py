@@ -224,6 +224,27 @@ class AudioConfig:
         )
 
 
+def compute_word_timings(
+    text: str, duration_s: float
+) -> list[tuple[str, float, float]]:
+    """Compute character-length-weighted word [start_s, end_s] spans across duration_s."""
+    words = (text or "").strip().split()
+    dur = max(0.0, float(duration_s))
+    if not words:
+        return []
+    if dur <= 0.0:
+        return [(w, 0.0, 0.0) for w in words]
+    weights = [max(2.0, float(len(re.sub(r"[^A-Za-z0-9]", "", w)))) for w in words]
+    total_w = sum(weights)
+    spans: list[tuple[str, float, float]] = []
+    cur = 0.0
+    for idx, (w, wt) in enumerate(zip(words, weights)):
+        nxt = dur if idx == len(words) - 1 else cur + dur * (wt / total_w)
+        spans.append((w, round(cur, 4), round(nxt, 4)))
+        cur = nxt
+    return spans
+
+
 @dataclass
 class AudioUtterance:
     """A single synthesized spoken turn with aligned text, waveform, and tokens."""
@@ -252,6 +273,32 @@ class AudioUtterance:
     def delivered_text(self) -> str:
         """Text received by a text-based listener (ASR output when available)."""
         return self.asr_text if self.asr_text is not None else self.text
+
+    def ensure_word_timings(self) -> list[tuple[str, float, float]]:
+        if self.word_timings is None:
+            self.word_timings = compute_word_timings(
+                self.delivered_text(), self.duration_s
+            )
+        return self.word_timings
+
+    def words_heard_by(self, elapsed_s: float) -> tuple[str, int, int]:
+        spans = self.ensure_word_timings()
+        total = len(spans)
+        if total == 0 or elapsed_s <= 0.0:
+            return ("", 0, total)
+        if elapsed_s + 1e-6 >= self.duration_s:
+            return (" ".join(w for w, _, _ in spans), total, total)
+        heard = [w for w, _, end_s in spans if end_s <= elapsed_s + 1e-6]
+        if not heard:
+            heard = [spans[0][0]]
+        return (" ".join(heard), len(heard), total)
+
+    def next_word_boundary_s(self, elapsed_s: float) -> float | None:
+        spans = self.ensure_word_timings()
+        for _, _, end_s in spans:
+            if end_s > elapsed_s + 1e-6:
+                return end_s
+        return None
 
     def slice_by_fraction(self, fraction: float) -> AudioUtterance:
         """Return the playback-aligned prefix heard up to ``fraction`` in [0, 1].

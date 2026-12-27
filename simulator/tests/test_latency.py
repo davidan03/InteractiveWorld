@@ -2294,6 +2294,155 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         # 10 words @ 2.5 wps = 4.0s; 3.0s elapsed -> 1.0s infer + 2.0s spoken -> 2000 ms (NOT 1000 ms)
         self.assertEqual(barge_ms_received[0], 2000)
 
+    def test_streaming_word_by_word_delivers_all_words_incrementally_in_episode_loop(self) -> None:
+        heard_partials: list[str] = []
+
+        class _ListeningProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=6)
+
+            def _human_command(self, obs, say, frames):
+                del frames
+                partial = str(obs.get("_interaction_barge_in_partial_say") or "")
+                if partial:
+                    heard_partials.append(partial)
+                    if "red" in partial.lower():
+                        self._last_human_say = ""
+                        return "[Grab] <cup> (1)"
+                self._last_human_say = ""
+                return ""
+
+        env = _MockEnv(frames_per_step=12)
+        proto = _ListeningProto()
+        backend = _MockBackend(
+            ["$interrupt$Stop grabbing the red mug now!", "$done$"]
+        )
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.5,
+            streaming_speech=True,
+            streaming_word_by_word=True,
+            tts_mode="estimated",
+            tts_words_per_second=2.0,
+            tts_base_overhead_s=0.0,
+            human_tts=False,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        # Word-by-word stepping must yield multiple strictly growing prefixes before full delivery
+        self.assertGreaterEqual(len(heard_partials), 3)
+        self.assertEqual(heard_partials[0], "Stop")
+        self.assertTrue(any("red" in p.lower() for p in heard_partials))
+        for a, b in zip(heard_partials, heard_partials[1:]):
+            self.assertGreater(len(b.split()), len(a.split()))
+        self.assertGreaterEqual(proto._sim_clock.streaming_early_reactions, 1)
+        self.assertTrue(proto._sim_clock.summary().get("streaming_word_by_word"))
+
+    def test_simultaneous_talk_over_preserves_assistant_speech_and_records_overlap(self) -> None:
+        delivered_assistant_says: list[str] = []
+
+        class _TalkOverProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=5)
+                self.calls = 0
+
+            def _human_command(self, obs, say, frames):
+                del obs, frames
+                self.calls += 1
+                if say and "[Assistant is currently speaking" not in say:
+                    delivered_assistant_says.append(say)
+                if self.calls == 1:
+                    self._last_human_say = ""
+                    return "[Walk] <desk> (1)"
+                if self.calls == 2:
+                    self._last_human_say = "Wait I already grabbed the blue cup!"
+                    return ""
+                self._last_human_say = ""
+                return "[Wait]"
+
+        env = _MockEnv(frames_per_step=24)  # 2.0s: infer=1.0s + 1.0s into 4.0s speech
+        proto = _TalkOverProto()
+        backend = _MockBackend(
+            ["$interrupt$One two three four five six seven eight nine ten.", "$done$"]
+        )
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=1.0,
+            barge_in=True,
+            simultaneous_talk_over=True,
+            tts_mode="estimated",
+            tts_words_per_second=2.5,
+            tts_base_overhead_s=0.0,
+            human_tts=True,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        summary = proto._sim_clock.summary()
+        self.assertEqual(summary.get("barge_in_count"), 0)
+        self.assertGreaterEqual(summary.get("talk_over_count", 0), 1)
+        self.assertGreater(summary.get("total_talk_over_s", 0.0), 0.0)
+        self.assertTrue(
+            any("One two three four" in s for s in delivered_assistant_says)
+        )
+
+    def test_human_reaction_latency_modes_advance_shared_clock(self) -> None:
+        clk_fixed = SimulationClock(
+            LatencyConfig(
+                mode="fixed",
+                fixed_delay_s=0.5,
+                human_reaction_mode="fixed",
+                human_reaction_s=0.6,
+            )
+        )
+        dt_f = clk_fixed.compute_human_reaction_s(3.0)
+        self.assertAlmostEqual(dt_f, 0.6, places=3)
+        clk_fixed.advance_for_human_reaction(dt_f)
+        self.assertAlmostEqual(clk_fixed.sim_time_s, 0.6, places=3)
+        self.assertAlmostEqual(clk_fixed.summary()["mean_human_reaction_s"], 0.6, places=3)
+
+        clk_persona = SimulationClock(
+            LatencyConfig(
+                mode="fixed",
+                fixed_delay_s=0.5,
+                human_reaction_mode="persona",
+                human_reaction_s=0.5,
+            )
+        )
+        fast_dt = clk_persona.compute_human_reaction_s(0.0, persona_speed=1.2)
+        slow_dt = clk_persona.compute_human_reaction_s(0.0, persona_speed=0.85)
+        self.assertLess(fast_dt, slow_dt)
+
+        env = _MockEnv(frames_per_step=12)
+        proto = _MockProto(max_ticks=2, human_responses=["[Walk] <desk> (1)", "[Wait]"])
+        backend = _MockBackend(["$interrupt$Walk to desk.", "$done$"])
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.5,
+            human_reaction_mode="fixed",
+            human_reaction_s=0.4,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertGreater(proto._sim_clock.summary().get("total_human_reaction_time_s", 0.0), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
