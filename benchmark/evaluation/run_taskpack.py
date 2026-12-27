@@ -378,6 +378,11 @@ class TaskPackControlAssistant(AssistantBackend):
     def set_interaction_state(self, state: Mapping[str, object]) -> None:
         self.interaction_state = dict(state)
 
+    def should_abort_inflight(
+        self, _in_flight: Any, _frames: list[Any], _obs: Mapping[str, Any], _tick: int
+    ) -> str:
+        return "$silent$"
+
     def generate(self, msgs: list[dict]) -> str:
         del msgs
         self._bump("calls")

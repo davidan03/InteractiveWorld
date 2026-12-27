@@ -1893,6 +1893,22 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_spell_acronyms_preserves_placard_words(self) -> None:
+        from simulator.interaction.audio import (
+            normalize_asr_acronyms,
+            prepare_text_for_tts,
+        )
+
+        text = "Put UNIT C from RACK B next to AXO and BYT on SHELF A."
+        prepped = prepare_text_for_tts(text, mode="spell_acronyms")
+        self.assertIn("UNIT C", prepped)
+        self.assertIn("RACK B", prepped)
+        self.assertIn("SHELF A", prepped)
+        self.assertIn("A-X-O", prepped)
+        self.assertIn("B-Y-T", prepped)
+        restored = normalize_asr_acronyms(prepped)
+        self.assertEqual(restored, text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1630,7 +1630,7 @@ class IsaacEnv:
                         followup_goal=followup_goal,
                         preflight_goal_index=preflight_goal_index,
                     )
-            self._sync_openable_command_state(int(self._seg_start))
+            self._sync_openable_command_state(int(cursor.frame_start_all))
             self._validate_action_postconditions(goals)
             self._reconcile_implicit_navigation_outcomes(
                 goals,
@@ -1826,23 +1826,52 @@ class IsaacEnv:
     def _capture_manip_snapshot(self, frame_start: int) -> dict:
         env, scene = self.env, self.scene_obj
         dynamic = {}
-        for name in ("_space_assign", "_into_placed"):
+        for name in (
+            "_space_assign",
+            "_into_placed",
+            "running",
+            "cut",
+            "cooked",
+            "attached",
+            "attach_point",
+            "assembly_pose",
+            "sitting_on",
+            "actor_seated",
+            "tracked_raised",
+            "tracked_near",
+            "tracked_unmoved",
+            "object_rest_pose",
+        ):
             dynamic[name] = (
                 (True, copy.deepcopy(getattr(scene, name)))
                 if hasattr(scene, name)
                 else (False, None)
             )
         entity_groundings = {
-            k: (copy.deepcopy(ent.xy), copy.deepcopy(ent.z))
+            k: (
+                copy.deepcopy(ent.xy),
+                copy.deepcopy(ent.z),
+                copy.deepcopy(getattr(ent, "joint_val", None)),
+                copy.deepcopy(getattr(ent, "meta", None)),
+            )
             for k, ent in (getattr(scene, "entities", None) or {}).items()
         }
         controllers = self.ctx.get("controllers") or {}
         controller_states = {}
         for k, ctrl in controllers.items():
-            for attr in ("fraction", "open_fraction", "angle", "position"):
-                if hasattr(ctrl, attr):
-                    controller_states[k] = (attr, copy.deepcopy(getattr(ctrl, attr)))
-                    break
+            if isinstance(ctrl, dict):
+                saved_d = {
+                    dk: copy.deepcopy(ctrl[dk])
+                    for dk in ("cur_angle", "cur_disp", "angle_set", "joint_set")
+                    if dk in ctrl
+                }
+                if saved_d:
+                    controller_states[k] = ("__dict__", saved_d)
+            else:
+                for attr in ("fraction", "open_fraction", "angle", "position"):
+                    if hasattr(ctrl, attr):
+                        controller_states[k] = (attr, copy.deepcopy(getattr(ctrl, attr)))
+                        break
         return {
             "frame_start": int(frame_start),
             "state": copy.deepcopy(env.st),
@@ -1854,11 +1883,11 @@ class IsaacEnv:
             "dynamic": dynamic,
             "entity_groundings": entity_groundings,
             "controller_states": controller_states,
-            "reports": copy.deepcopy(env.reports),
-            "report_detail": copy.deepcopy(getattr(env, "report_detail", {})),
-            "report_frame_span": copy.deepcopy(getattr(env, "report_frame_span", {})),
-            "report_state": copy.deepcopy(getattr(env, "report_state", {})),
-            "step_out": copy.deepcopy(getattr(self, "_step_out", [])),
+            "reports": list(env.reports),
+            "report_detail": dict(getattr(env, "report_detail", {})),
+            "report_frame_span": dict(getattr(env, "report_frame_span", {})),
+            "report_state": dict(getattr(env, "report_state", {})),
+            "step_out": list(getattr(self, "_step_out", [])),
             "world_epoch": int(self._world_epoch),
         }
 
@@ -1901,24 +1930,33 @@ class IsaacEnv:
                 setattr(scene, name, copy.deepcopy(value))
             elif hasattr(scene, name):
                 delattr(scene, name)
-        for k, (xy, z) in (snap.get("entity_groundings") or {}).items():
+        for k, g_vals in (snap.get("entity_groundings") or {}).items():
             ent = (getattr(scene, "entities", None) or {}).get(k)
             if ent is not None:
-                ent.xy = copy.deepcopy(xy)
-                ent.z = copy.deepcopy(z)
+                ent.xy = copy.deepcopy(g_vals[0])
+                ent.z = copy.deepcopy(g_vals[1])
+                if len(g_vals) >= 3 and hasattr(ent, "joint_val"):
+                    ent.joint_val = copy.deepcopy(g_vals[2])
+                if len(g_vals) >= 4 and hasattr(ent, "meta") and g_vals[3] is not None:
+                    ent.meta = copy.deepcopy(g_vals[3])
         controllers = self.ctx.get("controllers") or {}
         for k, (attr, val) in (snap.get("controller_states") or {}).items():
             ctrl = controllers.get(k)
-            if ctrl is not None and hasattr(ctrl, attr):
+            if ctrl is None:
+                continue
+            if attr == "__dict__" and isinstance(ctrl, dict) and isinstance(val, dict):
+                for dk, dv in val.items():
+                    ctrl[dk] = copy.deepcopy(dv)
+            elif hasattr(ctrl, attr):
                 try:
                     setattr(ctrl, attr, copy.deepcopy(val))
                 except Exception:  # noqa: BLE001
                     pass
-        env.reports = copy.deepcopy(snap["reports"])
-        env.report_detail = copy.deepcopy(snap["report_detail"])
-        env.report_frame_span = copy.deepcopy(snap["report_frame_span"])
-        env.report_state = copy.deepcopy(snap["report_state"])
-        self._step_out = copy.deepcopy(snap["step_out"])
+        env.reports = list(snap["reports"])
+        env.report_detail = dict(snap["report_detail"])
+        env.report_frame_span = dict(snap["report_frame_span"])
+        env.report_state = dict(snap["report_state"])
+        self._step_out = list(snap["step_out"])
         self._world_epoch = int(snap["world_epoch"]) + (0 if restore_frames else 1)
         if hasattr(scene, "note_body_state") and env.st is not None:
             scene.note_body_state(env.st)
@@ -1942,7 +1980,7 @@ class IsaacEnv:
         self.env.motion.frames.extend(chunk)
         self._sync_walk_chunk_state(cursor, chunk[-1], hi, final=final)
         if not cursor.is_manipulation:
-            self._sync_openable_command_state(int(self._seg_start))
+            self._sync_openable_command_state(int(cursor.frame_start_all))
 
         if not final:
             self._note_motion_frames()
@@ -2040,7 +2078,7 @@ class IsaacEnv:
                     followup_goal=followup_goal,
                     preflight_goal_index=p_idx,
                 )
-        self._sync_openable_command_state(int(self._seg_start))
+        self._sync_openable_command_state(int(cursor.frame_start_all))
         self._validate_action_postconditions(cursor.goals)
         self._reconcile_implicit_navigation_outcomes(
             cursor.goals,

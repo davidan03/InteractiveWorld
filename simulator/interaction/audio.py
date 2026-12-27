@@ -59,6 +59,11 @@ _COMMON_UPPER_WORDS: frozenset[str] = frozenset(
         "JAR", "PAN", "POT", "LID", "BIN", "BAG", "MUG", "MAT", "RUG", "BED",
         "PAD", "PEN", "KEY", "TAG", "CAP", "TUB", "TIN", "BAR", "MIX", "TEA",
         "ICE", "OIL", "SOY", "OAT", "HAM", "EGG", "JAM", "PIE",
+        "UNIT", "ORDER", "LINE", "ZONE", "RACK", "TRAY", "SHELF", "DOOR",
+        "PACK", "ITEM", "AREA", "ROOM", "CART", "DESK", "SINK", "OVEN",
+        "CASE", "CODE", "NOTE", "CARD", "LIST", "TASK", "STEP", "SIDE",
+        "WALL", "HALL", "GATE", "SLOT", "ROW", "BAY", "LOT", "TABLE",
+        "STOVE", "FRIDGE", "PANTRY", "CABINET", "DRAWER", "COUNTER", "ISLAND",
     }
 )
 _ACRONYM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z]{2,5})(?![A-Za-z0-9])")

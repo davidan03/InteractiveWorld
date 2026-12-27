@@ -661,12 +661,19 @@ class SimulationClock:
             " ".join(all_words[len(played_words) :]) if played_words else full_text
         )
         phase = "thinking" if frac <= 0.0 else "speaking"
+        mode = str(item.a_out.get("mode") or "silence")
+        window = (
+            self.config.urgent_window_s
+            if mode in {"error", "errordetection"}
+            else self.config.reply_window_s
+        )
         record = {
             "dispatched_at_tick": item.dispatched_at_tick,
             "aborted_at_tick": int(tick),
             "dispatched_at_s": round(item.dispatched_at_s, 3),
             "aborted_at_s": round(self.sim_time_s, 3),
             "speech_duration_s": round(item.speech_duration_s, 4),
+            "onset_latency_s": round(item.onset_latency_s, 3),
             "phase": phase,
             "reason": reason,
             "played_fraction": round(frac, 4),
@@ -676,6 +683,10 @@ class SimulationClock:
             "superseded_by_say": str(superseded_by_say or ""),
             "actions_elapsed_while_inflight": item.actions_elapsed_while_inflight,
         }
+        if phase == "speaking":
+            record["timeliness_score"] = round(
+                piecewise_latency_score(item.onset_latency_s, window[0], window[1]), 2
+            )
         self.self_aborts.append(record)
         return {**record, "truncated_audio": truncated_audio}
 

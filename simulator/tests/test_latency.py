@@ -2936,6 +2936,34 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertTrue(ok3)
         self.assertEqual(detail3, "placed")
 
+    def test_abort_done_and_abort_onset_timeliness(self) -> None:
+        from simulator.interaction.episode_loop import parse_assistant_eval
+
+        proto = _MockProto()
+        self.assertEqual(
+            parse_assistant_eval(proto, "$abort$ $done$"),
+            {"mode": "done", "say": "", "done": True},
+        )
+        cfg = LatencyConfig(
+            mode="fixed",
+            fixed_delay_s=1.0,
+            assistant_self_abort=True,
+        )
+        clk = SimulationClock(cfg)
+        clk.schedule_response(
+            tick=0,
+            a_out={"mode": "interrupt", "say": "Pick up the red mug now.", "done": False},
+            measured_gen_s=1.0,
+            speech_duration_s=3.0,
+        )
+        clk.advance_for_action(24)  # 2.0s at 12fps -> 1.0s into speaking phase
+        rec = clk.abort_in_flight(1, reason="assistant_self_abort")
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["phase"], "speaking")
+        self.assertAlmostEqual(rec["onset_latency_s"], 1.0, places=3)
+        self.assertIn("timeliness_score", rec)
+        self.assertGreater(rec["timeliness_score"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
