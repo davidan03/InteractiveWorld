@@ -2964,6 +2964,43 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertIn("timeliness_score", rec)
         self.assertGreater(rec["timeliness_score"], 0.0)
 
+    def test_inflight_recheck_updates_poll_timestamp_on_silent(self) -> None:
+        calls: list[int] = []
+
+        class _CountingAbortBackend(_MockBackend):
+            def should_abort_inflight(self, _if, _frames, _obs, tick: int) -> str:
+                calls.append(tick)
+                return "$silent$"
+
+        env = _MockEnv(frames_per_step=6)  # 0.5s per step at 12fps
+        proto = _MockProto(
+            max_ticks=8,
+            human_responses=["[Walk] <a> (1)"] * 6,
+        )
+        backend = _CountingAbortBackend(
+            ["$interrupt$Keep walking toward the sink carefully for now.", "$done$"]
+        )
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=1.0,
+            tts_mode="estimated",
+            tts_words_per_second=1.5,
+            render_fps=12.0,
+            assistant_poll_interval_s=2.0,
+            assistant_self_abort=True,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        # Across ~3s of 0.5s steps with poll_interval=2.0s, recheck must fire at most twice
+        # (not on every 0.5s tick).
+        self.assertLessEqual(len(calls), 2, f"recheck fired too frequently: {calls}")
+
 
 if __name__ == "__main__":
     unittest.main()

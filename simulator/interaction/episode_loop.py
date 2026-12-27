@@ -3166,6 +3166,7 @@ def run_episode(  # noqa: C901
                         recheck_raw = backend.generate(recheck_msgs)
                         recheck_gen_s = proto._tadd("t_gen_s", t_rc0)
                         proto._tk["t_gen_s"].append(round(recheck_gen_s, 3))
+                    sim_clock.note_assistant_polled()
                     recheck_out = (
                         parse_assistant_eval(proto, recheck_raw)
                         if recheck_raw.strip()
