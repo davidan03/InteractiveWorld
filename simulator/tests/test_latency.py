@@ -2662,6 +2662,34 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertEqual(heard_counts, [3, 6])
         self.assertEqual(steps, 3)
 
+    def test_record_talk_over_ignores_silent_or_zero_overlap_inflight(self) -> None:
+        clk = SimulationClock(
+            LatencyConfig(mode="fixed", fixed_delay_s=2.0, simultaneous_talk_over=True)
+        )
+        clk.schedule_response(
+            tick=0, a_out={"mode": "silence", "say": ""}, measured_gen_s=2.0
+        )
+        self.assertIsNone(
+            clk.record_talk_over(1, human_say="Hello?", human_duration_s=3.0)
+        )
+        self.assertEqual(clk.talk_overs, [])
+        clk.in_flight = None
+        clk.schedule_response(
+            tick=2,
+            a_out={"mode": "interrupt", "say": "Stop right there."},
+            measured_gen_s=2.0,
+            speech_duration_s=2.0,
+        )
+        # Human speaks [0.0, 1.0] while assistant starts at 2.0 -> 0.0s overlap -> ignored
+        self.assertIsNone(
+            clk.record_talk_over(2, human_say="Quick!", human_duration_s=1.0)
+        )
+        self.assertEqual(clk.talk_overs, [])
+        # Human speaks [0.0, 2.5] -> overlaps [2.0, 2.5] = 0.5s -> recorded
+        rec = clk.record_talk_over(2, human_say="Longer utterance here.", human_duration_s=2.5)
+        self.assertIsNotNone(rec)
+        self.assertAlmostEqual(rec["overlap_s"], 0.5, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

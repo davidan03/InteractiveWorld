@@ -666,6 +666,11 @@ class SimulationClock:
         if self.in_flight is None or self.is_delivery_ready():
             return None
         item = self.in_flight
+        if (
+            str(item.a_out.get("mode") or "silence") in {"silence", "done"}
+            or not str(item.a_out.get("say") or "").strip()
+        ):
+            return None
         h_start = self.sim_time_s
         h_dur = max(0.0, float(human_duration_s))
         h_end = h_start + h_dur
@@ -674,6 +679,8 @@ class SimulationClock:
         ov_start = max(h_start, a_start)
         ov_end = min(h_end, a_end)
         overlap_s = max(0.0, ov_end - ov_start)
+        if overlap_s <= 0.0:
+            return None
         frac = item.played_fraction(self.sim_time_s)
         state = self.partial_playback_state()
         played_prefix = str(state["prefix"]) if state is not None else ""
