@@ -70,6 +70,7 @@ class InteractiveHumanGatewayTest(unittest.TestCase):
         self.assertIn("<speak>Got the mug!</speak>", xml)
 
         req = {
+            "system": "Task briefing: place the mug on the prep table.",
             "messages": [
                 {
                     "role": "user",
@@ -79,6 +80,7 @@ class InteractiveHumanGatewayTest(unittest.TestCase):
             ]
         }
         view = extract_turn_view(req)
+        self.assertIn("place the mug", view["system"])
         self.assertEqual(len(view["images_b64"]), 1)
         self.assertIn("Put <mug> on <prep_table>", view["assistant_say"])
         self.assertEqual(view["visible_objects"], ["mug", "prep_table", "towel"])

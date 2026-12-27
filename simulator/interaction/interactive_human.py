@@ -100,6 +100,7 @@ def extract_turn_view(request: Mapping[str, Any]) -> dict[str, Any]:
             history.append({"role": role, "text": txt[:600]})
 
     return {
+        "system": str(request.get("system") or ""),
         "user_text": user_text,
         "assistant_say": assistant_say,
         "images_b64": images_b64,
@@ -156,6 +157,10 @@ _UI_HTML = """<!doctype html>
       <div id="asstSay" class="asst-box">(none)</div>
       <audio id="asstAudio" controls style="width:100%;margin-top:6px;display:none;"></audio>
     </div>
+    <details>
+      <summary style="font-size:12px;color:var(--muted);cursor:pointer;">Task Instructions</summary>
+      <pre id="sysText" class="obs" style="margin-top:6px;"></pre>
+    </details>
     <div>
       <label>Raw Observation Context</label>
       <pre id="obsText" class="obs"></pre>
@@ -280,6 +285,7 @@ async function pollState() {
         currentTurnId = t.turn_id;
         turnShownAt = performance.now();
         document.getElementById("asstSay").textContent = t.assistant_say || st.live_assistant_text || "(silent)";
+        document.getElementById("sysText").textContent = t.system || "";
         document.getElementById("obsText").textContent = t.user_text || "";
         const imgs = t.images_b64 || [];
         const mainImg = document.getElementById("mainImg");
