@@ -4818,6 +4818,7 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
                 "latency": proto._sim_clock.summary(),
                 "latency_deliveries": list(proto._sim_clock.deliveries),
                 "latency_barge_ins": list(proto._sim_clock.barge_ins),
+                "latency_talk_overs": list(proto._sim_clock.talk_overs),
             }
             if getattr(proto, "_sim_clock", None) is not None
             and proto._sim_clock.enabled

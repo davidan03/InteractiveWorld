@@ -2393,6 +2393,8 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertEqual(summary.get("barge_in_count"), 0)
         self.assertGreaterEqual(summary.get("talk_over_count", 0), 1)
         self.assertGreater(summary.get("total_talk_over_s", 0.0), 0.0)
+        self.assertGreaterEqual(len(proto._sim_clock.talk_overs), 1)
+        self.assertIn("overlap_s", proto._sim_clock.talk_overs[0])
         self.assertTrue(
             any("One two three four" in s for s in delivered_assistant_says)
         )
