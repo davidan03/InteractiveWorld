@@ -3112,6 +3112,46 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             f"Full speech dropped after non-preempted manip! heard={proto.heard}",
         )
 
+    def test_streaming_idle_does_not_inject_wait_for_answer_speech(self) -> None:
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+
+        class _StubLoop:
+            _interaction_watch_human_turn_guard = False
+            _interaction_orchestrate_human_turn_guard = False
+            _interaction_find_model_guard = False
+            _interaction_guide_human_turn_guard = False
+            _last_human_say = ""
+            _last_human_unredacted_say = ""
+            _last_human_reasoning = "The assistant is still speaking, so I will listen."
+            _last_successful_human_command = ""
+            _last_cmd_error = ""
+            _defer_ask_human_guard_accounting = False
+            _n: dict[str, int] = {}
+
+        loop = _StubLoop()
+        obs = {
+            "_interaction_turn_source": "idle",
+            "_interaction_streaming_speech": True,
+            "_interaction_barge_in_partial_say": "I last saw the",
+            "_interaction_find_human_control": "prompt-only",
+            "_interaction_ask_human_control": "prompt-only",
+        }
+        # Silent listening during FIND streaming must stay silent (not inject "Could you answer my question?")
+        cmds, guard = IsaacAgentLoop._apply_interaction_human_policy(
+            loop, obs, "FIND", []
+        )
+        self.assertEqual(cmds, [])
+        self.assertEqual(guard, "")
+        self.assertEqual(loop._last_human_say, "")
+
+        # Early reaction action during FIND streaming must not be wiped out
+        cmds2, guard2 = IsaacAgentLoop._apply_interaction_human_policy(
+            loop, obs, "FIND", ["[TurnLeft]"]
+        )
+        self.assertEqual(cmds2, ["[TurnLeft]"])
+        self.assertEqual(guard2, "")
+        self.assertEqual(loop._last_human_say, "")
+
 
 if __name__ == "__main__":
     unittest.main()

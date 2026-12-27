@@ -1707,6 +1707,22 @@ class IsaacAgentLoop:
                 enforce_find_model_guard=enforce_find_guard,
                 enforce_guide_turn_guard=enforce_guide_guard,
             )
+            if (
+                bool(
+                    obs.get("_interaction_streaming_speech")
+                    or obs.get("_interaction_barge_in_partial_say")
+                )
+                and guard
+                in {
+                    "ask_wait_for_answer",
+                    "find_wait_for_answer",
+                    "guide_wait_for_instruction",
+                    "narrate_wait_for_instruction",
+                }
+            ):
+                guarded_commands = list(commands)
+                guarded_say = str(policy["unredacted_human_say"] or policy["human_say"])
+                guard = ""
             audit_guard = guard
         if interaction_family.strip().upper() == "FIND" and not enforce_find_guard:
             _, _, audit_guard = enforce_human_turn_policy(
