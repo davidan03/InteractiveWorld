@@ -2690,6 +2690,234 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertIsNotNone(rec)
         self.assertAlmostEqual(rec["overlap_s"], 0.5, places=3)
 
+    def test_steady_clock_assistant_polling_skips_between_intervals_and_advances_idle(self) -> None:
+        poll_times: list[float] = []
+
+        class _ClockWatchingBackend(_MockBackend):
+            def __init__(self, responses: list[str], proto_ref: Any) -> None:
+                super().__init__(responses)
+                self._proto_ref = proto_ref
+
+            def generate(self, msgs) -> str:
+                clk = getattr(self._proto_ref, "_sim_clock", None)
+                if clk is not None:
+                    poll_times.append(round(clk.sim_time_s, 3))
+                return super().generate(msgs)
+
+        env = _MockEnv(frames_per_step=12)  # 1.0s per action
+        proto = _MockProto(
+            max_ticks=6,
+            human_responses=[
+                "[Walk] <desk> (1)",
+                "[LookAt] <desk> (1)",
+                "[Wait]",
+                "",
+                "",
+            ],
+        )
+        backend = _ClockWatchingBackend(
+            ["$silent$", "$silent$", "$done$"], proto
+        )
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            assistant_poll_interval_s=3.0,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        # Polled at t=0.0, skipped at t=1.0 and t=2.0, polled again at t=3.0,
+        # then idle human advanced straight to t=6.0 for the $done$ poll.
+        self.assertGreaterEqual(len(poll_times), 3)
+        self.assertAlmostEqual(poll_times[0], 0.0, places=2)
+        self.assertGreaterEqual(poll_times[1] - poll_times[0], 3.0 - 1e-6)
+        self.assertGreaterEqual(poll_times[2] - poll_times[1], 3.0 - 1e-6)
+        summary = proto._sim_clock.summary()
+        self.assertGreaterEqual(summary.get("assistant_poll_skips", 0), 2)
+        # Exact clock conservation
+        drift = abs(
+            summary["sim_time_s"]
+            - (
+                summary["total_action_time_s"]
+                + summary["total_human_speech_time_s"]
+                + summary["total_idle_wait_s"]
+            )
+        )
+        self.assertLess(drift, 1e-3)
+
+    def test_assistant_self_abort_drops_and_supersedes_inflight_on_newer_frames(self) -> None:
+        # Subtest 1: $abort$ drops the stale in-flight utterance completely
+        delivered_drop: list[str] = []
+
+        class _TrackingProto(_MockProto):
+            def __init__(self, responses: list[str], sink: list[str]) -> None:
+                super().__init__(max_ticks=5, human_responses=responses)
+                self._sink = sink
+                self._idx = 0
+                self._resp_list = list(responses)
+
+            def _human_command(self, obs, say, frames):
+                del obs, frames
+                if say and "[Assistant is currently speaking" not in say:
+                    self._sink.append(say)
+                self._last_human_say = ""
+                if self._idx < len(self._resp_list):
+                    cmd = self._resp_list[self._idx]
+                    self._idx += 1
+                    return cmd
+                return ""
+
+        class _AbortingBackend(_MockBackend):
+            def __init__(self, responses: list[str], abort_reply: str) -> None:
+                super().__init__(responses)
+                self._abort_reply = abort_reply
+                self.recheck_calls = 0
+
+            def should_abort_inflight(self, in_flight, frames, obs, tick) -> str:
+                del in_flight, frames, obs, tick
+                self.recheck_calls += 1
+                return self._abort_reply if self.recheck_calls == 1 else "$silent$"
+
+        env1 = _MockEnv(frames_per_step=12)  # 1.0s per action
+        proto1 = _TrackingProto(
+            ["[Grab] <red_cup> (1)", "[Wait]", "[Wait]"], delivered_drop
+        )
+        backend1 = _AbortingBackend(
+            ["$interrupt$Don't touch the red cup on the counter!", "$done$"],
+            abort_reply="$abort$",
+        )
+        args1 = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=2.0,
+            assistant_self_abort=True,
+            tts_mode="estimated",
+            tts_words_per_second=2.0,
+            tts_base_overhead_s=0.0,
+        )
+        run_episode(
+            env1,
+            proto1,
+            backend1,
+            _DummyLogger(),
+            args1,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(proto1._sim_clock.summary().get("self_abort_count"), 1)
+        self.assertEqual(proto1._sim_clock.self_aborts[0]["reason"], "newer_frames_nullified")
+        self.assertFalse(any("Don't touch the red cup" in s for s in delivered_drop))
+
+        # Subtest 2: $interrupt$<new> supersedes the stale in-flight utterance
+        delivered_sup: list[str] = []
+        env2 = _MockEnv(frames_per_step=12)
+        proto2 = _TrackingProto(
+            ["[Grab] <red_cup> (1)", "[Wait]", "[Wait]", "[Wait]"], delivered_sup
+        )
+        backend2 = _AbortingBackend(
+            ["$interrupt$Grab the red cup on the counter.", "$done$"],
+            abort_reply="$interrupt$Great, now put it in the sink.",
+        )
+        args2 = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=1.5,
+            assistant_self_abort=True,
+            tts_mode="estimated",
+            tts_words_per_second=3.0,
+            tts_base_overhead_s=0.0,
+        )
+        run_episode(
+            env2,
+            proto2,
+            backend2,
+            _DummyLogger(),
+            args2,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(proto2._sim_clock.summary().get("self_abort_count"), 1)
+        self.assertEqual(
+            proto2._sim_clock.self_aborts[0]["reason"], "superseded_by_newer_frames"
+        )
+        self.assertFalse(any("Grab the red cup" in s for s in delivered_sup))
+        self.assertTrue(any("put it in the sink" in s for s in delivered_sup))
+
+    def test_manipulation_time_chunking_preempts_cleanly_and_tracks_chunks(self) -> None:
+        class _ManipChunkMockEnv(self._ChunkingMockEnv):
+            def __init__(self) -> None:
+                super().__init__({"[Grab] <mug> (1)": 36}, chunk_frames=12)
+                self.manip_chunk_s = 1.0
+                self.held: set[str] = set()
+
+            def step(self, cmd: str) -> dict:
+                self.executed.append(cmd)
+                total = self.frame_counts.get(cmd, 12)
+                if total > self.chunk_frames and self.manip_chunk_s > 0.0:
+                    self._active_cmd = cmd
+                    self._total = total
+                    self._remaining = total - self.chunk_frames
+                    return self._emit(cmd, self.chunk_frames, True)
+                self._active_cmd = None
+                self._remaining = 0
+                return self._emit(cmd, total, False)
+
+            def _emit(self, cmd: str, n_frames: int, in_progress: bool) -> dict:
+                obs = super()._emit(cmd, n_frames, in_progress)
+                if in_progress:
+                    obs["manip_in_progress"] = True
+                    obs["held"] = sorted(self.held)
+                else:
+                    obs["manip_in_progress"] = False
+                    if cmd == "[Grab] <mug> (1)":
+                        self.held.add("mug")
+                    obs["held"] = sorted(self.held)
+                return obs
+
+            def cancel_walk(self) -> None:
+                super().cancel_walk()
+                self.held.discard("mug")
+
+        class _ActingProto(_MockProto):
+            def __init__(self, responses: list[str]) -> None:
+                super().__init__(max_ticks=5, human_responses=responses)
+                self._idx = 0
+                self._resp_list = list(responses)
+
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                self._last_human_say = ""
+                if self._idx < len(self._resp_list):
+                    cmd = self._resp_list[self._idx]
+                    self._idx += 1
+                    return cmd
+                return ""
+
+        env = _ManipChunkMockEnv()
+        proto = _ActingProto(["[Grab] <mug> (1)", "[Wait]"])
+        backend = _MockBackend(
+            ["$silent$", "$interrupt$Stop, don't grab that mug!", "$done$"]
+        )
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            manip_chunk_s=1.0,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(env.cancelled, ["[Grab] <mug> (1)"])
+        self.assertEqual(env.held, set())
+        self.assertGreaterEqual(proto._n.get("manip_chunks_emitted", 0), 1)
+        self.assertEqual(proto._n.get("manip_preempted", 0), 1)
+        self.assertGreaterEqual(proto._sim_clock.summary().get("total_manip_chunks", 0), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

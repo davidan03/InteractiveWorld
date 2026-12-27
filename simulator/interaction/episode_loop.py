@@ -1573,6 +1573,12 @@ def parse_assistant_eval(proto: Any, raw: str) -> dict:
         )
         t = markdown_control.group("token")
     low = t.lower()
+    if low in ("$abort$", "<abort/>"):
+        proto._last_assistant_raw = t[:200]
+        return {"mode": "abort", "say": "", "done": False}
+    if low.startswith("$abort$"):
+        proto._last_assistant_raw = t[:200]
+        return {"mode": "abort", "say": t[7:].strip(), "done": False}
     if _MALFORMED_SILENT_RE.fullmatch(t):
         proto._n["malformed_control_token"] = (
             proto._n.get("malformed_control_token", 0) + 1
@@ -2605,8 +2611,11 @@ def run_episode(  # noqa: C901
         ]
     n_rendered = 0
     _saved_prologue_chunk_s = getattr(env, "action_chunk_s", None)
+    _saved_prologue_manip_chunk_s = getattr(env, "manip_chunk_s", None)
     if _saved_prologue_chunk_s is not None:
         env.action_chunk_s = 0.0
+    if _saved_prologue_manip_chunk_s is not None:
+        env.manip_chunk_s = 0.0
     try:
         for index, pc in enumerate(cmds):
             try:
@@ -2652,6 +2661,8 @@ def run_episode(  # noqa: C901
     finally:
         if _saved_prologue_chunk_s is not None:
             env.action_chunk_s = _saved_prologue_chunk_s
+        if _saved_prologue_manip_chunk_s is not None:
+            env.manip_chunk_s = _saved_prologue_manip_chunk_s
     # A temporal-memory opening may intentionally reach and later undo a scored
     # predicate before asking the model (for example, refrigerate a bottle and then
     # leave it in another room). It may also turn an initially true absence-derived
@@ -2841,6 +2852,8 @@ def run_episode(  # noqa: C901
         + recovery_budget.allowance
         + (proto.max_ticks * 2 if sim_clock.enabled else 0)
         + (proto.max_ticks * 12 if sim_clock.config.action_chunk_s > 0.0 else 0)
+        + (proto.max_ticks * 12 if sim_clock.config.manip_chunk_s > 0.0 else 0)
+        + (proto.max_ticks * 4 if sim_clock.config.assistant_poll_interval_s > 0.0 else 0)
         + (
             proto.max_ticks * 12
             if sim_clock.config.streaming_speech and sim_clock.config.streaming_word_by_word
@@ -2948,6 +2961,7 @@ def run_episode(  # noqa: C901
             )
 
     active_walk_cmd: str | None = None
+    active_walk_is_manip: bool = False
     active_walk_turn: Any = None
     active_walk_cmd_before_qual: str | None = None
     active_walk_trace: dict[str, object] | None = None
@@ -3001,6 +3015,7 @@ def run_episode(  # noqa: C901
             backend.on_tick(obs, proto, tick)
         # (a) ASSISTANT -- pixels + the person's speech, nothing symbolic.
         assistant_in_flight_wait = False
+        assistant_poll_skipped = False
         popped_ready_silence = False
         delivery_record: dict[str, Any] | None = None
         delivered_n_frames = 0
@@ -3086,52 +3101,308 @@ def run_episode(  # noqa: C901
                 human_frame_batches.append(list(human_handed))
                 fresh_frames = False
             else:
-                assistant_in_flight_wait = True
-                human_handed, _ = _assistant_frame_batch(
-                    fb,
-                    tick,
-                    fresh_frames,
-                    interaction,
-                    int(getattr(args, "human_frame_cap", 32) or 0),
-                )
-                human_frame_batches.append(list(human_handed))
-                fresh_frames = False
-                partial_say = ""
-                partial_prefix = ""
-                partial_progress = ""
+                # Mid-turn assistant self-abort / supersede check when newer frames arrive.
+                self_aborted_this_tick = False
                 if (
-                    sim_clock.config.barge_in
-                    or sim_clock.config.streaming_speech
-                    or sim_clock.config.simultaneous_talk_over
-                ) and not recovery_budget.active_expected:
-                    pstate = sim_clock.partial_playback_state()
-                    if pstate is not None:
-                        partial_prefix = str(pstate["prefix"])
-                        partial_progress = (
-                            f"{pstate['n_words_heard']}/{pstate['total_words']} words"
+                    sim_clock.config.assistant_self_abort
+                    and sim_clock.in_flight is not None
+                    and tick > sim_clock.in_flight.dispatched_at_tick
+                    and sim_clock.in_flight.last_abort_check_tick != tick
+                    and fresh_frames
+                    and assistant_pending_intervals
+                    >= sim_clock.config.assistant_abort_min_frames
+                    and str(sim_clock.in_flight.a_out.get("mode") or "silence")
+                    not in {"silence", "done"}
+                    and bool(str(sim_clock.in_flight.a_out.get("say") or "").strip())
+                ):
+                    cur_if = sim_clock.in_flight
+                    cur_if.last_abort_check_tick = tick
+                    a_cap_rc = int(getattr(args, "assistant_frame_cap", 0) or 0)
+                    recheck_frames, _ = _assistant_frame_batch(
+                        fb, tick, True, interaction, a_cap_rc
+                    )
+                    recheck_raw = ""
+                    recheck_gen_s = 0.0
+                    recheck_msgs: list[dict[str, Any]] = []
+                    should_abort_fn = getattr(backend, "should_abort_inflight", None)
+                    if callable(should_abort_fn):
+                        t_rc0 = time.perf_counter()
+                        res_rc = should_abort_fn(cur_if, recheck_frames, obs, tick)
+                        recheck_gen_s = proto._tadd("t_gen_s", t_rc0)
+                        recheck_raw = str(res_rc or "")
+                    else:
+                        pstate_rc = sim_clock.partial_playback_state()
+                        played_rc = (
+                            str(pstate_rc["prefix"]) if pstate_rc is not None else ""
                         )
-                        partial_say = (
-                            f'[Assistant is currently speaking ({partial_progress}) — '
-                            f'heard so far: "{partial_prefix}..."]'
+                        recheck_note = (
+                            f"[In-flight check: You are currently saying: "
+                            f'"{str(cur_if.a_out.get("say") or "").strip()}" '
+                            f'(heard so far: "{played_rc}..."). '
+                            f"Newer frames have arrived since you started. "
+                            f"Output $silent$ to keep speaking unchanged, $abort$ to drop it "
+                            f"immediately because newer frames nullify your claim, or "
+                            f"$interrupt$<updated message> to abort and replace it.]"
                         )
-                a_out = {
-                    "mode": "silence",
-                    "say": "",
-                    "partial_say": partial_say,
-                    "partial_prefix": partial_prefix,
-                    "partial_progress": partial_progress,
-                    "_streaming_speech": bool(
-                        sim_clock.config.streaming_speech and partial_prefix
-                    ),
-                    "_in_flight_wait": True,
-                    "done": False,
-                }
-                raw = ""
-                decision_raw = ""
-                turn_metadata = {}
-                heard_this_tick = ""
-                handed = []
-                msgs = []
+                        recheck_view = (
+                            interaction.assistant_observation(obs, first=False)
+                            if interaction is not None
+                            else (assistant_obs(obs, goal_text) if goal_text else obs)
+                        )
+                        recheck_msgs = _with_declare_clause(
+                            proto._assistant_messages(
+                                recheck_view,
+                                first=False,
+                                frames=recheck_frames,
+                                heard=recheck_note,
+                            )
+                        )
+                        t_rc0 = time.perf_counter()
+                        recheck_raw = backend.generate(recheck_msgs)
+                        recheck_gen_s = proto._tadd("t_gen_s", t_rc0)
+                        proto._tk["t_gen_s"].append(round(recheck_gen_s, 3))
+                    recheck_out = (
+                        parse_assistant_eval(proto, recheck_raw)
+                        if recheck_raw.strip()
+                        else {"mode": "silence", "say": "", "done": False}
+                    )
+                    rc_mode = str(recheck_out.get("mode") or "silence")
+                    rc_say = str(recheck_out.get("say") or "").strip()
+                    rc_done = bool(recheck_out.get("done"))
+                    if rc_mode == "abort" or (rc_mode != "silence" and (rc_say or rc_done)):
+                        is_replace = bool(rc_say or rc_done)
+                        abort_rec = sim_clock.abort_in_flight(
+                            tick,
+                            reason=(
+                                "superseded_by_newer_frames"
+                                if is_replace
+                                else "newer_frames_nullified"
+                            ),
+                            superseded_by_say=rc_say,
+                        )
+                        if abort_rec is not None:
+                            self_aborted_this_tick = True
+                            assistant_pending_intervals = 0
+                            proto._n["assistant_self_aborts"] = (
+                                proto._n.get("assistant_self_aborts", 0) + 1
+                            )
+                            proto._last_assistant_audio = abort_rec["truncated_audio"]
+                            if audio_channel.enabled:
+                                audio_channel.note_barge_in_truncation(
+                                    tick=int(
+                                        abort_rec.get("dispatched_at_tick", tick)
+                                    ),
+                                    speaker="assistant",
+                                    played_fraction=float(
+                                        abort_rec.get("played_fraction", 0.0)
+                                    ),
+                                )
+                            notify_barge_fn = getattr(
+                                backend, "notify_barge_in", None
+                            )
+                            if notify_barge_fn is not None:
+                                orig_dur_s = float(
+                                    abort_rec.get("speech_duration_s", 0.0) or 0.0
+                                )
+                                played_ms = int(
+                                    round(
+                                        orig_dur_s
+                                        * float(abort_rec.get("played_fraction", 0.0))
+                                        * 1000.0
+                                    )
+                                )
+                                notify_barge_fn(played_ms)
+                            dlog.marker(
+                                "assistant_self_abort",
+                                text=f"reason={abort_rec['reason']}, played={abort_rec['played_fraction']:.2f}",
+                                ref=abort_rec["played_prefix"][:80],
+                            )
+                            if is_replace:
+                                rep_out = {
+                                    **recheck_out,
+                                    "mode": (
+                                        "interrupt" if rc_mode == "abort" else rc_mode
+                                    ),
+                                }
+                                rep_speech_s = 0.0
+                                rep_audio_utt = None
+                                if (
+                                    audio_channel.enabled
+                                    and rep_out.get("mode") != "silence"
+                                    and rep_out.get("say")
+                                ):
+                                    rep_audio_utt = audio_channel.process_utterance(
+                                        str(rep_out.get("say") or ""),
+                                        speaker="assistant",
+                                        tick=tick,
+                                    )
+                                    if rep_audio_utt is not None:
+                                        rep_speech_s = rep_audio_utt.duration_s
+                                        proto._last_assistant_audio = rep_audio_utt
+                                        if rep_audio_utt.asr_text is not None:
+                                            rep_out = {
+                                                **rep_out,
+                                                "say": rep_audio_utt.delivered_text(),
+                                            }
+                                sim_clock.note_assistant_polled()
+                                rep_item = sim_clock.schedule_response(
+                                    tick=tick,
+                                    a_out=rep_out,
+                                    measured_gen_s=recheck_gen_s,
+                                    speech_duration_s=rep_speech_s,
+                                    raw=recheck_raw,
+                                    decision_raw=recheck_raw,
+                                    turn_metadata={"superseded_in_flight": True},
+                                    heard_at_dispatch="",
+                                    n_frames_at_dispatch=len(recheck_frames),
+                                    audio_utterance=rep_audio_utt,
+                                    dispatched_msgs=list(recheck_msgs),
+                                )
+                                if sim_clock.is_delivery_ready():
+                                    popped_rep = sim_clock.pop_ready_response(tick)
+                                    assert popped_rep is not None
+                                    delivered, delivery_record = popped_rep
+                                    a_out = delivered.a_out
+                                    raw = delivered.raw
+                                    decision_raw = delivered.decision_raw
+                                    turn_metadata = {
+                                        **delivered.turn_metadata,
+                                        "latency": delivery_record,
+                                    }
+                                    heard_this_tick = ""
+                                    delivered_n_frames = len(recheck_frames)
+                                    dispatched_at_tick = tick
+                                    handed = []
+                                    msgs = list(recheck_msgs)
+                                    human_handed, _ = _assistant_frame_batch(
+                                        fb,
+                                        tick,
+                                        fresh_frames,
+                                        interaction,
+                                        int(getattr(args, "human_frame_cap", 32) or 0),
+                                    )
+                                    human_frame_batches.append(list(human_handed))
+                                    fresh_frames = False
+                                else:
+                                    dlog.marker(
+                                        "assistant_in_flight",
+                                        text=f"delay={rep_item.total_delay_s:.2f}s",
+                                        ref=f"deliver_at_s={rep_item.deliver_at_s:.2f}",
+                                    )
+                            else:
+                                assistant_in_flight_wait = True
+                                human_handed, _ = _assistant_frame_batch(
+                                    fb,
+                                    tick,
+                                    fresh_frames,
+                                    interaction,
+                                    int(getattr(args, "human_frame_cap", 32) or 0),
+                                )
+                                human_frame_batches.append(list(human_handed))
+                                fresh_frames = False
+                                a_out = {
+                                    "mode": "silence",
+                                    "say": "",
+                                    "partial_say": "",
+                                    "partial_prefix": "",
+                                    "_in_flight_wait": False,
+                                    "done": False,
+                                }
+                                raw = ""
+                                decision_raw = ""
+                                turn_metadata = {}
+                                heard_this_tick = ""
+                                handed = []
+                                msgs = []
+                if sim_clock.has_in_flight:
+                    assistant_in_flight_wait = True
+                    human_handed, _ = _assistant_frame_batch(
+                        fb,
+                        tick,
+                        fresh_frames,
+                        interaction,
+                        int(getattr(args, "human_frame_cap", 32) or 0),
+                    )
+                    human_frame_batches.append(list(human_handed))
+                    fresh_frames = False
+                    partial_say = ""
+                    partial_prefix = ""
+                    partial_progress = ""
+                    if (
+                        sim_clock.config.barge_in
+                        or sim_clock.config.streaming_speech
+                        or sim_clock.config.simultaneous_talk_over
+                    ) and not recovery_budget.active_expected:
+                        pstate = sim_clock.partial_playback_state()
+                        if pstate is not None:
+                            partial_prefix = str(pstate["prefix"])
+                            partial_progress = (
+                                f"{pstate['n_words_heard']}/{pstate['total_words']} words"
+                            )
+                            partial_say = (
+                                f'[Assistant is currently speaking ({partial_progress}) — '
+                                f'heard so far: "{partial_prefix}..."]'
+                            )
+                    a_out = {
+                        "mode": "silence",
+                        "say": "",
+                        "partial_say": partial_say,
+                        "partial_prefix": partial_prefix,
+                        "partial_progress": partial_progress,
+                        "_streaming_speech": bool(
+                            sim_clock.config.streaming_speech and partial_prefix
+                        ),
+                        "_in_flight_wait": True,
+                        "done": False,
+                    }
+                    raw = ""
+                    decision_raw = ""
+                    turn_metadata = {}
+                    heard_this_tick = ""
+                    handed = []
+                    msgs = []
+                elif not self_aborted_this_tick:
+                    assistant_in_flight_wait = True
+        elif (
+            sim_clock.enabled
+            and sim_clock.config.assistant_poll_interval_s > 0.0
+            and not sim_clock.is_assistant_poll_due()
+        ):
+            assistant_poll_skipped = True
+            assistant_in_flight_wait = True
+            sim_clock.assistant_poll_skips += 1
+            proto._n["assistant_poll_skips"] = (
+                proto._n.get("assistant_poll_skips", 0) + 1
+            )
+            human_handed, _ = _assistant_frame_batch(
+                fb,
+                tick,
+                fresh_frames,
+                interaction,
+                int(getattr(args, "human_frame_cap", 32) or 0),
+            )
+            human_frame_batches.append(list(human_handed))
+            fresh_frames = False
+            dlog.marker(
+                "assistant_poll_skipped",
+                text=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                ref=f"next_poll_s={sim_clock.next_assistant_poll_s():.2f}",
+            )
+            a_out = {
+                "mode": "silence",
+                "say": "",
+                "partial_say": "",
+                "partial_prefix": "",
+                "_in_flight_wait": False,
+                "_poll_wait": True,
+                "done": False,
+            }
+            raw = ""
+            decision_raw = ""
+            turn_metadata = {}
+            heard_this_tick = ""
+            handed = []
+            msgs = []
         else:
             assistant_has_fresh = bool(fresh_frames or assistant_pending_intervals > 0)
             a_cap = int(getattr(args, "assistant_frame_cap", 0) or 0)
@@ -3270,6 +3541,8 @@ def run_episode(  # noqa: C901
             raw = backend.generate(msgs)
             gen_elapsed_s = proto._tadd("t_gen_s", t0)
             proto._tk["t_gen_s"].append(round(gen_elapsed_s, 3))
+            if sim_clock.enabled:
+                sim_clock.note_assistant_polled()
             decision_fn = getattr(backend, "decision_text", None)
             decision_raw = decision_fn(raw) if decision_fn is not None else raw
             metadata_fn = getattr(backend, "turn_metadata", None)
@@ -3496,8 +3769,18 @@ def run_episode(  # noqa: C901
                     env.cancel_walk()
                 if active_walk_trace is not None:
                     active_walk_trace["result"] = "preempted"
-                dlog.marker("walk_preempted", text=active_walk_cmd, ref=f"tick={tick}")
-                proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
+                if active_walk_is_manip:
+                    dlog.marker(
+                        "manip_preempted", text=active_walk_cmd, ref=f"tick={tick}"
+                    )
+                    proto._n["manip_preempted"] = (
+                        proto._n.get("manip_preempted", 0) + 1
+                    )
+                else:
+                    dlog.marker(
+                        "walk_preempted", text=active_walk_cmd, ref=f"tick={tick}"
+                    )
+                    proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
                 if proto._pending_cmds:
                     proto._n["queue_interrupted"] = (
                         proto._n.get("queue_interrupted", 0) + 1
@@ -3511,6 +3794,7 @@ def run_episode(  # noqa: C901
                 if not assistant_delivered_speech and partial_dispatch_tick is not None:
                     last_preempt_dispatch_tick = partial_dispatch_tick
                 active_walk_cmd = None
+                active_walk_is_manip = False
                 active_walk_turn = None
                 active_walk_cmd_before_qual = None
                 active_walk_trace = None
@@ -3981,6 +4265,30 @@ def run_episode(  # noqa: C901
                     )
                     break
                 continue
+            if sim_clock.enabled and assistant_poll_skipped:
+                wait_s = sim_clock.advance_to_next_assistant_poll()
+                if not popped_ready_silence:
+                    recovery_budget.semantic_ticks = max(
+                        0, recovery_budget.semantic_ticks - 1
+                    )
+                proto._n["semantic_ticks"] = recovery_budget.semantic_ticks
+                proto._n["latency_idle_wait_ticks"] = (
+                    proto._n.get("latency_idle_wait_ticks", 0) + 1
+                )
+                dlog.marker(
+                    "assistant_poll_wait",
+                    text=f"{wait_s:.2f}s",
+                    ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                )
+                if sim_clock.budget_exceeded():
+                    proto._stop_reason = "max_sim_time"
+                    dlog.marker(
+                        "max_sim_time",
+                        text=f"tick={tick}",
+                        ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                    )
+                    break
+                continue
             proto._n["human_none"] += 1
             tick_accounting = recovery_budget.note_no_action()
             update_recovery_observation_context(tick_accounting)
@@ -4179,9 +4487,16 @@ def run_episode(  # noqa: C901
         else:
             step_frame_count = 0
         is_chunk_step = bool(walk_in_progress or resuming_walk)
+        is_manip_chunk = bool(
+            (obs.get("manip_in_progress") if step_exc is None else False)
+            or (resuming_walk and active_walk_is_manip)
+        )
         if step_exc is None or step_frame_count > 0:
             action_dt_s = sim_clock.advance_for_action(
-                step_frame_count, command=cmd, is_chunk=is_chunk_step
+                step_frame_count,
+                command=cmd,
+                is_chunk=is_chunk_step,
+                chunk_kind="manip" if is_manip_chunk else "walk",
             )
         else:
             action_dt_s = 0.0
@@ -4281,22 +4596,30 @@ def run_episode(  # noqa: C901
         sc = obs.get("score", {}) or {}
         _outs, bad = _step_outcomes_and_failures(obs)
         if is_chunk_step:
-            proto._n["walk_chunks_emitted"] = (
-                proto._n.get("walk_chunks_emitted", 0) + 1
-            )
+            if is_manip_chunk:
+                proto._n["manip_chunks_emitted"] = (
+                    proto._n.get("manip_chunks_emitted", 0) + 1
+                )
+            else:
+                proto._n["walk_chunks_emitted"] = (
+                    proto._n.get("walk_chunks_emitted", 0) + 1
+                )
         if walk_in_progress:
             active_walk_cmd = cmd
+            active_walk_is_manip = bool(obs.get("manip_in_progress"))
             active_walk_turn = interaction_turn
             active_walk_cmd_before_qual = command_before_qualification
             if interaction is not None and proto._human_action_trace:
                 active_walk_trace = proto._human_action_trace[-1]
-                active_walk_trace["result"] = "walk_in_progress"
+                active_walk_trace["result"] = (
+                    "manip_in_progress" if active_walk_is_manip else "walk_in_progress"
+                )
             recovery_budget.semantic_ticks = max(
                 0, recovery_budget.semantic_ticks - 1
             )
             proto._n["semantic_ticks"] = recovery_budget.semantic_ticks
             dlog.marker(
-                "walk_chunk",
+                "manip_chunk" if active_walk_is_manip else "walk_chunk",
                 text=cmd,
                 ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
             )
@@ -4304,6 +4627,7 @@ def run_episode(  # noqa: C901
             continue
         if resuming_walk:
             active_walk_cmd = None
+            active_walk_is_manip = False
             active_walk_turn = None
             active_walk_cmd_before_qual = None
             active_walk_trace = None
@@ -4802,6 +5126,10 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
         "latency_idle_wait_ticks": int(n.get("latency_idle_wait_ticks", 0)),
         "walk_chunks_emitted": int(n.get("walk_chunks_emitted", 0)),
         "walk_preempted": int(n.get("walk_preempted", 0)),
+        "manip_chunks_emitted": int(n.get("manip_chunks_emitted", 0)),
+        "manip_preempted": int(n.get("manip_preempted", 0)),
+        "assistant_poll_skips": int(n.get("assistant_poll_skips", 0)),
+        "assistant_self_aborts": int(n.get("assistant_self_aborts", 0)),
         **(
             {
                 "role_mode": str(getattr(proto, "_role_mode", "wearable_assistant")),
@@ -4819,6 +5147,7 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
                 "latency_deliveries": list(proto._sim_clock.deliveries),
                 "latency_barge_ins": list(proto._sim_clock.barge_ins),
                 "latency_talk_overs": list(proto._sim_clock.talk_overs),
+                "latency_self_aborts": list(proto._sim_clock.self_aborts),
             }
             if getattr(proto, "_sim_clock", None) is not None
             and proto._sim_clock.enabled
@@ -4905,6 +5234,7 @@ def _open_or_switch(env: Any, scene: str, args: argparse.Namespace) -> tuple[Any
             render_obs=True,
             active_gpu=int(args.active_gpu),
             action_chunk_s=float(getattr(args, "action_chunk_s", 0.0) or 0.0),
+            manip_chunk_s=float(getattr(args, "manip_chunk_s", 0.0) or 0.0),
             render_fps=float(getattr(args, "render_fps", 12.0) or 12.0),
             render_tpv=render_tpv,
             include_tpv=(render_tpv if include_tpv is None else bool(include_tpv)),
@@ -5040,8 +5370,11 @@ def _run_embodied_assistant_episode(
         else []
     )
     _saved_chunk_s = getattr(env, "action_chunk_s", None)
+    _saved_manip_chunk_s = getattr(env, "manip_chunk_s", None)
     if _saved_chunk_s is not None:
         env.action_chunk_s = 0.0
+    if _saved_manip_chunk_s is not None:
+        env.manip_chunk_s = 0.0
     try:
         for pc in cmds:
             obs = env.step(pc)
@@ -5057,6 +5390,8 @@ def _run_embodied_assistant_episode(
     finally:
         if _saved_chunk_s is not None:
             env.action_chunk_s = _saved_chunk_s
+        if _saved_manip_chunk_s is not None:
+            env.manip_chunk_s = _saved_manip_chunk_s
 
     score_baseline_captured = interaction is None
     if interaction is not None:
@@ -5071,6 +5406,8 @@ def _run_embodied_assistant_episode(
         proto.max_ticks
         + (proto.max_ticks * 2 if sim_clock.enabled else 0)
         + (proto.max_ticks * 12 if sim_clock.config.action_chunk_s > 0.0 else 0)
+        + (proto.max_ticks * 12 if sim_clock.config.manip_chunk_s > 0.0 else 0)
+        + (proto.max_ticks * 4 if sim_clock.config.assistant_poll_interval_s > 0.0 else 0)
     )
     semantic_ticks = 0
     fresh_frames = True

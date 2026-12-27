@@ -84,6 +84,10 @@ class LatencyConfig:
     human_reaction_min_s: float = 0.0
     human_reaction_max_s: float = 5.0
     action_chunk_s: float = 0.0
+    manip_chunk_s: float = 0.0
+    assistant_poll_interval_s: float = 0.0
+    assistant_self_abort: bool = False
+    assistant_abort_min_frames: int = 1
     role_mode: str = "wearable_assistant"
     supervisor_view: str = "tpv"
     reply_window_s: tuple[float, float] = DEFAULT_REPLY_WINDOW_S
@@ -116,6 +120,8 @@ class LatencyConfig:
             "min_action_duration_s",
             "max_sim_time_s",
             "action_chunk_s",
+            "manip_chunk_s",
+            "assistant_poll_interval_s",
             "streaming_chunk_s",
             "human_reaction_s",
             "human_reaction_scale",
@@ -149,6 +155,12 @@ class LatencyConfig:
             raise ValueError("max_sim_time_s must be >= 0")
         if self.action_chunk_s < 0.0:
             raise ValueError("action_chunk_s must be >= 0")
+        if self.manip_chunk_s < 0.0:
+            raise ValueError("manip_chunk_s must be >= 0")
+        if self.assistant_poll_interval_s < 0.0:
+            raise ValueError("assistant_poll_interval_s must be >= 0")
+        if int(self.assistant_abort_min_frames) < 1:
+            raise ValueError("assistant_abort_min_frames must be >= 1")
         if self.streaming_chunk_s <= 0.0:
             raise ValueError("streaming_chunk_s must be > 0")
         if int(self.streaming_words_per_step) < 1:
@@ -220,6 +232,14 @@ class LatencyConfig:
                 else 5.0
             ),
             action_chunk_s=float(getattr(args, "action_chunk_s", 0.0) or 0.0),
+            manip_chunk_s=float(getattr(args, "manip_chunk_s", 0.0) or 0.0),
+            assistant_poll_interval_s=float(
+                getattr(args, "assistant_poll_interval_s", 0.0) or 0.0
+            ),
+            assistant_self_abort=bool(getattr(args, "assistant_self_abort", False)),
+            assistant_abort_min_frames=int(
+                getattr(args, "assistant_abort_min_frames", 1) or 1
+            ),
             role_mode=str(
                 getattr(args, "role_mode", "wearable_assistant") or "wearable_assistant"
             )
@@ -251,6 +271,7 @@ class InFlightResponse:
     actions_elapsed_while_inflight: int = 0
     commands_while_inflight: list[str] = field(default_factory=list)
     streaming_chunks_delivered: int = 0
+    last_abort_check_tick: int = -1
 
     @property
     def total_delay_s(self) -> float:
@@ -292,12 +313,16 @@ class SimulationClock:
         self.human_reaction_count: int = 0
         self.total_actions: int = 0
         self.total_walk_chunks: int = 0
+        self.total_manip_chunks: int = 0
         self.in_flight: InFlightResponse | None = None
         self.deliveries: list[dict[str, Any]] = []
         self.barge_ins: list[dict[str, Any]] = []
+        self.self_aborts: list[dict[str, Any]] = []
         self.talk_overs: list[dict[str, Any]] = []
         self.total_talk_over_s: float = 0.0
         self.streaming_early_reactions: int = 0
+        self.last_assistant_poll_s: float = -1e9
+        self.assistant_poll_skips: int = 0
         self._last_action_duration_s: float = 0.0
 
     @property
@@ -460,14 +485,22 @@ class SimulationClock:
         return item, record
 
     def advance_for_action(
-        self, frame_count: int, command: str = "", *, is_chunk: bool = False
+        self,
+        frame_count: int,
+        command: str = "",
+        *,
+        is_chunk: bool = False,
+        chunk_kind: str = "walk",
     ) -> float:
         """Advance simulation clock by an executed human action's physical duration."""
         dt = self.action_duration_s(frame_count, is_chunk=is_chunk)
         self.sim_time_s += dt
         self.total_action_time_s += dt
         if is_chunk:
-            self.total_walk_chunks += 1
+            if chunk_kind == "manip":
+                self.total_manip_chunks += 1
+            else:
+                self.total_walk_chunks += 1
         else:
             self.total_actions += 1
         self._last_action_duration_s = dt
@@ -555,6 +588,95 @@ class SimulationClock:
                 piecewise_latency_score(item.onset_latency_s, window[0], window[1]), 2
             )
         self.barge_ins.append(record)
+        return {**record, "truncated_audio": truncated_audio}
+
+    def is_assistant_poll_due(self) -> bool:
+        """Return True if the steady-clock assistant poll interval has elapsed."""
+        interval = self.config.assistant_poll_interval_s
+        if not self.enabled or interval <= 0.0 or self.last_assistant_poll_s < 0.0:
+            return True
+        return self.sim_time_s + 1e-9 >= self.last_assistant_poll_s + interval
+
+    def next_assistant_poll_s(self) -> float:
+        """Return the next steady-clock timestamp at which the assistant should be polled."""
+        interval = self.config.assistant_poll_interval_s
+        if not self.enabled or interval <= 0.0 or self.last_assistant_poll_s < 0.0:
+            return self.sim_time_s
+        return max(self.sim_time_s, self.last_assistant_poll_s + interval)
+
+    def note_assistant_polled(self) -> None:
+        """Record that the assistant was invoked at the current simulation timestamp."""
+        self.last_assistant_poll_s = self.sim_time_s
+
+    def advance_to_next_assistant_poll(self) -> float:
+        """Advance simulation clock to the next steady-clock poll when idle."""
+        target_s = self.next_assistant_poll_s()
+        wait_s = max(0.0, target_s - self.sim_time_s)
+        if wait_s > 0.0:
+            self.sim_time_s = target_s
+            self.total_idle_wait_s += wait_s
+        return wait_s
+
+    def abort_in_flight(
+        self,
+        tick: int,
+        *,
+        reason: str = "assistant_self_abort",
+        superseded_by_say: str = "",
+    ) -> dict[str, Any] | None:
+        """Abort an in-flight assistant turn mid-way when newer frames nullify its claims."""
+        if self.in_flight is None or self.is_delivery_ready():
+            return None
+        item = self.in_flight
+        frac = item.played_fraction(self.sim_time_s)
+        if frac >= 1.0:
+            return None
+        self.in_flight = None
+        if item.audio_utterance is not None and hasattr(
+            item.audio_utterance, "delivered_text"
+        ):
+            full_text = str(item.audio_utterance.delivered_text() or "").strip()
+        else:
+            full_text = str(item.a_out.get("say") or "").strip()
+        truncated_audio = None
+        if item.audio_utterance is not None and hasattr(
+            item.audio_utterance, "slice_by_fraction"
+        ):
+            truncated_audio = item.audio_utterance.slice_by_fraction(frac)
+            played_prefix = (
+                truncated_audio.delivered_text()
+                if hasattr(truncated_audio, "delivered_text")
+                else truncated_audio.text
+            )
+        else:
+            words = full_text.split()
+            if frac <= 0.0 or not words:
+                played_prefix = ""
+            else:
+                keep = max(1, int(len(words) * frac))
+                played_prefix = " ".join(words[:keep])
+        played_words = played_prefix.split()
+        all_words = full_text.split()
+        remainder = (
+            " ".join(all_words[len(played_words) :]) if played_words else full_text
+        )
+        phase = "thinking" if frac <= 0.0 else "speaking"
+        record = {
+            "dispatched_at_tick": item.dispatched_at_tick,
+            "aborted_at_tick": int(tick),
+            "dispatched_at_s": round(item.dispatched_at_s, 3),
+            "aborted_at_s": round(self.sim_time_s, 3),
+            "speech_duration_s": round(item.speech_duration_s, 4),
+            "phase": phase,
+            "reason": reason,
+            "played_fraction": round(frac, 4),
+            "played_prefix": played_prefix,
+            "dropped_remainder": remainder,
+            "full_text": full_text,
+            "superseded_by_say": str(superseded_by_say or ""),
+            "actions_elapsed_while_inflight": item.actions_elapsed_while_inflight,
+        }
+        self.self_aborts.append(record)
         return {**record, "truncated_audio": truncated_audio}
 
     def advance_for_idle_wait(self) -> float:
@@ -731,7 +853,32 @@ class SimulationClock:
             "total_idle_wait_s": round(self.total_idle_wait_s, 3),
             "total_actions_timed": self.total_actions,
             "total_walk_chunks": self.total_walk_chunks,
+            "total_manip_chunks": self.total_manip_chunks,
             "action_chunk_s": self.config.action_chunk_s,
+            **(
+                {"manip_chunk_s": self.config.manip_chunk_s}
+                if self.config.manip_chunk_s > 0.0 or self.total_manip_chunks > 0
+                else {}
+            ),
+            **(
+                {
+                    "assistant_poll_interval_s": self.config.assistant_poll_interval_s,
+                    "assistant_poll_skips": self.assistant_poll_skips,
+                }
+                if self.config.assistant_poll_interval_s > 0.0
+                or self.assistant_poll_skips > 0
+                else {}
+            ),
+            **(
+                {
+                    "assistant_self_abort_enabled": bool(
+                        self.config.assistant_self_abort
+                    ),
+                    "self_abort_count": len(self.self_aborts),
+                }
+                if self.config.assistant_self_abort or self.self_aborts
+                else {}
+            ),
             "deliveries_count": n,
             "spoken_deliveries_count": n_spoken,
             "mean_inference_latency_s": (

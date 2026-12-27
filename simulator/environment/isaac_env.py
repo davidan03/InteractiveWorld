@@ -67,6 +67,10 @@ class _ActiveWalkCursor:
     held_key: str | None = None
     preflight_goal_indices: list | tuple = ()
     goal_index: int = 0
+    is_manipulation: bool = False
+    chunk_frames_override: int = 0
+    pre_manip_snap: dict | None = None
+    post_manip_snap: dict | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -277,6 +281,7 @@ class IsaacEnv:
         goal_override: list | None = None,
         strict_acceptance: bool = False,
         action_chunk_s: float = 0.0,
+        manip_chunk_s: float = 0.0,
         render_fps: float = 12.0,
         render_tpv: bool = False,
         include_tpv: bool | None = None,
@@ -289,6 +294,7 @@ class IsaacEnv:
             active_gpu
         )  # sim-server pool pins each server to its own GPU (RL topology)
         self.action_chunk_s = max(0.0, float(action_chunk_s))
+        self.manip_chunk_s = max(0.0, float(manip_chunk_s))
         self.render_fps = max(1e-3, float(render_fps))
         self.render_tpv = bool(render_tpv)
         self._include_tpv = bool(self.render_tpv if include_tpv is None else include_tpv)
@@ -1392,6 +1398,11 @@ class IsaacEnv:
                 if self.action_chunk_s > 0.0 and not phase_requests
                 else 0
             )
+            manip_chunk_frames = (
+                max(1, int(round(self.manip_chunk_s * self.render_fps)))
+                if self.manip_chunk_s > 0.0 and not phase_requests
+                else 0
+            )
             for goal_index, goal in enumerate(goals):
                 followup_goal = command_grammar.navigation_action_followup(
                     goals,
@@ -1585,6 +1596,77 @@ class IsaacEnv:
                         }
                         continue
                     continue
+                if (
+                    manip_chunk_frames > 0
+                    and goal.prim is not command_grammar.Primitive.NAVIGATE_TO
+                ):
+                    from goal_schema import PrimitiveError as _PE
+
+                    manip_frame_start = len(self.env.motion.frames)
+                    pre_manip_snap = self._capture_manip_snapshot(manip_frame_start)
+                    state_before = self.env._capture_goal_state(goal)
+                    if preflight_goal_index is None:
+                        self._drive_goal(goal, followup_goal=followup_goal)
+                    else:
+                        self._drive_goal(
+                            goal,
+                            followup_goal=followup_goal,
+                            preflight_goal_index=preflight_goal_index,
+                        )
+                    manip_frames = list(self.env.motion.frames[manip_frame_start:])
+                    last_rep = self.env.reports[-1] if self.env.reports else None
+                    rep_ok = bool(
+                        last_rep is not None
+                        and getattr(last_rep, "reason", None) is _PE.OK
+                    )
+                    if rep_ok and len(manip_frames) > manip_chunk_frames:
+                        post_manip_snap = self._capture_manip_snapshot(
+                            manip_frame_start
+                        )
+                        self._restore_manip_snapshot(
+                            pre_manip_snap, restore_frames=True, keep_body_pose=False
+                        )
+                        st_pre = self.env.st
+                        gait_start = float(getattr(st_pre, "gait_cum_dist", 0.0) or 0.0)
+                        st_end = post_manip_snap["state"]
+                        final_crouch = (
+                            getattr(st_end, "crouch_owner", None),
+                            float(getattr(st_end, "crouch_fraction", 0.0) or 0.0),
+                            getattr(st_end, "crouch_root_z", None),
+                        )
+                        self._active_walk = _ActiveWalkCursor(
+                            command_str=command_str,
+                            goal=goal,
+                            goals=list(goals),
+                            commands=tuple(commands),
+                            remaining_goals=list(goals[goal_index + 1 :]),
+                            trace_event=trace_event,
+                            relations_before=relations_before,
+                            held_before=held_before,
+                            walk_start_xy=where0,
+                            frame_start_all=manip_frame_start,
+                            frames=manip_frames,
+                            gait_dists=[gait_start] * len(manip_frames),
+                            final_crouch=final_crouch,
+                            preserve_crouch=False,
+                            final_gait_cum_dist=float(
+                                getattr(st_end, "gait_cum_dist", gait_start)
+                                or gait_start
+                            ),
+                            reason=_PE.OK,
+                            detail=str(getattr(last_rep, "detail", "") or ""),
+                            state_before=state_before,
+                            next_command=next_command,
+                            held_key=held_key,
+                            preflight_goal_indices=preflight_goal_indices,
+                            goal_index=goal_index,
+                            is_manipulation=True,
+                            chunk_frames_override=manip_chunk_frames,
+                            pre_manip_snap=pre_manip_snap,
+                            post_manip_snap=post_manip_snap,
+                        )
+                        return self._emit_walk_chunk(command_grammar)
+                    continue
                 if preflight_goal_index is None:
                     self._drive_goal(goal, followup_goal=followup_goal)
                 else:
@@ -1683,11 +1765,116 @@ class IsaacEnv:
         if hasattr(self.scene_obj, "note_body_state"):
             self.scene_obj.note_body_state(st)
 
+    def _capture_manip_snapshot(self, frame_start: int) -> dict:
+        env, scene = self.env, self.scene_obj
+        dynamic = {}
+        for name in ("_space_assign", "_into_placed"):
+            dynamic[name] = (
+                (True, copy.deepcopy(getattr(scene, name)))
+                if hasattr(scene, name)
+                else (False, None)
+            )
+        entity_groundings = {
+            k: (copy.deepcopy(ent.xy), copy.deepcopy(ent.z))
+            for k, ent in (getattr(scene, "entities", None) or {}).items()
+        }
+        controllers = self.ctx.get("controllers") or {}
+        controller_states = {}
+        for k, ctrl in controllers.items():
+            for attr in ("fraction", "open_fraction", "angle", "position"):
+                if hasattr(ctrl, attr):
+                    controller_states[k] = (attr, copy.deepcopy(getattr(ctrl, attr)))
+                    break
+        return {
+            "frame_start": int(frame_start),
+            "state": copy.deepcopy(env.st),
+            "poses": _reset.snapshot_graspable_poses(scene),
+            "held": copy.deepcopy(scene.held),
+            "on": copy.deepcopy(scene.on),
+            "inside": copy.deepcopy(scene.inside),
+            "open_objs": copy.deepcopy(getattr(scene, "open_objs", set())),
+            "dynamic": dynamic,
+            "entity_groundings": entity_groundings,
+            "controller_states": controller_states,
+            "reports": copy.deepcopy(env.reports),
+            "report_detail": copy.deepcopy(getattr(env, "report_detail", {})),
+            "report_frame_span": copy.deepcopy(getattr(env, "report_frame_span", {})),
+            "report_state": copy.deepcopy(getattr(env, "report_state", {})),
+            "step_out": copy.deepcopy(getattr(self, "_step_out", [])),
+            "world_epoch": int(self._world_epoch),
+        }
+
+    def _restore_manip_snapshot(
+        self, snap: Mapping[str, object], *, restore_frames: bool, keep_body_pose: bool
+    ) -> None:
+        env, scene = self.env, self.scene_obj
+        saved_body = None
+        if keep_body_pose and env.st is not None:
+            saved_body = (
+                env.st.root_xy,
+                env.st.root_yaw,
+                getattr(env.st, "walk_end_yaw", None),
+                env.st.last_pose156.copy()
+                if getattr(env.st, "last_pose156", None) is not None
+                else None,
+                getattr(env.st, "last_seg", None),
+                getattr(env.st, "gait_cum_dist", 0.0),
+            )
+        if restore_frames:
+            del env.motion.frames[int(snap["frame_start"]) :]
+        env.st = copy.deepcopy(snap["state"])
+        if saved_body is not None and env.st is not None:
+            (
+                env.st.root_xy,
+                env.st.root_yaw,
+                env.st.walk_end_yaw,
+                env.st.last_pose156,
+                env.st.last_seg,
+                env.st.gait_cum_dist,
+            ) = saved_body
+        _reset.restore_graspable_poses(scene, snap["poses"])
+        scene.held = copy.deepcopy(snap["held"])
+        scene.on = copy.deepcopy(snap["on"])
+        scene.inside = copy.deepcopy(snap["inside"])
+        scene.open_objs = copy.deepcopy(snap["open_objs"])
+        for name, raw in snap["dynamic"].items():
+            existed, value = raw
+            if existed:
+                setattr(scene, name, copy.deepcopy(value))
+            elif hasattr(scene, name):
+                delattr(scene, name)
+        for k, (xy, z) in (snap.get("entity_groundings") or {}).items():
+            ent = (getattr(scene, "entities", None) or {}).get(k)
+            if ent is not None:
+                ent.xy = copy.deepcopy(xy)
+                ent.z = copy.deepcopy(z)
+        controllers = self.ctx.get("controllers") or {}
+        for k, (attr, val) in (snap.get("controller_states") or {}).items():
+            ctrl = controllers.get(k)
+            if ctrl is not None and hasattr(ctrl, attr):
+                try:
+                    setattr(ctrl, attr, copy.deepcopy(val))
+                except Exception:  # noqa: BLE001
+                    pass
+        env.reports = copy.deepcopy(snap["reports"])
+        env.report_detail = copy.deepcopy(snap["report_detail"])
+        env.report_frame_span = copy.deepcopy(snap["report_frame_span"])
+        env.report_state = copy.deepcopy(snap["report_state"])
+        self._step_out = copy.deepcopy(snap["step_out"])
+        self._world_epoch = int(snap["world_epoch"]) + (0 if restore_frames else 1)
+        if hasattr(scene, "note_body_state") and env.st is not None:
+            scene.note_body_state(env.st)
+        self._fk_clear()
+
     def _emit_walk_chunk(self, command_grammar) -> dict:
         cursor = self._active_walk
         if cursor is None:
             raise RuntimeError("_emit_walk_chunk called with no active walk")
-        chunk_frames = max(1, int(round(self.action_chunk_s * self.render_fps)))
+        chunk_frames = (
+            int(cursor.chunk_frames_override)
+            if cursor.chunk_frames_override > 0
+            else max(1, int(round(self.action_chunk_s * self.render_fps)))
+        )
         lo = cursor.cursor
         hi = min(len(cursor.frames), lo + chunk_frames)
         chunk = cursor.frames[lo:hi]
@@ -1696,7 +1883,8 @@ class IsaacEnv:
 
         self.env.motion.frames.extend(chunk)
         self._sync_walk_chunk_state(cursor, chunk[-1], hi, final=final)
-        self._sync_openable_command_state(int(self._seg_start))
+        if not cursor.is_manipulation:
+            self._sync_openable_command_state(int(self._seg_start))
 
         if not final:
             self._note_motion_frames()
@@ -1711,26 +1899,33 @@ class IsaacEnv:
             obs["outcomes"] = []
             obs["walk_no_motion"] = None
             obs["walk_in_progress"] = True
+            obs["manip_in_progress"] = bool(cursor.is_manipulation)
             obs["walk_progress"] = {
                 "command": cursor.command_str,
+                "kind": "manip" if cursor.is_manipulation else "walk",
                 "emitted_frames": hi,
                 "total_frames": len(cursor.frames),
                 "remaining_frames": len(cursor.frames) - hi,
             }
             return obs
 
-        # Final chunk: finalize the walk goal and execute any remaining goals.
+        # Final chunk: finalize the walk or manipulation goal and execute any remaining goals.
         self._active_walk = None
-        self.env._record(cursor.goal, cursor.reason, cursor.detail)
-        self._note_outcome(cursor.goal, cursor.reason, cursor.detail)
-        self.env.report_frame_span[id(cursor.goal)] = (
-            cursor.frame_start_all,
-            len(self.env.motion.frames),
-        )
-        self.env.report_state[id(cursor.goal)] = {
-            "before": cursor.state_before,
-            "after": self.env._capture_goal_state(cursor.goal),
-        }
+        if cursor.is_manipulation and cursor.post_manip_snap is not None:
+            self._restore_manip_snapshot(
+                cursor.post_manip_snap, restore_frames=False, keep_body_pose=False
+            )
+        else:
+            self.env._record(cursor.goal, cursor.reason, cursor.detail)
+            self._note_outcome(cursor.goal, cursor.reason, cursor.detail)
+            self.env.report_frame_span[id(cursor.goal)] = (
+                cursor.frame_start_all,
+                len(self.env.motion.frames),
+            )
+            self.env.report_state[id(cursor.goal)] = {
+                "before": cursor.state_before,
+                "after": self.env._capture_goal_state(cursor.goal),
+            }
         for offset, rem_goal in enumerate(cursor.remaining_goals):
             g_idx = cursor.goal_index + 1 + offset
             followup_goal = command_grammar.navigation_action_followup(
@@ -1784,6 +1979,7 @@ class IsaacEnv:
         obs["outcomes"] = outcomes
         obs["walk_no_motion"] = walk_no_motion
         obs["walk_in_progress"] = False
+        obs["manip_in_progress"] = False
         return obs
 
     def resume_walk(self) -> dict:
@@ -1808,13 +2004,17 @@ class IsaacEnv:
             return self._emit_walk_chunk(command_grammar)
 
     def cancel_walk(self) -> None:
-        """Preempt an in-progress chunked walk at the last emitted frame."""
+        """Preempt an in-progress chunked walk or manipulation at the last emitted frame."""
         cursor = self._active_walk
         if cursor is None:
             return
         from goal_schema import PrimitiveError
 
         self._active_walk = None
+        if cursor.is_manipulation and cursor.pre_manip_snap is not None:
+            self._restore_manip_snapshot(
+                cursor.pre_manip_snap, restore_frames=False, keep_body_pose=True
+            )
         if self.env is not None:
             self.env._record(cursor.goal, PrimitiveError.OK, "preempted")
             self.env.report_frame_span[id(cursor.goal)] = (

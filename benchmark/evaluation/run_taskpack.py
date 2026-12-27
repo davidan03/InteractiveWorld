@@ -2404,6 +2404,30 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="optional fixed-duration walk chunk size in seconds for mid-walk preemption (0 disables)",
     )
     parser.add_argument(
+        "--manip-chunk-s",
+        type=float,
+        default=0.0,
+        help="optional fixed-duration manipulation chunk size in seconds for mid-manipulation preemption (0 disables)",
+    )
+    parser.add_argument(
+        "--assistant-poll-interval-s",
+        type=float,
+        default=0.0,
+        help="optional steady-clock interval in sim-seconds between assistant invocations (0 = tick-driven)",
+    )
+    parser.add_argument(
+        "--assistant-self-abort",
+        action="store_true",
+        default=False,
+        help="allow assistant to abort or supersede an in-flight turn when newer frames nullify its claims",
+    )
+    parser.add_argument(
+        "--assistant-abort-min-frames",
+        type=int,
+        default=1,
+        help="minimum fresh frame intervals required before re-checking an in-flight assistant turn for self-abort",
+    )
+    parser.add_argument(
         "--human-persona",
         default="",
         help="optional 5-axis IVG-style persona preset for the simulated Human (e.g. classic_novice, speed_demon)",

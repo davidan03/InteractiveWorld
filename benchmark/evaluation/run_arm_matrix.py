@@ -94,6 +94,7 @@ def _materialize_task_batch(
 
 def _sync_env_arm_knobs(env: Any, args: argparse.Namespace) -> None:
     env.action_chunk_s = max(0.0, float(getattr(args, "action_chunk_s", 0.0) or 0.0))
+    env.manip_chunk_s = max(0.0, float(getattr(args, "manip_chunk_s", 0.0) or 0.0))
     env.render_fps = max(1e-3, float(getattr(args, "render_fps", 12.0) or 12.0))
     env.render_tpv = _arm_needs_tpv(args)
     env.n_seg_frames = max(1, int(getattr(args, "per_interval", 1) or 1))
