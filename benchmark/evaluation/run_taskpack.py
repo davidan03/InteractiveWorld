@@ -482,6 +482,11 @@ class TaskPackControlAssistant(AssistantBackend):
 
 
 def _human_policy(args: argparse.Namespace) -> str:
+    if (
+        bool(getattr(args, "interactive_human", False))
+        or str(getattr(args, "human_provider", "")).strip().lower() == "interactive"
+    ):
+        return "model"
     if args.human_policy != "auto":
         return str(args.human_policy)
     return "scripted" if args.assistant == "oracle-verbal" else "model"
@@ -2086,6 +2091,10 @@ def _configure_provider_args(
 ) -> None:
     raw_assistant_provider = str(args.assistant_provider).strip().lower()
     raw_human_provider = str(args.human_provider).strip().lower()
+    if bool(getattr(args, "interactive_human", False)):
+        raw_human_provider = "interactive"
+        args.human_provider = "interactive"
+    is_interactive_human = raw_human_provider == "interactive"
     if (
         raw_assistant_provider == "openai-compatible"
         and not str(args.assistant_base_url).strip()
@@ -2104,13 +2113,21 @@ def _configure_provider_args(
         )
     try:
         args.assistant_provider = normalize_provider(args.assistant_provider)
-        args.human_provider = normalize_provider(args.human_provider)
         args.assistant_base_url = _provider_base_url(
             args.assistant_provider, "assistant", args.assistant_base_url
         )
-        args.human_base_url = _provider_base_url(
-            args.human_provider, "human", args.human_base_url
-        )
+        if is_interactive_human:
+            args.human_provider = "interactive"
+            args.human_base_url = f"http://{getattr(args, 'interactive_human_host', '127.0.0.1')}:{int(getattr(args, 'interactive_human_port', 8765))}"
+            args.human_model = "real-human/interactive"
+            args.human_api_key_env = ""
+            if str(getattr(args, "human_policy_mode", "strict") or "strict") == "strict":
+                args.human_policy_mode = "natural"
+        else:
+            args.human_provider = normalize_provider(args.human_provider)
+            args.human_base_url = _provider_base_url(
+                args.human_provider, "human", args.human_base_url
+            )
         if args.assistant == "model":
             args.assistant_api_key_env = resolve_api_key_env(
                 args.assistant_provider,
@@ -2118,7 +2135,7 @@ def _configure_provider_args(
                 args.assistant_api_key_env,
                 base_url=args.assistant_base_url,
             )
-        if _human_policy(args) == "model":
+        if _human_policy(args) == "model" and not is_interactive_human:
             args.human_api_key_env = resolve_api_key_env(
                 args.human_provider,
                 "human",
@@ -2229,12 +2246,41 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--assistant-frame-cap", type=int, default=32)
     parser.add_argument(
         "--human-provider",
-        choices=("http-json", "openai-compatible", "openai", "openai-realtime", "anthropic", "gemini"),
+        choices=("http-json", "openai-compatible", "openai", "openai-realtime", "anthropic", "gemini", "interactive"),
         default=os.environ.get("INTERACTIVEWORLD_HUMAN_PROVIDER", "http-json"),
         help=(
             "Human API: generic http-json, OpenAI-compatible "
-            "(OpenAI/vLLM/Ollama), Anthropic Messages, or Gemini REST"
+            "(OpenAI/vLLM/Ollama), Anthropic Messages, Gemini REST, or interactive real human"
         ),
+    )
+    parser.add_argument(
+        "--interactive-human",
+        action="store_true",
+        default=False,
+        help="enable playable real-human mode (shorthand for --human-provider interactive)",
+    )
+    parser.add_argument(
+        "--interactive-human-host",
+        default="127.0.0.1",
+        help="bind host for the playable real-human Web UI server (default: 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--interactive-human-port",
+        type=int,
+        default=8765,
+        help="bind port for the playable real-human Web UI server (0 for ephemeral, default: 8765)",
+    )
+    parser.add_argument(
+        "--interactive-human-mode",
+        choices=("web", "cli"),
+        default="web",
+        help="real-human interaction surface: browser 'web' UI or terminal 'cli' stdin",
+    )
+    parser.add_argument(
+        "--interactive-human-timeout-s",
+        type=float,
+        default=300.0,
+        help="per-turn timeout in seconds waiting for real-human input (default: 300)",
     )
     parser.add_argument(
         "--human-base-url",
@@ -3146,14 +3192,26 @@ def main(argv: list[str] | None = None) -> int:
     rc = 0
     try:
         if _human_policy(args) == "model":
-            human_gateway = make_human_gateway(
-                args.human_provider,
-                model=args.human_model,
-                base_url=args.human_base_url,
-                api_key_env=args.human_api_key_env,
-                timeout_s=float(args.human_timeout_s),
-                max_new_tokens=int(args.human_tokens),
-            ).start()
+            if str(args.human_provider).strip().lower() == "interactive":
+                from simulator.interaction.interactive_human import (
+                    InteractiveHumanGateway,
+                )
+
+                human_gateway = InteractiveHumanGateway(
+                    host=str(getattr(args, "interactive_human_host", "127.0.0.1")),
+                    port=int(getattr(args, "interactive_human_port", 8765)),
+                    mode=str(getattr(args, "interactive_human_mode", "web")),
+                    timeout_s=float(getattr(args, "interactive_human_timeout_s", 300.0)),
+                ).start()
+            else:
+                human_gateway = make_human_gateway(
+                    args.human_provider,
+                    model=args.human_model,
+                    base_url=args.human_base_url,
+                    api_key_env=args.human_api_key_env,
+                    timeout_s=float(args.human_timeout_s),
+                    max_new_tokens=int(args.human_tokens),
+                ).start()
             args.human_url = human_gateway.url
             print(
                 "[taskpack_eval] human probe -> "
@@ -3165,6 +3223,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.assistant == "model":
             print(f"[taskpack_eval] assistant probe -> {assistant.probe()[:60]!r}")
         proto = bel.build_protocol(args)
+        if str(getattr(args, "human_provider", "")).strip().lower() == "interactive":
+            proto._interactive_human_gateway = human_gateway
         args.human_url = args.human_base_url
         results = args.results or os.path.join(out_dir, "results.jsonl")
         for index, frozen in enumerate(frozen_tasks):

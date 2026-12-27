@@ -3583,6 +3583,18 @@ def run_episode(  # noqa: C901
                 if audio_utt is not None:
                     speech_dur_s = audio_utt.duration_s
                     proto._last_assistant_audio = audio_utt
+                    ih_gw_disp = getattr(proto, "_interactive_human_gateway", None)
+                    if ih_gw_disp is not None and hasattr(ih_gw_disp, "update_live_context"):
+                        from simulator.interaction.interactive_human import (
+                            wav_bytes_from_utterance,
+                        )
+
+                        ih_gw_disp.update_live_context(
+                            sim_time_s=sim_clock.sim_time_s if sim_clock.enabled else float(tick),
+                            task_id=task_id,
+                            assistant_wav_bytes=wav_bytes_from_utterance(audio_utt),
+                            assistant_text=str(a_out.get("say") or ""),
+                        )
                     turn_metadata = {
                         **turn_metadata,
                         "audio": audio_utt.summary_dict(),
@@ -3664,6 +3676,23 @@ def run_episode(  # noqa: C901
                     done=bool(a_out.get("done")),
                     goal_success=bool(assistant_state.get("goal_success")),
                 )
+            ih_gw = getattr(proto, "_interactive_human_gateway", None)
+            if ih_gw is not None and hasattr(ih_gw, "update_live_context"):
+                from simulator.interaction.interactive_human import (
+                    wav_bytes_from_utterance,
+                )
+
+                ih_gw.update_live_context(
+                    sim_time_s=sim_clock.sim_time_s if sim_clock.enabled else float(tick),
+                    task_id=task_id,
+                    assistant_wav_bytes=(
+                        wav_bytes_from_utterance(getattr(proto, "_last_assistant_audio", None))
+                        if a_out.get("say")
+                        else None
+                    ),
+                    assistant_text=str(a_out.get("say") or "") if a_out.get("say") else None,
+                )
+            if interaction is not None:
                 proto._assistant_turn_trace.append(
                     {
                         "tick": tick,
@@ -5162,6 +5191,12 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
         **(
             {"persona": proto._human_persona.to_json()}
             if getattr(proto, "_human_persona", None) is not None
+            else {}
+        ),
+        **(
+            {"interactive_human": proto._interactive_human_gateway.summary()}
+            if getattr(proto, "_interactive_human_gateway", None) is not None
+            and hasattr(proto._interactive_human_gateway, "summary")
             else {}
         ),
         "human_policy_mode": str(getattr(proto, "_human_policy_mode", "strict") or "strict"),

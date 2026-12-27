@@ -251,14 +251,28 @@ def run_matrix(
                 )
                 gw = gateways.get(gw_key)
                 if gw is None:
-                    gw = make_human_gateway(
-                        arm_args.human_provider,
-                        model=arm_args.human_model,
-                        base_url=arm_args.human_base_url,
-                        api_key_env=arm_args.human_api_key_env,
-                        timeout_s=float(arm_args.human_timeout_s),
-                        max_new_tokens=int(arm_args.human_tokens),
-                    ).start()
+                    if str(arm_args.human_provider).strip().lower() == "interactive":
+                        from simulator.interaction.interactive_human import (
+                            InteractiveHumanGateway,
+                        )
+
+                        gw = InteractiveHumanGateway(
+                            host=str(getattr(arm_args, "interactive_human_host", "127.0.0.1")),
+                            port=int(getattr(arm_args, "interactive_human_port", 8765)),
+                            mode=str(getattr(arm_args, "interactive_human_mode", "web")),
+                            timeout_s=float(
+                                getattr(arm_args, "interactive_human_timeout_s", 300.0)
+                            ),
+                        ).start()
+                    else:
+                        gw = make_human_gateway(
+                            arm_args.human_provider,
+                            model=arm_args.human_model,
+                            base_url=arm_args.human_base_url,
+                            api_key_env=arm_args.human_api_key_env,
+                            timeout_s=float(arm_args.human_timeout_s),
+                            max_new_tokens=int(arm_args.human_tokens),
+                        ).start()
                     gateways[gw_key] = gw
                 arm_args.human_url = gw.url
                 if gw_key not in probed_gateways:
@@ -286,6 +300,8 @@ def run_matrix(
                     )
                     probed_assistants.add(a_key)
             proto = bel.build_protocol(arm_args)
+            if str(getattr(arm_args, "human_provider", "")).strip().lower() == "interactive":
+                proto._interactive_human_gateway = gw
             arm_args.human_url = arm_args.human_base_url
             runtimes.append(
                 _ArmRuntime(
