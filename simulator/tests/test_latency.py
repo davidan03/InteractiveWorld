@@ -2443,6 +2443,187 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         )
         self.assertGreater(proto._sim_clock.summary().get("total_human_reaction_time_s", 0.0), 0.0)
 
+    def test_human_reaction_latency_fires_on_taskpack_interaction_turns(self) -> None:
+        class _MinimalTaskPackSession:
+            answer_key = ()
+
+            def __init__(self) -> None:
+                self._step = 0
+                self.watch_opening_mismatches = 0
+                self.spec = types.SimpleNamespace(family="WATCH")
+                self.counters = {
+                    "watch_opening_matches": 0,
+                    "watch_opening_mismatches": 0,
+                    "watch_default_matches": 0,
+                    "watch_default_mismatches": 0,
+                    "watch_motor_recovery_actions": 0,
+                    "watch_overrides": 0,
+                    "watch_interventions": 0,
+                    "watch_planned_speech_emitted": 0,
+                }
+                self._watch_pending_intervention = object()
+                self.opening = types.SimpleNamespace(
+                    continuous_watch=False,
+                    actions=(),
+                    frame_policy="all",
+                    prelude_say="",
+                    handoff_say="",
+                    utterances=(),
+                )
+                self.successful_commands: list[str] = []
+                self.assistant_receives_opening_history = True
+
+            def pin_opening_intervals(self) -> bool:
+                return False
+
+            def keep_opening_start_frame(self) -> bool:
+                return True
+
+            def keep_opening_frame(self, idx: int) -> bool:
+                del idx
+                return True
+
+            def opening_utterances_before(self, idx: int) -> tuple:
+                del idx
+                return ()
+
+            def assert_tick_budget(self, max_ticks: int) -> None:
+                del max_ticks
+                return None
+
+            def first_handoff_say(self) -> str:
+                return ""
+
+            def score_baseline_ready(self) -> bool:
+                return False
+
+            def assistant_observation(self, obs: dict, *, first: bool) -> dict:
+                del first
+                return obs
+
+            def assistant_state(self, obs: dict) -> dict:
+                del obs
+                return {"goal_success": False, "waiting_for_assistant": False}
+
+            def note_assistant_turn(self, **kwargs) -> None:
+                del kwargs
+
+            def note_opening_history(self, obs: dict) -> None:
+                del obs
+
+            def progress_line(self) -> str:
+                return ""
+
+            def prepare_human_turn(self, assistant_say: str, pending_commands) -> object:
+                del pending_commands
+                self._step += 1
+                return types.SimpleNamespace(
+                    source="assistant_new" if assistant_say else "watch_opening",
+                    preempt_queue=False,
+                    new_assistant_speech=assistant_say,
+                    receives_frames=False,
+                    expected_watch_command="",
+                    private_plan="[Walk] <desk> (1)",
+                    planned_speech="",
+                )
+
+            def human_observation(self, obs: dict, turn) -> dict:
+                del turn
+                return obs
+
+            def scripted_oracle_chunk(self):
+                return ("[Walk] <desk> (1)",), ""
+
+            def qualify_human_command(self, cmd: str):
+                return cmd, None
+
+            def note_step(self, *args, **kwargs) -> None:
+                del args, kwargs
+
+            def note_model_idle(self, turn, human_say: str) -> None:
+                del turn, human_say
+
+            def summary(self) -> dict:
+                return {}
+
+        env = self._ChunkingMockEnv({"[Walk] <desk> (1)": 12}, chunk_frames=12)
+        proto = _MockProto(max_ticks=3)
+        proto._interaction_human_policy = "scripted"
+        proto._pending_human_say = ""
+        proto._scripted_human_started = False
+        backend = _MockBackend(["$silent$", "$done$"])
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            human_reaction_mode="fixed",
+            human_reaction_s=0.4,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+            interaction=_MinimalTaskPackSession(),
+        )
+        summary = proto._sim_clock.summary()
+        self.assertGreater(summary.get("total_human_reaction_time_s", 0.0), 0.0)
+        self.assertAlmostEqual(summary.get("mean_human_reaction_s", 0.0), 0.4, places=3)
+
+    def test_word_by_word_streaming_after_human_question_does_not_skip_words(self) -> None:
+        heard_partials: list[str] = []
+
+        class _QuestionProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=8)
+                self.asked = False
+
+            def _human_command(self, obs, say, frames):
+                del frames
+                partial = str(obs.get("_interaction_barge_in_partial_say") or "")
+                if partial:
+                    heard_partials.append(partial)
+                    if "drawer" in partial.lower():
+                        self._last_human_say = ""
+                        return "[Open] <drawer> (1)"
+                    self._last_human_say = ""
+                    return ""
+                if not self.asked:
+                    self.asked = True
+                    self._last_human_say = "Where is the blue key?"
+                    return ""
+                self._last_human_say = ""
+                return ""
+
+        env = _MockEnv(frames_per_step=12)
+        proto = _QuestionProto()
+        backend = _MockBackend(
+            ["$silent$", "$interrupt$Check the top drawer on the left side.", "$done$"]
+        )
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.5,
+            speech_onset_pause=True,
+            streaming_speech=True,
+            streaming_word_by_word=True,
+            tts_mode="estimated",
+            tts_words_per_second=2.0,
+            tts_base_overhead_s=0.0,
+            human_tts=True,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertGreaterEqual(len(heard_partials), 3)
+        self.assertTrue(any("drawer" in p.lower() for p in heard_partials))
+        self.assertGreaterEqual(proto._sim_clock.streaming_early_reactions, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
