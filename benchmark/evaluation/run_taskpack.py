@@ -2414,6 +2414,57 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="optional directory to save synthesized 16 kHz WAV utterances",
     )
     parser.add_argument(
+        "--whisper-model",
+        default="base.en",
+        help="faster-whisper model name for --audio-tokenizer-mode=whisper (default: base.en)",
+    )
+    parser.add_argument(
+        "--kokoro-voice",
+        default="af_heart",
+        help="Kokoro TTS voice for assistant speech (default: af_heart)",
+    )
+    parser.add_argument(
+        "--kokoro-speed",
+        type=float,
+        default=1.0,
+        help="Kokoro TTS speed multiplier for assistant speech (default: 1.0)",
+    )
+    parser.add_argument(
+        "--tts-pronunciation-mode",
+        default="raw",
+        choices=("raw", "spell_acronyms"),
+        help="TTS text preprocessing mode; spell_acronyms hyphenates uppercase SKU codes (default: raw)",
+    )
+    parser.add_argument(
+        "--asr-initial-prompt",
+        default="",
+        help="optional non-privileged initial_prompt passed to Whisper ASR",
+    )
+    parser.add_argument(
+        "--asr-beam-size",
+        type=int,
+        default=5,
+        help="beam size for Whisper ASR decoding (default: 5)",
+    )
+    parser.add_argument(
+        "--asr-normalize-acronyms",
+        action="store_true",
+        default=False,
+        help="collapse hyphenated/spaced uppercase letter sequences (e.g. A-X-O -> AXO) after ASR",
+    )
+    parser.add_argument(
+        "--audio-boundary-mode",
+        default="hybrid",
+        choices=("hybrid", "audio_only"),
+        help="audio_only omits spoken transcript text when raw WAV audio is attached for omni assistants (default: hybrid)",
+    )
+    parser.add_argument(
+        "--assistant-native-audio-out",
+        action="store_true",
+        default=False,
+        help="request native audio output from audio-capable openai-compatible assistant endpoints",
+    )
+    parser.add_argument(
         "--frame-budget",
         type=int,
         default=24,

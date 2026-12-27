@@ -203,6 +203,14 @@ class InFlightResponse:
     def total_delay_s(self) -> float:
         return max(0.0, self.deliver_at_s - self.dispatched_at_s)
 
+    @property
+    def speech_onset_s(self) -> float:
+        return self.dispatched_at_s + self.inference_latency_s
+
+    @property
+    def onset_latency_s(self) -> float:
+        return max(0.0, self.inference_latency_s)
+
     def played_fraction(self, sim_time_s: float) -> float:
         """Fraction [0, 1] of TTS speech playback completed by ``sim_time_s``.
 
@@ -345,19 +353,27 @@ class SimulationClock:
         item = self.in_flight
         self.in_flight = None
         staleness_s = max(0.0, self.sim_time_s - item.dispatched_at_s)
+        onset_latency_s = (
+            item.onset_latency_s if item.speech_duration_s > 0.0 else staleness_s
+        )
         mode = str(item.a_out.get("mode") or "silence")
         window = (
             self.config.urgent_window_s
             if mode in {"error", "errordetection"}
             else self.config.reply_window_s
         )
-        timeliness = piecewise_latency_score(staleness_s, window[0], window[1])
+        timeliness = piecewise_latency_score(onset_latency_s, window[0], window[1])
+        completion_timeliness = piecewise_latency_score(
+            staleness_s, window[0], window[1]
+        )
         record = {
             "dispatched_at_tick": item.dispatched_at_tick,
             "delivered_at_tick": int(tick),
             "dispatched_at_s": round(item.dispatched_at_s, 3),
+            "speech_onset_s": round(item.speech_onset_s, 3),
             "delivered_at_s": round(self.sim_time_s, 3),
             "inference_latency_s": round(item.inference_latency_s, 3),
+            "onset_latency_s": round(onset_latency_s, 3),
             "speech_duration_s": round(item.speech_duration_s, 3),
             "staleness_s": round(staleness_s, 3),
             "actions_elapsed_while_inflight": item.actions_elapsed_while_inflight,
@@ -365,6 +381,7 @@ class SimulationClock:
             "mode": mode,
             "done": bool(item.a_out.get("done")),
             "timeliness_score": round(timeliness, 2),
+            "completion_timeliness_score": round(completion_timeliness, 2),
         }
         self.deliveries.append(record)
         return item, record
@@ -438,11 +455,19 @@ class SimulationClock:
             " ".join(all_words[len(played_words) :]) if played_words else full_text
         )
         phase = "thinking" if frac <= 0.0 else "speaking"
+        mode = str(item.a_out.get("mode") or "silence")
+        window = (
+            self.config.urgent_window_s
+            if mode in {"error", "errordetection"}
+            else self.config.reply_window_s
+        )
         record = {
             "dispatched_at_tick": item.dispatched_at_tick,
             "interrupted_at_tick": int(tick),
             "dispatched_at_s": round(item.dispatched_at_s, 3),
             "interrupted_at_s": round(self.sim_time_s, 3),
+            "speech_duration_s": round(item.speech_duration_s, 4),
+            "onset_latency_s": round(item.onset_latency_s, 3),
             "phase": phase,
             "reason": reason,
             "played_fraction": round(frac, 4),
@@ -452,6 +477,10 @@ class SimulationClock:
             "human_say": human_say,
             "actions_elapsed_while_inflight": item.actions_elapsed_while_inflight,
         }
+        if phase == "speaking":
+            record["timeliness_score"] = round(
+                piecewise_latency_score(item.onset_latency_s, window[0], window[1]), 2
+            )
         self.barge_ins.append(record)
         return {**record, "truncated_audio": truncated_audio}
 
@@ -542,8 +571,32 @@ class SimulationClock:
                 if n
                 else 0.0
             ),
+            "mean_onset_latency_s": (
+                round(
+                    sum(
+                        d.get("onset_latency_s", d["inference_latency_s"])
+                        for d in spoken
+                    )
+                    / n_spoken,
+                    3,
+                )
+                if n_spoken
+                else 0.0
+            ),
             "mean_timeliness_score": (
                 round(sum(d["timeliness_score"] for d in spoken) / n_spoken, 2)
+                if n_spoken
+                else 100.0
+            ),
+            "mean_completion_timeliness_score": (
+                round(
+                    sum(
+                        d.get("completion_timeliness_score", d["timeliness_score"])
+                        for d in spoken
+                    )
+                    / n_spoken,
+                    2,
+                )
                 if n_spoken
                 else 100.0
             ),

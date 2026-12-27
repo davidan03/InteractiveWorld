@@ -2217,6 +2217,83 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertTrue(step_indices)
         self.assertLess(events.index("capture_score_baseline"), step_indices[0])
 
+    def test_timeliness_scored_at_speech_onset_and_records_completion_metric(self) -> None:
+        clk = SimulationClock(
+            LatencyConfig(
+                mode="fixed",
+                fixed_delay_s=0.8,
+                urgent_window_s=(0.5, 2.0),
+                reply_window_s=(1.0, 5.0),
+            )
+        )
+        clk.schedule_response(
+            tick=0,
+            a_out={"mode": "error", "say": "Stop right there, pick up the green mug instead.", "done": False},
+            measured_gen_s=0.8,
+            speech_duration_s=5.0,
+        )
+        clk.advance_for_idle_wait()
+        popped = clk.pop_ready_response(tick=1)
+        self.assertIsNotNone(popped)
+        _, rec = popped
+        self.assertAlmostEqual(rec["onset_latency_s"], 0.8, places=3)
+        self.assertAlmostEqual(rec["staleness_s"], 5.8, places=3)
+        self.assertAlmostEqual(rec["timeliness_score"], 80.0, places=2)
+        self.assertEqual(rec["completion_timeliness_score"], 0.0)
+        summary = clk.summary()
+        self.assertAlmostEqual(summary["mean_onset_latency_s"], 0.8, places=3)
+        self.assertAlmostEqual(summary["mean_timeliness_score"], 80.0, places=2)
+        self.assertEqual(summary["mean_completion_timeliness_score"], 0.0)
+
+    def test_barge_in_played_ms_uses_original_duration_not_double_multiplied(self) -> None:
+        from simulator.interaction.audio import AudioConfig, AudioUtterance
+
+        barge_ms_received: list[int] = []
+
+        class _BargeAwareBackend(_MockBackend):
+            def notify_barge_in(self, played_ms: int) -> None:
+                barge_ms_received.append(played_ms)
+
+        class _InterruptingProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=4)
+                self.calls = 0
+
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                self.calls += 1
+                if self.calls == 1:
+                    self._last_human_say = ""
+                    return "[Walk] <desk> (1)"
+                self._last_human_say = "Hold on, I found it!"
+                return "[Wait]"
+
+        env = _MockEnv(frames_per_step=36)  # 3.0s at 12fps: infer=1.0s + 2.0s played of 4.0s speech -> frac=0.5
+        proto = _InterruptingProto()
+        backend = _BargeAwareBackend(
+            ["$interrupt$One two three four five six seven eight nine ten.", "$done$"]
+        )
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=1.0,
+            barge_in=True,
+            tts_mode="estimated",
+            tts_words_per_second=2.5,
+            tts_base_overhead_s=0.0,
+            human_tts=False,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertTrue(barge_ms_received)
+        # 10 words @ 2.5 wps = 4.0s; 3.0s elapsed -> 1.0s infer + 2.0s spoken -> 2000 ms (NOT 1000 ms)
+        self.assertEqual(barge_ms_received[0], 2000)
+
 
 if __name__ == "__main__":
     unittest.main()

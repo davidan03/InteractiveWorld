@@ -742,6 +742,9 @@ class HttpJsonAssistant(AssistantBackend):
                     for image in saved[position : position + image_count]
                 ]
                 position += image_count
+            audio_count = len(message.get("audio_wav_b64") or [])
+            if audio_count:
+                row["audio_clips_count"] = audio_count
             redacted_messages.append(row)
         capture.record_request(
             self.name,
@@ -1198,6 +1201,12 @@ def _request_for_provider(
             "model": model,
             "messages": messages,
         }
+        if request.get("native_audio_out"):
+            payload["modalities"] = ["text", "audio"]
+            payload["audio"] = {
+                "voice": str(request.get("native_audio_voice") or "alloy"),
+                "format": "wav",
+            }
         if not (official_api and _openai_omits_temperature(model)):
             payload["temperature"] = _temperature(request)
         if official_api and _openai_omits_temperature(model):
@@ -1265,6 +1274,7 @@ def _normalized_response(
         output.setdefault("provider", provider)
         output.setdefault("provider_attempts", 1)
         return output
+    native_audio_fields: dict[str, object] = {}
     if provider == "openai-compatible":
         choices = payload.get("choices")
         if not isinstance(choices, list) or not choices:
@@ -1276,6 +1286,28 @@ def _normalized_response(
         if not isinstance(message, Mapping):
             raise AssistantBackendError("OpenAI-compatible response has no message")
         text = _text_from_blocks(message.get("content"))
+        audio_obj = message.get("audio")
+        if isinstance(audio_obj, Mapping):
+            if not text.strip() and isinstance(audio_obj.get("transcript"), str):
+                text = audio_obj["transcript"]
+            raw_audio_b64 = audio_obj.get("data")
+            if isinstance(raw_audio_b64, str) and raw_audio_b64:
+                raw_bytes = base64.b64decode(raw_audio_b64)
+                pcm_bytes = raw_bytes
+                sr = 24000
+                if raw_bytes[:4] == b"RIFF":
+                    try:
+                        with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+                            sr = int(wf.getframerate() or 24000)
+                            pcm_bytes = wf.readframes(wf.getnframes())
+                    except Exception:
+                        pcm_bytes = raw_bytes
+                dur_s = len(pcm_bytes) / (2.0 * float(sr)) if sr > 0 else 0.0
+                native_audio_fields = {
+                    "native_audio_pcm_b64": base64.b64encode(pcm_bytes).decode("ascii"),
+                    "native_audio_sample_rate": sr,
+                    "native_audio_duration_s": round(dur_s, 4),
+                }
         finish_reason = str(choice.get("finish_reason") or "")
         usage = payload.get("usage")
     elif provider == "anthropic":
@@ -1304,6 +1336,7 @@ def _normalized_response(
         "provider_truncated": finish_reason.lower()
         in {"length", "max_tokens", "max-tokens"},
         "provider_usage": dict(usage) if isinstance(usage, Mapping) else {},
+        **native_audio_fields,
     }
 
 

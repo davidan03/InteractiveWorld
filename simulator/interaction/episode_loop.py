@@ -2828,7 +2828,12 @@ def run_episode(  # noqa: C901
     proto._audio_channel = audio_channel
     proto._last_assistant_audio = None
     proto._last_human_audio = None
-    if getattr(backend, "name", "") == "openai-realtime" and audio_channel.enabled:
+    proto._pending_human_audios = []
+    proto._barge_in_notice = ""
+    if (
+        getattr(backend, "name", "") == "openai-realtime"
+        or bool(getattr(args, "assistant_native_audio_out", False))
+    ) and audio_channel.enabled:
         setattr(backend, "native_audio_out", True)
 
     max_loop_ticks = (
@@ -2877,14 +2882,13 @@ def run_episode(  # noqa: C901
             ref=barge_rec["played_prefix"][:80],
         )
         if barge_rec["played_prefix"]:
-            proto._last_human_say = (
-                f'[Interrupted your speech after: "{barge_rec["played_prefix"]}..."] '
-                f"{raw_say}"
+            proto._barge_in_notice = (
+                f'[Interrupted your speech after: "{barge_rec["played_prefix"]}..."]'
             )
+            proto._last_human_say = f"{proto._barge_in_notice} {raw_say}"
         else:
-            proto._last_human_say = (
-                f"[User spoke while you were thinking] {raw_say}"
-            )
+            proto._barge_in_notice = "[User spoke while you were thinking]"
+            proto._last_human_say = f"{proto._barge_in_notice} {raw_say}"
         if prior_buffered and prior_buffered not in proto._last_human_say:
             proto._last_human_say = (
                 f"{prior_buffered} {proto._last_human_say}".strip()
@@ -3120,30 +3124,71 @@ def run_episode(  # noqa: C901
                 else (assistant_obs(obs, goal_text) if goal_text else obs)
             )
             heard = proto._last_human_say
-            if interaction is not None and tick == 0:
-                heard = " ".join(
-                    value
-                    for value in (
-                        interaction.first_handoff_say(),
-                        proto._last_human_say,
+            pending_audios = list(getattr(proto, "_pending_human_audios", None) or [])
+            if not pending_audios:
+                fallback_utt = getattr(proto, "_last_human_audio", None)
+                if fallback_utt is not None:
+                    pending_audios = [fallback_utt]
+            if tick == 0:
+                if (
+                    audio_channel.enabled
+                    and audio_channel.config.human_tts
+                    and audio_channel.config.tokenizer_mode == "passthrough"
+                ):
+                    t0_texts = []
+                    opening_say = str(
+                        assistant_view.get("interaction_opening_say") or ""
+                    ).strip()
+                    if opening_say:
+                        t0_texts.append(opening_say)
+                    if interaction is not None:
+                        handoff_say = str(interaction.first_handoff_say() or "").strip()
+                        if handoff_say and handoff_say != opening_say:
+                            t0_texts.append(handoff_say)
+                    t0_audios = []
+                    for t0_text in t0_texts:
+                        t0_utt = audio_channel.process_utterance(
+                            t0_text, speaker="human", tick=0
+                        )
+                        if t0_utt is not None and getattr(t0_utt, "pcm_bytes", b""):
+                            t0_audios.append(t0_utt)
+                    if t0_audios:
+                        pending_audios = t0_audios + pending_audios
+                if interaction is not None:
+                    heard = " ".join(
+                        value
+                        for value in (
+                            interaction.first_handoff_say(),
+                            proto._last_human_say,
+                        )
+                        if value
                     )
-                    if value
-                )
-            human_audio_utt = getattr(proto, "_last_human_audio", None)
-            human_audio_b64 = (
-                human_audio_utt.to_wav_b64()
-                if human_audio_utt is not None
-                and audio_channel.config.tokenizer_mode == "passthrough"
-                and getattr(human_audio_utt, "pcm_bytes", b"")
-                else ""
+            human_audio_clips = (
+                [
+                    utt.to_wav_b64()
+                    for utt in pending_audios
+                    if utt is not None and getattr(utt, "pcm_bytes", b"")
+                ]
+                if audio_channel.config.tokenizer_mode == "passthrough"
+                else []
             )
+            human_audio_clips = [c for c in human_audio_clips if c]
             msg_kwargs: dict[str, Any] = {
                 "first": first_prompt,
                 "frames": handed,
                 "heard": heard,
             }
-            if human_audio_b64:
-                msg_kwargs["audio_wav_b64"] = human_audio_b64
+            if human_audio_clips:
+                msg_kwargs["audio_wav_b64"] = (
+                    human_audio_clips[0]
+                    if len(human_audio_clips) == 1
+                    else human_audio_clips
+                )
+                if audio_channel.config.audio_boundary_mode == "audio_only":
+                    msg_kwargs["audio_only_boundary"] = True
+                    barge_notice = str(getattr(proto, "_barge_in_notice", "") or "")
+                    if barge_notice:
+                        msg_kwargs["barge_in_notice"] = barge_notice
             msgs = _with_declare_clause(
                 proto._assistant_messages(assistant_view, **msg_kwargs)
             )
@@ -3154,6 +3199,8 @@ def run_episode(  # noqa: C901
             delivered_n_frames = len(handed)
             proto._last_human_say = ""
             proto._last_human_audio = None
+            proto._pending_human_audios = []
+            proto._barge_in_notice = ""
             if cap is not None:
                 cap.begin_turn(tick)
                 cap.set_frame_provenance(new_prov)
@@ -3198,6 +3245,12 @@ def run_episode(  # noqa: C901
                         speaker="assistant",
                         tick=tick,
                     )
+                    if (
+                        audio_utt is not None
+                        and not audio_utt.text.strip()
+                        and audio_channel.config.tokenizer_mode == "whisper"
+                    ):
+                        audio_utt = audio_channel.tokenizer.encode(audio_utt)
                 else:
                     audio_utt = audio_channel.process_utterance(
                         str(a_out.get("say") or ""),
@@ -3636,6 +3689,8 @@ def run_episode(  # noqa: C901
                     tick=tick,
                 )
                 proto._last_human_audio = human_utt
+                if human_utt is not None:
+                    proto._pending_human_audios.append(human_utt)
                 if human_utt is not None and human_utt.asr_text is not None:
                     proto._last_human_say = human_utt.delivered_text()
                 if human_utt is not None and human_utt.duration_s > 0.0:
@@ -4149,6 +4204,8 @@ def run_episode(  # noqa: C901
                         tick=tick,
                     )
                     proto._last_human_audio = human_utt
+                    if human_utt is not None:
+                        proto._pending_human_audios.append(human_utt)
                     if human_utt is not None and human_utt.asr_text is not None:
                         released_human_say = human_utt.delivered_text()
                         proto._last_human_say = released_human_say
@@ -4815,7 +4872,10 @@ def _run_embodied_assistant_episode(
     proto._audio_channel = audio_channel
     proto._last_assistant_audio = None
     proto._last_human_audio = None
-    if getattr(backend, "name", "") == "openai-realtime" and audio_channel.enabled:
+    if (
+        getattr(backend, "name", "") == "openai-realtime"
+        or bool(getattr(args, "assistant_native_audio_out", False))
+    ) and audio_channel.enabled:
         setattr(backend, "native_audio_out", True)
 
     fpv_fb = EgoFrameBuffer(per_interval=proto.per_interval, max_frames=proto.max_frames)
@@ -5170,16 +5230,21 @@ def _run_embodied_assistant_episode(
                 fpv_pending_intervals = 0
                 if not a_frames and first_assistant_turn:
                     a_frames = proto._obs_frames(obs)
-                msgs = proto._embodied_assistant_messages(
-                    obs,
-                    first=first_assistant_turn,
-                    frames=a_frames,
-                    heard=pending_sup_say,
-                    audio_wav_b64=pending_sup_audio_b64,
-                    preempted_walk=preempted_walk_cmd,
-                    last_cmd_error=proto._last_cmd_error,
-                    goal_text=safe_goal_text,
-                )
+                m2_kwargs: dict[str, Any] = {
+                    "first": first_assistant_turn,
+                    "frames": a_frames,
+                    "heard": pending_sup_say,
+                    "audio_wav_b64": pending_sup_audio_b64,
+                    "preempted_walk": preempted_walk_cmd,
+                    "last_cmd_error": proto._last_cmd_error,
+                    "goal_text": safe_goal_text,
+                }
+                if (
+                    pending_sup_audio_b64
+                    and audio_channel.config.audio_boundary_mode == "audio_only"
+                ):
+                    m2_kwargs["audio_only_boundary"] = True
+                msgs = proto._embodied_assistant_messages(obs, **m2_kwargs)
                 heard_for_cap = pending_sup_say
                 first_assistant_turn = False
                 pending_sup_say = ""

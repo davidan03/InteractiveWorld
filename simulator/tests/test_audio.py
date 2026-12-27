@@ -1682,6 +1682,217 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
             self.assertAlmostEqual(specs[0].start_s, 6.0, places=2)
             self.assertAlmostEqual(specs[1].start_s, 10.0, places=2)
 
+    def test_tts_acronym_pronunciation_and_asr_normalization(self) -> None:
+        from simulator.interaction.audio import (
+            normalize_asr_acronyms,
+            prepare_text_for_tts,
+        )
+
+        src = "Put the AXO, BYT, and CUE routers on the TOP table, OK? I will STOP now."
+        self.assertEqual(prepare_text_for_tts(src, "raw"), src)
+        spelled = prepare_text_for_tts(src, "spell_acronyms")
+        self.assertIn("A-X-O", spelled)
+        self.assertIn("B-Y-T", spelled)
+        self.assertIn("C-U-E", spelled)
+        self.assertIn("TOP", spelled)
+        self.assertIn("OK", spelled)
+        self.assertIn("STOP", spelled)
+
+        self.assertEqual(
+            normalize_asr_acronyms("Move A-XO and C. U. E. and B Y T to the table. I see A red box."),
+            "Move AXO and CUE and BYT to the table. I see A red box.",
+        )
+
+    def test_whisper_transcribe_passes_deterministic_kwargs_and_normalizes(self) -> None:
+        from simulator.interaction.audio import WhisperTokenizerAdapter
+
+        captured: dict[str, object] = {}
+
+        class _Seg:
+            def __init__(self, text: str) -> None:
+                self.text = text
+
+        class _FakeWhisper:
+            def transcribe(
+                self,
+                audio,
+                *,
+                beam_size=5,
+                temperature=0.0,
+                condition_on_previous_text=True,
+                vad_filter=False,
+                initial_prompt=None,
+            ):
+                captured["audio"] = audio
+                captured["beam_size"] = beam_size
+                captured["temperature"] = temperature
+                captured["condition_on_previous_text"] = condition_on_previous_text
+                captured["vad_filter"] = vad_filter
+                captured["initial_prompt"] = initial_prompt
+                return [_Seg("Check A-X-O and C-U-E.")], None
+
+        cfg = AudioConfig(
+            tts_mode="kokoro",
+            tokenizer_mode="whisper",
+            whisper_model="base.en",
+            asr_beam_size=7,
+            asr_initial_prompt="Clear household instructions with SKU codes.",
+            asr_normalize_acronyms=True,
+        )
+        tok = WhisperTokenizerAdapter(cfg)
+        tok._model = _FakeWhisper()
+        utt = AudioUtterance(
+            speaker="assistant",
+            text="Check AXO and CUE.",
+            sample_rate=24000,
+            duration_s=0.5,
+            pcm_bytes=b"\x00\x00" * 12000,
+        )
+        out = tok.encode(utt)
+        self.assertEqual(captured["beam_size"], 7)
+        self.assertEqual(captured["temperature"], 0.0)
+        self.assertEqual(captured["condition_on_previous_text"], False)
+        self.assertEqual(captured["vad_filter"], False)
+        self.assertEqual(
+            captured["initial_prompt"],
+            "Clear household instructions with SKU codes.",
+        )
+        self.assertEqual(out.asr_text, "Check AXO and CUE.")
+
+    def test_audio_only_boundary_strips_transcript_and_preserves_multi_clips(self) -> None:
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+
+        proto = IsaacAgentLoop.__new__(IsaacAgentLoop)
+        proto._frame_image = lambda fb: fb
+        proto._duplex_aware_assistant = False
+        proto._sim_clock = None
+        proto._humanize_task = lambda t: str(t)
+        proto._objlist_block = lambda objs, desc, vis_only: "Objects: cup"
+        proto._interaction_grammar = lambda: "Grammar"
+
+        obs = {
+            "task": "test",
+            "interaction_family": "ASK",
+            "interaction_opening_say": "Secret opening transcript",
+        }
+        msgs = proto._assistant_messages(
+            obs,
+            first=True,
+            frames=[],
+            heard="Secret spoken question",
+            audio_wav_b64=["CLIP1", "CLIP2"],
+            audio_only_boundary=True,
+            barge_in_notice='[Interrupted your speech after: "Put the..."]',
+        )
+        user_content = msgs[-1]["content"]
+        audio_blocks = [b for b in user_content if b.get("type") == "audio_wav_b64"]
+        text_joined = "\n".join(
+            b.get("text", "") for b in user_content if b.get("type") == "text"
+        )
+        self.assertEqual([b["data"] for b in audio_blocks], ["CLIP1", "CLIP2"])
+        self.assertNotIn("Secret opening transcript", text_joined)
+        self.assertNotIn("Secret spoken question", text_joined)
+        self.assertIn("see attached audio", text_joined)
+        self.assertIn("Interrupted your speech", text_joined)
+
+        m2_msgs = proto._embodied_assistant_messages(
+            obs,
+            first=False,
+            frames=[],
+            heard="Secret supervisor speech",
+            audio_wav_b64="SUPCLIP",
+            audio_only_boundary=True,
+        )
+        m2_content = m2_msgs[-1]["content"]
+        m2_texts = "\n".join(
+            b.get("text", "") for b in m2_content if b.get("type") == "text"
+        )
+        self.assertNotIn("Secret supervisor speech", m2_texts)
+        self.assertIn("see attached audio", m2_texts)
+
+    def test_openai_compatible_native_audio_out_localhost_roundtrip(self) -> None:
+        import base64
+        import io
+        import json
+        import threading
+        import wave
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from simulator.interaction.assistant_backend import ProviderAssistant
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x01\x00" * 6000)
+        wav_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        seen_payloads: list[dict] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_payloads.append(body)
+                resp = {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "audio": {
+                                    "data": wav_b64,
+                                    "transcript": "$interrupt$Pick up the AXO box.",
+                                },
+                            },
+                        }
+                    ]
+                }
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format, *args):
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            backend = ProviderAssistant(
+                "openai-compatible",
+                base_url=f"http://127.0.0.1:{port}/v1",
+                model="qwen-omni-local",
+            )
+            backend.native_audio_out = True
+            reply = backend.generate(
+                [
+                    {"role": "system", "content": "You are an assistant."},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "audio_wav_b64", "data": wav_b64},
+                            {"type": "text", "text": "The person spoke (see attached audio)."},
+                        ],
+                    },
+                ]
+            )
+            self.assertEqual(reply, "$interrupt$Pick up the AXO box.")
+            self.assertEqual(seen_payloads[0].get("modalities"), ["text", "audio"])
+            native = backend.last_native_audio()
+            self.assertIsNotNone(native)
+            self.assertEqual(native["sample_rate"], 24000)
+            self.assertAlmostEqual(native["duration_s"], 0.25, places=2)
+            self.assertEqual(len(native["pcm_bytes"]), 12000)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

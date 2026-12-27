@@ -492,15 +492,23 @@ class IsaacAgentLoop:
         first: bool,
         frames: list | None = None,
         heard: str = "",
-        audio_wav_b64: str = "",
+        audio_wav_b64: str | list[str] = "",
+        audio_only_boundary: bool = False,
+        barge_in_notice: str = "",
     ) -> list[dict]:
         """Build this tick's assistant chat turn from the PIXEL observation: this command's (downscaled) FPV
         frames (obs["frames"], 1..n uniformly sampled across the motion) as images + a terse text marker and
         whatever the person said. Append-only trajectory (prior turns' frames stay frozen) uses only the
         newest interval while preserving multimodal sequence positions."""
         content: list[dict] = []
+        audio_clips = (
+            [str(a) for a in audio_wav_b64 if str(a)]
+            if isinstance(audio_wav_b64, (list, tuple))
+            else ([str(audio_wav_b64)] if str(audio_wav_b64) else [])
+        )
+        suppress_transcript = bool(audio_only_boundary and audio_clips)
         interaction_family = str(obs.get("interaction_family") or "").strip()
-        if first and interaction_family:
+        if first and interaction_family and not suppress_transcript:
             opening_say = str(obs.get("interaction_opening_say") or "").strip()
             if opening_say:
                 content.append(
@@ -528,9 +536,14 @@ class IsaacAgentLoop:
         # What the PERSON said out loud since the last turn. This is the only channel from them to the
         # assistant -- it cannot see their action, only the video and this. Without it, an "ask when
         # stuck" question ("what should I do?") never reaches the assistant.
-        if audio_wav_b64:
-            content.append({"type": "audio_wav_b64", "data": audio_wav_b64})
-        if heard:
+        for clip in audio_clips:
+            content.append({"type": "audio_wav_b64", "data": clip})
+        if suppress_transcript:
+            cue = "The person spoke (see attached audio)."
+            if barge_in_notice:
+                cue = f"{barge_in_notice} {cue}"
+            content.append({"type": "text", "text": cue})
+        elif heard:
             prefix = (
                 "After the setup actions, the person says"
                 if first and interaction_family
@@ -2532,18 +2545,25 @@ class IsaacAgentLoop:
         first: bool,
         frames: list | None = None,
         heard: str = "",
-        audio_wav_b64: str = "",
+        audio_wav_b64: str | list[str] = "",
+        audio_only_boundary: bool = False,
         preempted_walk: str = "",
         last_cmd_error: str = "",
         goal_text: str = "",
     ) -> list[dict]:
         """Build one Mode 2 embodied-Assistant turn (egocentric FPV + supervisor speech/audio)."""
         content: list[dict] = []
+        audio_clips = (
+            [str(a) for a in audio_wav_b64 if str(a)]
+            if isinstance(audio_wav_b64, (list, tuple))
+            else ([str(audio_wav_b64)] if str(audio_wav_b64) else [])
+        )
+        suppress_transcript = bool(audio_only_boundary and audio_clips)
         used_frames = frames if frames is not None else self._obs_frames(obs)
         for fb in used_frames:
             content.append({"type": "image", "image": self._frame_image(fb)})
-        if audio_wav_b64:
-            content.append({"type": "audio_wav_b64", "data": audio_wav_b64})
+        for clip in audio_clips:
+            content.append({"type": "audio_wav_b64", "data": clip})
         objs = obs.get("objects") or []
         held = sorted(obs.get("held", []))
         put_verb = str(obs.get("put_verb") or "PutInside")
@@ -2559,7 +2579,9 @@ class IsaacAgentLoop:
                 "by the human supervisor. Do not assume you reached that destination; "
                 "plan from your current position."
             )
-        if heard:
+        if suppress_transcript:
+            lines.append("The human supervisor spoke (see attached audio).")
+        elif heard:
             lines.append(f'The human supervisor says: "{heard}"')
         else:
             lines.append("The human supervisor has not spoken since your last action.")

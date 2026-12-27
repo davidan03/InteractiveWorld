@@ -38,9 +38,67 @@ from typing import Any
 
 TTS_MODES: tuple[str, ...] = ("off", "estimated", "kokoro", "piper", "espeak")
 TOKENIZER_MODES: tuple[str, ...] = ("off", "passthrough", "mimi", "encodec", "whisper")
+TTS_PRONUNCIATION_MODES: tuple[str, ...] = ("raw", "spell_acronyms")
+AUDIO_BOUNDARY_MODES: tuple[str, ...] = ("hybrid", "audio_only")
 DEFAULT_SAMPLE_RATE: int = 16000
 DEFAULT_WORDS_PER_SECOND: float = 2.5
 DEFAULT_BASE_OVERHEAD_S: float = 0.15
+
+_COMMON_UPPER_WORDS: frozenset[str] = frozenset(
+    {
+        "A", "I", "AM", "AN", "AS", "AT", "BE", "BY", "DO", "GO", "HE", "IF",
+        "IN", "IS", "IT", "ME", "MY", "NO", "OF", "OH", "OK", "ON", "OR", "PM",
+        "SO", "TO", "TV", "UP", "US", "WE", "ALL", "AND", "ARE", "BUT", "CAN",
+        "DID", "FOR", "GET", "HAS", "HER", "HIM", "HIS", "HOW", "LET", "MAY",
+        "NOT", "NOW", "OFF", "ONE", "OUR", "OUT", "PUT", "RUN", "SAY", "SEE",
+        "SET", "SHE", "THE", "TOO", "TOP", "TRY", "TWO", "USE", "WAS", "WAY",
+        "WHO", "WHY", "YES", "YET", "YOU", "STOP", "WAIT", "LEFT", "RIGHT",
+        "HOLD", "DROP", "GRAB", "PICK", "MOVE", "WALK", "TURN", "LOOK", "OPEN",
+        "SHUT", "DONE", "NEXT", "BACK", "HERE", "GOOD", "BLUE", "RED", "GOLD",
+        "GRAY", "PINK", "CYAN", "TEAL", "LIME", "NAVY", "TAN", "BOX", "CUP",
+        "JAR", "PAN", "POT", "LID", "BIN", "BAG", "MUG", "MAT", "RUG", "BED",
+        "PAD", "PEN", "KEY", "TAG", "CAP", "TUB", "TIN", "BAR", "MIX", "TEA",
+        "ICE", "OIL", "SOY", "OAT", "HAM", "EGG", "JAM", "PIE",
+    }
+)
+_ACRONYM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z]{2,5})(?![A-Za-z0-9])")
+_DOT_SPELLED_RE = re.compile(r"\b([A-Z])(?:\.\s*([A-Z])){1,4}\.?(?![a-z])")
+_HYPHEN_SPELLED_RE = re.compile(r"\b([A-Z])(?:-([A-Z])){1,4}(?![A-Za-z])")
+_HYPHEN_PARTIAL_RE = re.compile(r"\b([A-Z])-([A-Z]{2,3})\b")
+_SPACE_SPELLED_RE = re.compile(r"\b([A-Z])(?:\s+([A-Z])){1,4}\b")
+
+
+def prepare_text_for_tts(text: str, mode: str = "raw") -> str:
+    if mode != "spell_acronyms" or not text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        tok = match.group(1)
+        if tok in _COMMON_UPPER_WORDS:
+            return tok
+        return "-".join(tok)
+
+    return _ACRONYM_TOKEN_RE.sub(_replace, text)
+
+
+def normalize_asr_acronyms(text: str) -> str:
+    if not text:
+        return text
+
+    def _collapse_letters(match: re.Match[str]) -> str:
+        return "".join(re.findall(r"[A-Z]", match.group(0)))
+
+    out = _DOT_SPELLED_RE.sub(_collapse_letters, text)
+    out = _HYPHEN_SPELLED_RE.sub(_collapse_letters, out)
+    out = _HYPHEN_PARTIAL_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}", out)
+
+    def _collapse_spaced(match: re.Match[str]) -> str:
+        tokens = match.group(0).split()
+        if len(tokens) == 2 and tokens[0] in {"A", "I"}:
+            return match.group(0)
+        return "".join(tokens)
+
+    return _SPACE_SPELLED_RE.sub(_collapse_spaced, out)
 
 
 @dataclass(frozen=True)
@@ -62,6 +120,11 @@ class AudioConfig:
     mimi_model: str = "kyutai/mimi"
     encodec_model: str = "facebook/encodec_24khz"
     save_audio_dir: str = ""
+    tts_pronunciation_mode: str = "raw"
+    asr_initial_prompt: str = ""
+    asr_beam_size: int = 5
+    asr_normalize_acronyms: bool = False
+    audio_boundary_mode: str = "hybrid"
 
     def __post_init__(self) -> None:
         if self.tts_mode not in TTS_MODES:
@@ -73,6 +136,18 @@ class AudioConfig:
                 f"invalid tokenizer_mode {self.tokenizer_mode!r}; "
                 f"expected one of {TOKENIZER_MODES}"
             )
+        if self.tts_pronunciation_mode not in TTS_PRONUNCIATION_MODES:
+            raise ValueError(
+                f"invalid tts_pronunciation_mode {self.tts_pronunciation_mode!r}; "
+                f"expected one of {TTS_PRONUNCIATION_MODES}"
+            )
+        if self.audio_boundary_mode not in AUDIO_BOUNDARY_MODES:
+            raise ValueError(
+                f"invalid audio_boundary_mode {self.audio_boundary_mode!r}; "
+                f"expected one of {AUDIO_BOUNDARY_MODES}"
+            )
+        if self.asr_beam_size <= 0:
+            raise ValueError("asr_beam_size must be > 0")
         if self.sample_rate <= 0:
             raise ValueError("sample_rate must be > 0")
         for name in (
@@ -131,6 +206,21 @@ class AudioConfig:
                 or "facebook/encodec_24khz"
             ),
             save_audio_dir=str(getattr(args, "save_audio_dir", "") or ""),
+            tts_pronunciation_mode=str(
+                getattr(args, "tts_pronunciation_mode", "raw") or "raw"
+            )
+            .strip()
+            .lower(),
+            asr_initial_prompt=str(getattr(args, "asr_initial_prompt", "") or ""),
+            asr_beam_size=int(getattr(args, "asr_beam_size", 5) or 5),
+            asr_normalize_acronyms=bool(
+                getattr(args, "asr_normalize_acronyms", False)
+            ),
+            audio_boundary_mode=str(
+                getattr(args, "audio_boundary_mode", "hybrid") or "hybrid"
+            )
+            .strip()
+            .lower(),
         )
 
 
@@ -146,6 +236,7 @@ class AudioUtterance:
     wav_path: str = ""
     audio_tokens: list[list[int]] | None = None
     asr_text: str | None = None
+    word_timings: list[tuple[str, float, float]] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -407,9 +498,10 @@ class KokoroTTSAdapter(TTSAdapter):
             if speaker == "human"
             else self.config.kokoro_speed
         )
+        tts_input = prepare_text_for_tts(cleaned, self.config.tts_pronunciation_mode)
         chunks = [
             audio
-            for _, _, audio in pipeline(cleaned, voice=voice, speed=speed)
+            for _, _, audio in pipeline(tts_input, voice=voice, speed=speed)
             if audio is not None
         ]
         if not chunks:
@@ -422,13 +514,16 @@ class KokoroTTSAdapter(TTSAdapter):
         sr = 24000
         pcm16 = np.clip(wav * 32767.0, -32768, 32767).astype(np.int16).tobytes()
         duration_s = len(wav) / float(sr)
+        meta: dict[str, Any] = {"tts_backend": "kokoro", "voice": voice, "speed": speed}
+        if tts_input != cleaned:
+            meta["tts_input_text"] = tts_input
         return AudioUtterance(
             speaker=speaker,
             text=cleaned,
             sample_rate=sr,
             duration_s=round(duration_s, 4),
             pcm_bytes=pcm16,
-            metadata={"tts_backend": "kokoro", "voice": voice, "speed": speed},
+            metadata=meta,
         )
 
 
@@ -694,11 +789,36 @@ class WhisperTokenizerAdapter(AudioTokenizerAdapter):
             self._model = _WHISPER_MODEL_CACHE[cache_key]
         return self._model
 
+    def _transcribe_kwargs(self, model: Any) -> dict[str, Any]:
+        import inspect
+
+        try:
+            params = inspect.signature(model.transcribe).parameters
+        except (TypeError, ValueError):
+            return {}
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        candidate: dict[str, Any] = {
+            "beam_size": self.config.asr_beam_size,
+            "temperature": 0.0,
+            "condition_on_previous_text": False,
+            "vad_filter": False,
+        }
+        if not self.config.whisper_model.endswith(".en"):
+            candidate["language"] = "en"
+        if self.config.asr_initial_prompt:
+            candidate["initial_prompt"] = self.config.asr_initial_prompt
+        if has_var_kw:
+            return candidate
+        return {k: v for k, v in candidate.items() if k in params}
+
     def encode(self, utterance: AudioUtterance) -> AudioUtterance:
         if not utterance.pcm_bytes:
             utterance.asr_text = ""
             return utterance
         model = self._ensure_model()
+        transcribe_kwargs = self._transcribe_kwargs(model)
         try:
             import numpy as np  # type: ignore[import-not-found]
         except ImportError:
@@ -709,29 +829,22 @@ class WhisperTokenizerAdapter(AudioTokenizerAdapter):
                 / 32768.0
             )
             sr = int(utterance.sample_rate or DEFAULT_SAMPLE_RATE)
-            if sr != 16000 and wav.size > 0:
-                try:
-                    from scipy.signal import resample_poly  # type: ignore[import-not-found]
-
-                    g = math.gcd(16000, sr)
-                    wav = resample_poly(wav, 16000 // g, sr // g).astype(np.float32)
-                except ImportError:
-                    n_out = max(1, int(round(wav.size * 16000.0 / float(sr))))
-                    x_old = np.linspace(0.0, 1.0, num=wav.size, endpoint=False)
-                    x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
-                    wav = np.interp(x_new, x_old, wav).astype(np.float32)
-            segments, _ = model.transcribe(wav)
-            utterance.asr_text = " ".join(s.text.strip() for s in segments).strip()
+            wav = _resample_float32_audio(wav, sr, 16000)
+            segments, _ = model.transcribe(wav, **transcribe_kwargs)
+            asr_text = " ".join(s.text.strip() for s in segments).strip()
         else:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                 tmp_path = Path(tmp.name)
             try:
                 utterance.write_wav(tmp_path)
-                segments, _ = model.transcribe(str(tmp_path))
-                utterance.asr_text = " ".join(s.text.strip() for s in segments).strip()
+                segments, _ = model.transcribe(str(tmp_path), **transcribe_kwargs)
+                asr_text = " ".join(s.text.strip() for s in segments).strip()
             finally:
                 tmp_path.unlink(missing_ok=True)
                 utterance.wav_path = ""
+        if self.config.asr_normalize_acronyms:
+            asr_text = normalize_asr_acronyms(asr_text)
+        utterance.asr_text = asr_text
         utterance.metadata["tokenizer_backend"] = "whisper"
         return utterance
 
@@ -826,6 +939,10 @@ class AudioChannel:
             utt.write_wav(out_file)
             wav_path_str = str(out_file)
         record = {"tick": int(tick), **utt.summary_dict()}
+        if utt.asr_text is not None:
+            record["asr_wer"] = round(
+                compute_word_error_rate(utt.text, utt.asr_text), 4
+            )
         if wav_path_str:
             record["wav_path"] = wav_path_str
         self.records.append(record)
@@ -867,6 +984,10 @@ class AudioChannel:
             utt.write_wav(out_file)
             wav_path_str = str(out_file)
         record = {"tick": int(tick), **utt.summary_dict()}
+        if utt.asr_text is not None:
+            record["asr_wer"] = round(
+                compute_word_error_rate(utt.text, utt.asr_text), 4
+            )
         if wav_path_str:
             record["wav_path"] = wav_path_str
         self.records.append(record)
