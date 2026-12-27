@@ -1630,7 +1630,7 @@ class IsaacEnv:
                         followup_goal=followup_goal,
                         preflight_goal_index=preflight_goal_index,
                     )
-            self._sync_openable_command_state(int(cursor.frame_start_all))
+            self._sync_openable_command_state(int(self._seg_start))
             self._validate_action_postconditions(goals)
             self._reconcile_implicit_navigation_outcomes(
                 goals,
