@@ -2624,6 +2624,42 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertTrue(any("drawer" in p.lower() for p in heard_partials))
         self.assertGreaterEqual(proto._sim_clock.streaming_early_reactions, 1)
 
+    def test_streaming_words_per_step_advances_exact_word_boundaries(self) -> None:
+        from simulator.interaction.audio import AudioUtterance
+
+        utt = AudioUtterance(
+            speaker="assistant",
+            text="one two three four five six seven",
+            sample_rate=24000,
+            duration_s=3.5,
+        )
+        clk = SimulationClock(
+            LatencyConfig(
+                mode="fixed",
+                fixed_delay_s=0.5,
+                streaming_speech=True,
+                streaming_word_by_word=True,
+                streaming_words_per_step=3,
+            )
+        )
+        clk.schedule_response(
+            tick=0,
+            a_out={"mode": "interrupt", "say": utt.text},
+            measured_gen_s=0.5,
+            speech_duration_s=utt.duration_s,
+            audio_utterance=utt,
+        )
+        heard_counts: list[int] = []
+        steps = 0
+        while not clk.is_delivery_ready() and steps < 10:
+            clk.advance_for_streaming_wait()
+            steps += 1
+            st = clk.partial_playback_state()
+            if st is not None:
+                heard_counts.append(int(st["n_words_heard"]))
+        self.assertEqual(heard_counts, [3, 6])
+        self.assertEqual(steps, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

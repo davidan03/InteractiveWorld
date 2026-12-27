@@ -77,6 +77,7 @@ class LatencyConfig:
     streaming_speech: bool = False
     streaming_chunk_s: float = 1.5
     streaming_word_by_word: bool = False
+    streaming_words_per_step: int = 1
     human_reaction_mode: str = "off"
     human_reaction_s: float = 0.0
     human_reaction_scale: float = 1.0
@@ -150,6 +151,8 @@ class LatencyConfig:
             raise ValueError("action_chunk_s must be >= 0")
         if self.streaming_chunk_s <= 0.0:
             raise ValueError("streaming_chunk_s must be > 0")
+        if int(self.streaming_words_per_step) < 1:
+            raise ValueError("streaming_words_per_step must be >= 1")
 
     @property
     def enabled(self) -> bool:
@@ -194,6 +197,9 @@ class LatencyConfig:
                 else 1.5
             ),
             streaming_word_by_word=bool(getattr(args, "streaming_word_by_word", False)),
+            streaming_words_per_step=int(
+                getattr(args, "streaming_words_per_step", 1) or 1
+            ),
             human_reaction_mode=str(
                 getattr(args, "human_reaction_mode", "off") or "off"
             )
@@ -579,16 +585,19 @@ class SimulationClock:
         speech_start_s = item.speech_onset_s
         if self.config.streaming_word_by_word:
             elapsed_s = max(0.0, self.sim_time_s - speech_start_s)
+            words_per_step = max(1, int(self.config.streaming_words_per_step))
             next_boundary: float | None = None
             if item.audio_utterance is not None and hasattr(
                 item.audio_utterance, "next_word_boundary_s"
             ):
-                next_boundary = item.audio_utterance.next_word_boundary_s(elapsed_s)
+                next_boundary = item.audio_utterance.next_word_boundary_s(
+                    elapsed_s, words_per_step=words_per_step
+                )
             else:
                 words = str(item.a_out.get("say") or "").strip().split()
                 if words and item.speech_duration_s > 0.0:
                     step = item.speech_duration_s / float(len(words))
-                    k = int(math.floor((elapsed_s + 1e-6) / step)) + 1
+                    k = int(math.floor((elapsed_s + 1e-6) / step)) + words_per_step
                     next_boundary = min(item.speech_duration_s, k * step)
             target_s = (
                 min(item.deliver_at_s, speech_start_s + next_boundary)

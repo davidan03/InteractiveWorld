@@ -293,12 +293,15 @@ class AudioUtterance:
             heard = [spans[0][0]]
         return (" ".join(heard), len(heard), total)
 
-    def next_word_boundary_s(self, elapsed_s: float) -> float | None:
+    def next_word_boundary_s(
+        self, elapsed_s: float, *, words_per_step: int = 1
+    ) -> float | None:
         spans = self.ensure_word_timings()
-        for _, _, end_s in spans:
-            if end_s > elapsed_s + 1e-6:
-                return end_s
-        return None
+        remaining = [end_s for _, _, end_s in spans if end_s > elapsed_s + 1e-6]
+        if not remaining:
+            return None
+        step = max(1, int(words_per_step))
+        return remaining[min(step - 1, len(remaining) - 1)]
 
     def slice_by_fraction(self, fraction: float) -> AudioUtterance:
         """Return the playback-aligned prefix heard up to ``fraction`` in [0, 1].

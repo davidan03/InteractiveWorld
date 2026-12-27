@@ -2356,6 +2356,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="stream assistant speech word-by-word along word timing boundaries on the shared clock",
     )
     parser.add_argument(
+        "--streaming-words-per-step",
+        type=int,
+        default=1,
+        help="number of word boundaries to advance per idle streaming-wait step (default: 1)",
+    )
+    parser.add_argument(
         "--human-reaction-mode",
         default="off",
         choices=("off", "fixed", "measured", "persona"),
