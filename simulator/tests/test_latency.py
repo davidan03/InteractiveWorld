@@ -3001,6 +3001,117 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         # (not on every 0.5s tick).
         self.assertLessEqual(len(calls), 2, f"recheck fired too frequently: {calls}")
 
+    def test_streaming_early_reaction_manip_receives_full_speech_after_completion(self) -> None:
+        from simulator.interaction.audio import AudioUtterance
+
+        class _ChunkedGrabEnv(_MockEnv):
+            def __init__(self) -> None:
+                super().__init__(frames_per_step=6)
+                self._rem = 0
+                self.cancelled = 0
+                self.completed = 0
+
+            def step(self, cmd: str) -> dict:
+                if "[Grab]" in cmd:
+                    self._rem = 2
+                    return {
+                        "frames": [f"f_grab_0"],
+                        "held": [],
+                        "walk_in_progress": True,
+                        "manip_in_progress": True,
+                        "score": {"success": False},
+                    }
+                return super().step(cmd)
+
+            def resume_walk(self) -> dict:
+                self._rem -= 1
+                if self._rem > 0:
+                    return {
+                        "frames": [f"f_grab_mid"],
+                        "held": [],
+                        "walk_in_progress": True,
+                        "manip_in_progress": True,
+                        "score": {"success": False},
+                    }
+                self.completed += 1
+                return {
+                    "frames": [f"f_grab_done"],
+                    "held": ["orange_juice"],
+                    "walk_in_progress": False,
+                    "manip_in_progress": False,
+                    "score": {"success": False},
+                }
+
+            def cancel_walk(self) -> None:
+                self.cancelled += 1
+                self._rem = 0
+
+        class _EarlyGrabProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=12)
+                self.heard: list[str] = []
+                self._grabbed = False
+
+            def _human_command(self, obs, say, frames):
+                del obs, frames
+                self.heard.append(say)
+                self._last_human_say = ""
+                if not self._grabbed and "Pick up" in say:
+                    self._grabbed = True
+                    return "[Grab] <orange_juice> (1)"
+                return None
+
+        class _FixedTTS:
+            def synthesize(self, text: str, *, speaker: str):
+                return AudioUtterance(
+                    speaker=speaker,
+                    text=text,
+                    sample_rate=16000,
+                    duration_s=1.2,
+                    pcm_bytes=b"\x00\x00" * 160,
+                )
+
+        env = _ChunkedGrabEnv()
+        proto = _EarlyGrabProto()
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            tts_mode="estimated",
+            streaming_speech=True,
+            streaming_word_by_word=True,
+            streaming_words_per_step=3,
+            manip_chunk_s=0.5,
+            render_fps=12.0,
+        )
+        from simulator.interaction import audio as audio_mod
+
+        orig_tts = audio_mod.build_tts_adapter
+        audio_mod.build_tts_adapter = lambda cfg: _FixedTTS()
+        try:
+            run_episode(
+                env,
+                proto,
+                _MockBackend(
+                    [
+                        "$interrupt$Pick up the carton and take it to the breakfast table.",
+                        "$silent$",
+                        "$silent$",
+                        "$done$",
+                    ]
+                ),
+                _DummyLogger(),
+                args,
+                {"frames": ["init_0"], "held": [], "score": {"success": False}},
+            )
+        finally:
+            audio_mod.build_tts_adapter = orig_tts
+        self.assertEqual(env.cancelled, 0, "Early-reaction grab should not self-preempt")
+        self.assertEqual(env.completed, 1, "Early-reaction grab should complete")
+        self.assertTrue(
+            any("breakfast table" in h for h in proto.heard),
+            f"Full speech dropped after non-preempted manip! heard={proto.heard}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

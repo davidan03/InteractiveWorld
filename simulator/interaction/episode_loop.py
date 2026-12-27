@@ -2971,6 +2971,7 @@ def run_episode(  # noqa: C901
     preempted_walk_cmd: str = ""
     last_preempt_dispatch_tick: int | None = None
     active_walk_triggered_by_dispatch_tick: int | None = None
+    pending_delivered_say_after_walk: str = ""
     awaiting_reply_after_question: bool = False
     last_barge_in_human_say: str = ""
     for tick in range(max_loop_ticks):
@@ -3859,12 +3860,34 @@ def run_episode(  # noqa: C901
                 active_walk_triggered_by_dispatch_tick = None
             else:
                 resuming_walk = True
+                if assistant_delivered_speech and str(a_out.get("say") or "").strip():
+                    _carried = str(a_out.get("say") or "").strip()
+                    pending_delivered_say_after_walk = (
+                        f"{pending_delivered_say_after_walk} {_carried}".strip()
+                        if pending_delivered_say_after_walk
+                        else _carried
+                    )
                 cmd = active_walk_cmd
                 from_queue = False
                 interaction_turn = active_walk_turn
                 command_before_qualification = active_walk_cmd_before_qual
                 command_qualification = None
                 proto._last_human_say = ""
+        if not resuming_walk and pending_delivered_say_after_walk:
+            _cur_say = str(a_out.get("say") or "").strip()
+            _merged_say = (
+                f"{pending_delivered_say_after_walk} {_cur_say}".strip()
+                if _cur_say
+                else pending_delivered_say_after_walk
+            )
+            a_out = {
+                **a_out,
+                "mode": "interrupt" if str(a_out.get("mode") or "silence") == "silence" else a_out.get("mode"),
+                "say": _merged_say,
+                "_in_flight_wait": False,
+                "_poll_wait": False,
+            }
+            pending_delivered_say_after_walk = ""
         if (
             sim_clock.enabled
             and sim_clock.config.speech_onset_pause
