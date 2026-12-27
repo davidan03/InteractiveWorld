@@ -1600,72 +1600,27 @@ class IsaacEnv:
                     manip_chunk_frames > 0
                     and goal.prim is not command_grammar.Primitive.NAVIGATE_TO
                 ):
-                    from goal_schema import PrimitiveError as _PE
-
-                    manip_frame_start = len(self.env.motion.frames)
-                    pre_manip_snap = self._capture_manip_snapshot(manip_frame_start)
-                    state_before = self.env._capture_goal_state(goal)
-                    if preflight_goal_index is None:
-                        self._drive_goal(goal, followup_goal=followup_goal)
-                    else:
-                        self._drive_goal(
-                            goal,
-                            followup_goal=followup_goal,
-                            preflight_goal_index=preflight_goal_index,
-                        )
-                    manip_frames = list(self.env.motion.frames[manip_frame_start:])
-                    last_rep = self.env.reports[-1] if self.env.reports else None
-                    rep_ok = bool(
-                        last_rep is not None
-                        and getattr(last_rep, "reason", None) is _PE.OK
+                    chunk_obs = self._drive_or_chunk_manip_goal(
+                        command_grammar=command_grammar,
+                        command_str=command_str,
+                        goal=goal,
+                        followup_goal=followup_goal,
+                        preflight_goal_index=preflight_goal_index,
+                        goal_index=goal_index,
+                        goals=list(goals),
+                        commands=tuple(commands),
+                        remaining_goals=list(goals[goal_index + 1 :]),
+                        trace_event=trace_event,
+                        relations_before=relations_before,
+                        held_before=held_before,
+                        walk_start_xy=where0,
+                        next_command=next_command,
+                        held_key=held_key,
+                        preflight_goal_indices=preflight_goal_indices,
+                        manip_chunk_frames=manip_chunk_frames,
                     )
-                    if rep_ok and len(manip_frames) > manip_chunk_frames:
-                        post_manip_snap = self._capture_manip_snapshot(
-                            manip_frame_start
-                        )
-                        self._restore_manip_snapshot(
-                            pre_manip_snap, restore_frames=True, keep_body_pose=False
-                        )
-                        st_pre = self.env.st
-                        gait_start = float(getattr(st_pre, "gait_cum_dist", 0.0) or 0.0)
-                        st_end = post_manip_snap["state"]
-                        final_crouch = (
-                            getattr(st_end, "crouch_owner", None),
-                            float(getattr(st_end, "crouch_fraction", 0.0) or 0.0),
-                            getattr(st_end, "crouch_root_z", None),
-                        )
-                        self._active_walk = _ActiveWalkCursor(
-                            command_str=command_str,
-                            goal=goal,
-                            goals=list(goals),
-                            commands=tuple(commands),
-                            remaining_goals=list(goals[goal_index + 1 :]),
-                            trace_event=trace_event,
-                            relations_before=relations_before,
-                            held_before=held_before,
-                            walk_start_xy=where0,
-                            frame_start_all=manip_frame_start,
-                            frames=manip_frames,
-                            gait_dists=[gait_start] * len(manip_frames),
-                            final_crouch=final_crouch,
-                            preserve_crouch=False,
-                            final_gait_cum_dist=float(
-                                getattr(st_end, "gait_cum_dist", gait_start)
-                                or gait_start
-                            ),
-                            reason=_PE.OK,
-                            detail=str(getattr(last_rep, "detail", "") or ""),
-                            state_before=state_before,
-                            next_command=next_command,
-                            held_key=held_key,
-                            preflight_goal_indices=preflight_goal_indices,
-                            goal_index=goal_index,
-                            is_manipulation=True,
-                            chunk_frames_override=manip_chunk_frames,
-                            pre_manip_snap=pre_manip_snap,
-                            post_manip_snap=post_manip_snap,
-                        )
-                        return self._emit_walk_chunk(command_grammar)
+                    if chunk_obs is not None:
+                        return chunk_obs
                     continue
                 if preflight_goal_index is None:
                     self._drive_goal(goal, followup_goal=followup_goal)
@@ -1764,6 +1719,109 @@ class IsaacEnv:
                 st.crouch_root_z = float(last_frame.z)
         if hasattr(self.scene_obj, "note_body_state"):
             self.scene_obj.note_body_state(st)
+
+    @staticmethod
+    def _report_entry_ok(
+        last_rep: object, ok_token: object, report_detail: Mapping[int, object] | None = None
+    ) -> tuple[bool, str]:
+        if last_rep is None:
+            return False, ""
+        if isinstance(last_rep, tuple) and len(last_rep) >= 2:
+            goal_obj, reason = last_rep[0], last_rep[1]
+            detail = (
+                str(last_rep[2] or "")
+                if len(last_rep) >= 3
+                else str((report_detail or {}).get(id(goal_obj), "") or "")
+            )
+            return reason is ok_token or str(reason) == str(ok_token), detail
+        reason = getattr(last_rep, "reason", None)
+        detail = str(getattr(last_rep, "detail", "") or "")
+        return reason is ok_token or str(reason) == str(ok_token), detail
+
+    def _drive_or_chunk_manip_goal(
+        self,
+        *,
+        command_grammar,
+        command_str: str,
+        goal,
+        followup_goal,
+        preflight_goal_index: int | None,
+        goal_index: int,
+        goals: list,
+        commands: tuple,
+        remaining_goals: list,
+        trace_event,
+        relations_before: set,
+        held_before: set,
+        walk_start_xy,
+        next_command,
+        held_key: str | None,
+        preflight_goal_indices,
+        manip_chunk_frames: int,
+    ) -> dict | None:
+        from goal_schema import PrimitiveError as _PE
+
+        manip_frame_start = len(self.env.motion.frames)
+        pre_manip_snap = self._capture_manip_snapshot(manip_frame_start)
+        state_before = self.env._capture_goal_state(goal)
+        if preflight_goal_index is None:
+            self._drive_goal(goal, followup_goal=followup_goal)
+        else:
+            self._drive_goal(
+                goal,
+                followup_goal=followup_goal,
+                preflight_goal_index=preflight_goal_index,
+            )
+        manip_frames = list(self.env.motion.frames[manip_frame_start:])
+        last_rep = self.env.reports[-1] if self.env.reports else None
+        rep_ok, rep_detail = self._report_entry_ok(
+            last_rep, _PE.OK, getattr(self.env, "report_detail", None)
+        )
+        if rep_ok and len(manip_frames) > manip_chunk_frames:
+            post_manip_snap = self._capture_manip_snapshot(manip_frame_start)
+            self._restore_manip_snapshot(
+                pre_manip_snap, restore_frames=True, keep_body_pose=False
+            )
+            st_pre = self.env.st
+            gait_start = float(getattr(st_pre, "gait_cum_dist", 0.0) or 0.0)
+            st_end = post_manip_snap["state"]
+            final_crouch = (
+                getattr(st_end, "crouch_owner", None),
+                float(getattr(st_end, "crouch_fraction", 0.0) or 0.0),
+                getattr(st_end, "crouch_root_z", None),
+            )
+            self._active_walk = _ActiveWalkCursor(
+                command_str=command_str,
+                goal=goal,
+                goals=list(goals),
+                commands=tuple(commands),
+                remaining_goals=list(remaining_goals),
+                trace_event=trace_event,
+                relations_before=relations_before,
+                held_before=held_before,
+                walk_start_xy=walk_start_xy,
+                frame_start_all=manip_frame_start,
+                frames=manip_frames,
+                gait_dists=[gait_start] * len(manip_frames),
+                final_crouch=final_crouch,
+                preserve_crouch=False,
+                final_gait_cum_dist=float(
+                    getattr(st_end, "gait_cum_dist", gait_start) or gait_start
+                ),
+                reason=_PE.OK,
+                detail=rep_detail,
+                state_before=state_before,
+                next_command=next_command,
+                held_key=held_key,
+                preflight_goal_indices=preflight_goal_indices,
+                goal_index=goal_index,
+                is_manipulation=True,
+                chunk_frames_override=manip_chunk_frames,
+                pre_manip_snap=pre_manip_snap,
+                post_manip_snap=post_manip_snap,
+            )
+            return self._emit_walk_chunk(command_grammar)
+        return None
 
     def _capture_manip_snapshot(self, frame_start: int) -> dict:
         env, scene = self.env, self.scene_obj
@@ -1926,6 +1984,11 @@ class IsaacEnv:
                 "before": cursor.state_before,
                 "after": self.env._capture_goal_state(cursor.goal),
             }
+        manip_chunk_frames = (
+            max(1, int(round(self.manip_chunk_s * self.render_fps)))
+            if self.manip_chunk_s > 0.0
+            else 0
+        )
         for offset, rem_goal in enumerate(cursor.remaining_goals):
             g_idx = cursor.goal_index + 1 + offset
             followup_goal = command_grammar.navigation_action_followup(
@@ -1943,6 +2006,32 @@ class IsaacEnv:
                     held_key=cursor.held_key,
                 )
             p_idx = cursor.preflight_goal_indices[g_idx]
+            if (
+                manip_chunk_frames > 0
+                and rem_goal.prim is not command_grammar.Primitive.NAVIGATE_TO
+            ):
+                chunk_obs = self._drive_or_chunk_manip_goal(
+                    command_grammar=command_grammar,
+                    command_str=cursor.command_str,
+                    goal=rem_goal,
+                    followup_goal=followup_goal,
+                    preflight_goal_index=p_idx,
+                    goal_index=g_idx,
+                    goals=list(cursor.goals),
+                    commands=tuple(cursor.commands),
+                    remaining_goals=list(cursor.remaining_goals[offset + 1 :]),
+                    trace_event=cursor.trace_event,
+                    relations_before=cursor.relations_before,
+                    held_before=cursor.held_before,
+                    walk_start_xy=cursor.walk_start_xy,
+                    next_command=cursor.next_command,
+                    held_key=cursor.held_key,
+                    preflight_goal_indices=cursor.preflight_goal_indices,
+                    manip_chunk_frames=manip_chunk_frames,
+                )
+                if chunk_obs is not None:
+                    return chunk_obs
+                continue
             if p_idx is None:
                 self._drive_goal(rem_goal, followup_goal=followup_goal)
             else:

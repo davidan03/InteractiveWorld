@@ -2918,6 +2918,24 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertEqual(proto._n.get("manip_preempted", 0), 1)
         self.assertGreaterEqual(proto._sim_clock.summary().get("total_manip_chunks", 0), 1)
 
+    def test_isaac_env_report_entry_ok_handles_tuple_reports(self) -> None:
+        try:
+            from simulator.environment.isaac_env import IsaacEnv
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"isaac_env dependency unavailable on host: {exc}")
+
+        ok_tok = object()
+        err_tok = object()
+        goal = object()
+        ok, detail = IsaacEnv._report_entry_ok((goal, ok_tok), ok_tok, {id(goal): "grasped"})
+        self.assertTrue(ok)
+        self.assertEqual(detail, "grasped")
+        ok2, _ = IsaacEnv._report_entry_ok((goal, err_tok), ok_tok)
+        self.assertFalse(ok2)
+        ok3, detail3 = IsaacEnv._report_entry_ok((goal, ok_tok, "placed", 24), ok_tok)
+        self.assertTrue(ok3)
+        self.assertEqual(detail3, "placed")
+
 
 if __name__ == "__main__":
     unittest.main()
