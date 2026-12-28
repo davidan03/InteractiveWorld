@@ -1529,11 +1529,40 @@ def _is_urgent_manip_preempt(mode: str, text: str) -> bool:
     return bool(_URGENT_MANIP_PREEMPT_RE.search(str(text or "")))
 
 
+_UNSPOKEN_YIELD_PROBLEM_RE = re.compile(
+    r"\b(?:blocked|blocking|can['\u2019]t|cannot|couldn['\u2019]t|could\s+not|didn['\u2019]t"
+    r"|did\s+not|failed|unable|don['\u2019]t\s+see|do\s+not\s+see|not\s+here|isn['\u2019]t\s+here"
+    r"|already\s+(?:done|there|holding)|stuck|wrong|impossible|too\s+small|no\s+space"
+    r"|nothing\s+there|in\s+my\s+way)\b",
+    re.IGNORECASE,
+)
+_UNSPOKEN_YIELD_QUESTION_RE = re.compile(
+    r"\b(?:which|where|who|how|should\s+i(?!\s+do\s+next\b)|can\s+i|could\s+i"
+    r"|do\s+you\s+mean|is\s+it|is\s+that|is\s+there|are\s+you|do\s+you\s+want"
+    r"|would\s+you\s+like\s+me\s+to\s+(?!do\s+next\b))\b",
+    re.IGNORECASE,
+)
+
+
 def _is_generic_next_prompt(text: str) -> bool:
     cleaned = str(text or "").strip()
     if not cleaned:
         return True
     return bool(_GENERIC_NEXT_PROMPT_RE.fullmatch(cleaned))
+
+
+def _requires_unspoken_draft_yield(text: str) -> bool:
+    """True only when human speech reports a problem/obstacle or asks a specific clarification."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    if _is_generic_next_prompt(cleaned):
+        return False
+    if _UNSPOKEN_YIELD_PROBLEM_RE.search(cleaned):
+        return True
+    if "?" in cleaned and _UNSPOKEN_YIELD_QUESTION_RE.search(cleaned):
+        return True
+    return False
 _DECLARE_ADDENDUM = """
 Nothing here stops on its own, and the job is not over until you say so.
 - When you judge the task complete, reply with EXACTLY: $done$
@@ -2181,6 +2210,10 @@ def _interaction_human_command(
     if observation.get("_interaction_preempted_manip"):
         human_observation["_interaction_preempted_manip"] = str(
             observation["_interaction_preempted_manip"]
+        )
+    if observation.get("_interaction_streaming_executed_cmds"):
+        human_observation["_interaction_streaming_executed_cmds"] = list(
+            observation["_interaction_streaming_executed_cmds"]
         )
     model_transcript_start = len(proto._transcript)
     try:
@@ -2997,7 +3030,7 @@ def run_episode(  # noqa: C901
             and sim_clock.in_flight is not None
         ):
             return False
-        if _is_generic_next_prompt(raw_say):
+        if not _requires_unspoken_draft_yield(raw_say):
             return False
         item = sim_clock.in_flight
         if cur_tick <= item.dispatched_at_tick:
@@ -3088,11 +3121,15 @@ def run_episode(  # noqa: C901
         delivery_record: dict[str, Any] | None = None
         delivered_n_frames = 0
         dispatched_at_tick: int | None = None
+        delivered_early_reaction_cmds: list[str] = []
         if (
             sim_clock.enabled
             and sim_clock.has_in_flight
             and sim_clock.is_delivery_ready()
-            and not awaiting_reply_after_question
+            and (
+                not awaiting_reply_after_question
+                or bool(str(getattr(proto, "_last_human_say", "") or "").strip())
+            )
         ):
             if (
                 str(sim_clock.in_flight.a_out.get("mode") or "silence") == "silence"
@@ -3157,6 +3194,7 @@ def run_episode(  # noqa: C901
                 heard_this_tick = delivered.heard_at_dispatch
                 delivered_n_frames = int(delivered.n_frames_at_dispatch)
                 dispatched_at_tick = int(delivered.dispatched_at_tick)
+                delivered_early_reaction_cmds = list(delivered.early_reaction_commands)
                 handed = []
                 msgs = list(delivered.dispatched_msgs or [])
                 human_handed, _ = _assistant_frame_batch(
@@ -3944,7 +3982,10 @@ def run_episode(  # noqa: C901
         assistant_delivered_speech = bool(
             a_out.get("mode") != "silence" and a_out.get("say")
         )
-        if assistant_delivered_speech or delivery_record is not None:
+        if assistant_delivered_speech or (
+            delivery_record is not None
+            and not str(getattr(proto, "_last_human_say", "") or "").strip()
+        ):
             awaiting_reply_after_question = False
         if assistant_delivered_speech:
             last_barge_in_human_say = ""
@@ -4153,6 +4194,20 @@ def run_episode(  # noqa: C901
         )
         human_transcript_start = len(proto._transcript)
         human_decision_wall_s: float | None = None
+        streaming_executed_cmds: list[str] = (
+            list(delivered_early_reaction_cmds)
+            if assistant_delivered_speech and delivered_early_reaction_cmds
+            else (
+                list(sim_clock.in_flight.early_reaction_commands)
+                if (
+                    assistant_in_flight_wait
+                    and a_out.get("_streaming_speech")
+                    and sim_clock.in_flight is not None
+                    and sim_clock.in_flight.early_reaction_commands
+                )
+                else []
+            )
+        )
         if resuming_walk:
             pass
         elif interaction is not None:
@@ -4164,7 +4219,9 @@ def run_episode(  # noqa: C901
                         and not a_out.get("partial_say")
                     )
                 )
-                turn_obs = dict(obs) if pass_preempted else obs
+                turn_obs = (
+                    dict(obs) if (pass_preempted or streaming_executed_cmds) else obs
+                )
                 if pass_preempted:
                     if preempted_walk_cmd:
                         turn_obs["_interaction_preempted_walk"] = preempted_walk_cmd
@@ -4172,6 +4229,10 @@ def run_episode(  # noqa: C901
                     if preempted_manip_cmd:
                         turn_obs["_interaction_preempted_manip"] = preempted_manip_cmd
                         preempted_manip_cmd = ""
+                if streaming_executed_cmds:
+                    turn_obs["_interaction_streaming_executed_cmds"] = list(
+                        streaming_executed_cmds
+                    )
                 t_ih0 = time.perf_counter()
                 cmd, from_queue, interaction_turn = _interaction_human_command(
                     proto, interaction, turn_obs, a_out, human_frames
@@ -4265,6 +4326,13 @@ def run_episode(  # noqa: C901
                         "_interaction_preempted_manip": preempted_manip_cmd,
                     }
                     preempted_manip_cmd = ""
+                if streaming_executed_cmds:
+                    base_human_obs = {
+                        **base_human_obs,
+                        "_interaction_streaming_executed_cmds": list(
+                            streaming_executed_cmds
+                        ),
+                    }
                 gen_say = (
                     a_out.get("say", "")
                     if (a_out.get("_streaming_speech") and a_out.get("partial_prefix"))
@@ -4392,6 +4460,8 @@ def run_episode(  # noqa: C901
                 )
                 if not expected_watch_cmd or cmd.strip() != expected_watch_cmd.strip():
                     sim_clock.streaming_early_reactions += 1
+                    if sim_clock.in_flight is not None:
+                        sim_clock.in_flight.early_reaction_commands.append(cmd)
                     proto._n["streaming_early_reactions"] = (
                         proto._n.get("streaming_early_reactions", 0) + 1
                     )

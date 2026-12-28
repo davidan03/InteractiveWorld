@@ -278,6 +278,7 @@ class InFlightResponse:
     completed_non_wait_actions_while_inflight: int = 0
     walk_chunks_while_inflight: int = 0
     commands_while_inflight: list[str] = field(default_factory=list)
+    early_reaction_commands: list[str] = field(default_factory=list)
     streaming_chunks_delivered: int = 0
     last_abort_check_tick: int = -1
     last_abort_check_cmd_count: int = 0

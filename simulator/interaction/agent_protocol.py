@@ -1231,6 +1231,18 @@ class IsaacAgentLoop:
             )
         else:
             barge_in_block = ""
+        streaming_executed_cmds = [
+            str(c).strip()
+            for c in (obs.get("_interaction_streaming_executed_cmds") or ())
+            if str(c).strip()
+        ]
+        streaming_executed_block = (
+            "ALREADY EXECUTED FOR THIS SAME ASSISTANT UTTERANCE: "
+            + ", ".join(streaming_executed_cmds)
+            + ". Do not repeat these actions; execute only a new unfinished clause, or leave <action> empty if already done.\n"
+            if streaming_executed_cmds
+            else ""
+        )
         return (
             f"TASK CONTEXT: {task_context}\n"
             f"TURN MODE: {turn_source}\n"
@@ -1252,6 +1264,7 @@ class IsaacAgentLoop:
                 )
             )
             + barge_in_block
+            + streaming_executed_block
             + (
                 f'{active_label}: "{active}"\n'
                 if active
@@ -1541,6 +1554,18 @@ class IsaacAgentLoop:
             )
         else:
             barge_in_block = ""
+        streaming_executed_cmds = [
+            str(c).strip()
+            for c in (obs.get("_interaction_streaming_executed_cmds") or ())
+            if str(c).strip()
+        ]
+        streaming_executed_block = (
+            "ALREADY EXECUTED FOR THIS SAME ASSISTANT UTTERANCE: "
+            + ", ".join(streaming_executed_cmds)
+            + ". Do not repeat these actions; execute only a new unfinished clause, or leave <action> empty if already done.\n"
+            if streaming_executed_cmds
+            else ""
+        )
         user_text = (
             self._objlist_block(objs, desc, vis_only)
             + f"You are holding: {(', '.join(held) if held else 'nothing')}.\n"
@@ -1555,6 +1580,7 @@ class IsaacAgentLoop:
                 )
             )
             + barge_in_block
+            + streaming_executed_block
             + f"{self._grammar_generic(put_verb)}\n"
             + (
                 f"RESULT of your last action: {self._last_cmd_error}\n"

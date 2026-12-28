@@ -3611,7 +3611,7 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
                     self._last_human_say = ""
                     return "[Walk] <table_1> (1)"
                 if self.calls == 2:
-                    self._last_human_say = "I am at the table, what next?"
+                    self._last_human_say = "I am blocked straight ahead, which way should I turn?"
                     return ""
                 self._last_human_say = ""
                 return ""
@@ -3862,6 +3862,152 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             any("yellow bread card" in s for s in delivered_gen),
             f"ready thinking draft should not be cancelled by generic 'Done, what's next?': {delivered_gen}",
         )
+
+    def test_cycle5_status_echo_whitelist_streaming_dedup_and_silent_pop(self) -> None:
+        from simulator.interaction.episode_loop import _requires_unspoken_draft_yield
+
+        # 1. Problem/clarification whitelist: status echoes must NOT yield ready drafts
+        for status_echo in (
+            "Done, what's next?",
+            "I've turned left. What would you like me to do next?",
+            "I've placed the AXO box upright on the white step display.",
+            "I'm stopped. What would you like me to do next?",
+            "I've looked down at the tags on the next table.",
+        ):
+            self.assertFalse(
+                _requires_unspoken_draft_yield(status_echo),
+                f"status echo should not cancel ready draft: {status_echo!r}",
+            )
+        for urgent_q in (
+            "I'm blocked straight ahead. Which way should I turn?",
+            "I couldn't pick up the vodka because I was already holding something.",
+            "Which shelf should I walk up to?",
+            "Should I turn a little farther to the right?",
+            "Can I turn left and walk around the island instead?",
+        ):
+            self.assertTrue(
+                _requires_unspoken_draft_yield(urgent_q),
+                f"problem/clarification should yield stale draft: {urgent_q!r}",
+            )
+
+        # 2. Streaming early-reaction deduplication propagates executed cmds to chunks & full delivery
+        seen_exec_cmds: list[list[str]] = []
+
+        class _EarlyReactProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=6)
+                self.acted = False
+
+            def _human_command(self, obs, say, frames):
+                del frames
+                seen_exec_cmds.append(
+                    list(obs.get("_interaction_streaming_executed_cmds") or ())
+                )
+                self._last_human_say = ""
+                if obs.get("_interaction_streaming_speech") and not self.acted:
+                    self.acted = True
+                    return "[TurnRight]"
+                if say and not obs.get("_interaction_streaming_speech"):
+                    return ""
+                return ""
+
+        env_e = _MockEnv(frames_per_step=12)
+        proto_e = _EarlyReactProto()
+        backend_e = _MockBackend(
+            [
+                "$interrupt$Turn slightly right about twenty five degrees and hold there.",
+                "$done$",
+            ]
+        )
+        args_e = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.5,
+            streaming_speech=True,
+            streaming_word_by_word=True,
+            streaming_words_per_step=3,
+            tts_mode="estimated",
+            tts_words_per_second=2.5,
+            tts_base_overhead_s=0.0,
+        )
+        run_episode(
+            env_e,
+            proto_e,
+            backend_e,
+            _DummyLogger(),
+            args_e,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertTrue(
+            any("[TurnRight]" in cmds for cmds in seen_exec_cmds),
+            f"early-reaction cmd must propagate to subsequent streaming/final turns: {seen_exec_cmds}",
+        )
+        # Verify agent_protocol renders ALREADY EXECUTED FOR THIS SAME ASSISTANT UTTERANCE
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+
+        loop = IsaacAgentLoop()
+        _, prompt_str, _ = loop._human_prompt(
+            {
+                "objects": [],
+                "held": [],
+                "interaction_family": "NARRATE",
+                "interaction_turn_source": "assistant_new",
+                "_interaction_streaming_executed_cmds": ["[TurnRight]"],
+            },
+            "Turn slightly right about 25 degrees and hold there.",
+            [],
+            {},
+            False,
+            [],
+            "Put",
+        )
+        self.assertIn("ALREADY EXECUTED FOR THIS SAME ASSISTANT UTTERANCE: [TurnRight]", prompt_str)
+
+        # 3. Pre-speech $silent$ fast-pops when human has unread speech, avoiding duplicate repeats
+        human_calls_q = 0
+        assistant_heard: list[str] = []
+
+        class _HearBackend(_MockBackend):
+            def generate(self, messages: list[dict]) -> str:
+                text = str(messages[-1].get("content") or "")
+                assistant_heard.append(text)
+                return super().generate(messages)
+
+        class _AskOnceProto(_MockProto):
+            def _human_command(self, obs, say, frames):
+                nonlocal human_calls_q
+                del obs, frames
+                human_calls_q += 1
+                if human_calls_q == 1:
+                    self._last_human_say = "Which shelf do you mean?"
+                    return None
+                self._last_human_say = ""
+                return None
+
+        env_q = _MockEnv(frames_per_step=12)
+        proto_q = _AskOnceProto(max_ticks=5)
+        backend_q = _HearBackend(["$silent$", "$interrupt$The green shelf.", "$done$"])
+        args_q = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=1.0,
+            tts_mode="estimated",
+            tts_words_per_second=2.5,
+            tts_base_overhead_s=0.0,
+            human_tts=True,
+        )
+        run_episode(
+            env_q,
+            proto_q,
+            backend_q,
+            _DummyLogger(),
+            args_q,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertTrue(
+            any("Which shelf do you mean?" in h for h in assistant_heard),
+            f"assistant must receive unread human question immediately after pre-speech silence: {assistant_heard}",
+        )
+        # Human asked once (call 1), then waited silently for the reply instead of repeating!
+        self.assertLessEqual(proto_q._n.get("human_spoke", 0), 1)
 
 
 if __name__ == "__main__":
