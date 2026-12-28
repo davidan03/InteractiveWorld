@@ -528,8 +528,14 @@ class IsaacAgentLoop:
             if frames is not None
             else (obs.get("frames") or ([obs["frame"]] if obs.get("frame") else []))
         )
-        for fb in frames:
-            content.append({"type": "image", "image": self._frame_image(fb)})
+        latest_max = max(
+            int(getattr(self, "frame_max_side", 0) or 0),
+            int(getattr(self, "assistant_latest_frame_max_side", 0) or 0),
+        )
+        n_frames = len(frames)
+        for idx, fb in enumerate(frames):
+            ms = latest_max if (idx == n_frames - 1 and latest_max > 0) else None
+            content.append({"type": "image", "image": self._frame_image(fb, max_side=ms)})
         # A user turn MUST carry text. A chat model handed a wordless (images-only) user turn returns
         # nothing, which then reads as "silence" although the policy never chose to stay quiet. Keep it
         # to the bare segment marker: it names what just arrived without hinting at an answer, which a
@@ -642,12 +648,12 @@ class IsaacAgentLoop:
         self._n["mode_untokenised"] = self._n.get("mode_untokenised", 0) + 1
         return {"mode": "interrupt", "say": t, "done": False}
 
-    def _frame_image(self, b64: str) -> Image.Image:
-        """Decode the FPV frame + downscale to ``frame_max_side`` so it expands into fewer image-pad tokens
-        (more ticks fit the response_length budget; cheaper to process). No-op if already small / cap off.
+    def _frame_image(self, b64: str, max_side: int | None = None) -> Image.Image:
+        """Decode the FPV frame + downscale to ``max_side`` (or ``frame_max_side``) so it expands into fewer
+        image-pad tokens (more ticks fit the response_length budget; cheaper to process). No-op if already small / cap off.
         """
         img = _b64_to_pil(b64)
-        m = self.frame_max_side
+        m = self.frame_max_side if max_side is None else int(max_side)
         if m and max(img.size) > m:
             w, h = img.size
             s = m / float(max(w, h))

@@ -3404,6 +3404,93 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_latest_frame_high_res_and_wake_on_human_speech(self) -> None:
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+        from simulator.interaction.interaction_profiles import assistant_system
+
+        # 1. Latest settled frame uses assistant_latest_frame_max_side (1024) while earlier frames stay 512
+        seen_max_sides: list[int | None] = []
+        proto = object.__new__(IsaacAgentLoop)
+        proto.frame_max_side = 512
+        proto.assistant_latest_frame_max_side = 1024
+        proto._duplex_aware_assistant = True
+        proto._sim_clock = None
+        orig_frame_image = IsaacAgentLoop._frame_image
+
+        def _rec_frame_image(b64: str, max_side: int | None = None):
+            seen_max_sides.append(max_side)
+            return b64
+
+        proto._frame_image = _rec_frame_image  # type: ignore[assignment]
+        msgs = proto._assistant_messages(
+            {"task": "guide_test", "interaction_family": "GUIDE"},
+            first=False,
+            frames=["f0", "f1", "f2"],
+            heard="",
+        )
+        imgs = [c["image"] for c in msgs[0]["content"] if c.get("type") == "image"]
+        self.assertEqual(imgs, ["f0", "f1", "f2"])
+        self.assertEqual(seen_max_sides, [None, None, 1024])
+        try:
+            import base64
+            import io
+            from PIL import Image
+
+            img = Image.new("RGB", (1280, 720), color=(40, 80, 120))
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            self.assertEqual(max(orig_frame_image(proto, b64, max_side=None).size), 512)
+            self.assertEqual(max(orig_frame_image(proto, b64, max_side=1024).size), 1024)
+        except ImportError:
+            pass
+
+        # 2. Duplex assistant rules include anti-label-read deadlock guidance
+        guide_sys = assistant_system("GUIDE", duplex_aware=True)
+        self.assertIn("Never ask the person to read signs", guide_sys)
+
+        # 3. Steady-clock poll wakes immediately when the human just spoke
+        poll_times: list[float] = []
+
+        class _SpeechWakeBackend(_MockBackend):
+            def generate(self, messages: list[dict]) -> str:
+                poll_times.append(proto_w._sim_clock.sim_time_s)
+                return super().generate(messages)
+
+        class _SpeakingProto(_MockProto):
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                if self._n["human_calls"] == 0:
+                    self._last_human_say = "Which shelf do you mean?"
+                    return None
+                self._last_human_say = ""
+                return None
+
+        env_w = _MockEnv(frames_per_step=12)
+        proto_w = _SpeakingProto(max_ticks=5, human_responses=[])
+        backend_w = _SpeechWakeBackend(["$silent$", "$interrupt$The bottom shelf.", "$done$"])
+        args_w = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.0,
+            assistant_poll_interval_s=5.0,
+            tts_mode="estimated",
+            tts_words_per_second=10.0,  # short human utterance (~0.5s < 5.0s poll interval)
+            tts_base_overhead_s=0.0,
+            human_tts=True,
+        )
+        run_episode(
+            env_w,
+            proto_w,
+            backend_w,
+            _DummyLogger(),
+            args_w,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertGreaterEqual(len(poll_times), 2)
+        self.assertAlmostEqual(poll_times[0], 0.0, places=2)
+        # Second poll woke immediately after human speech (~0.5s), NOT waiting 5.0s!
+        self.assertLess(poll_times[1], 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

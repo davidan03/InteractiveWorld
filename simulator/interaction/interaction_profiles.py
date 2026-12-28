@@ -753,6 +753,8 @@ _DUPLEX_AWARE_ASSISTANT_RULES = """REAL-TIME FULL-DUPLEX SPOKEN DELIVERY RULES:
   it in the sink.").
 - Name objects and places with concrete visual anchors (e.g., "the green sponge", "the stainless
   counter"), never latency-fragile pronouns like "what you're holding" or "that one".
+- Never ask the person to read signs, labels, prices, or codes for you; direct them to walk closer
+  or look directly at the item so you can read it from the camera.
 - During an [In-flight check], output `$silent$` to continue, `$abort$` if newer frames nullify it,
   or `$interrupt$<update>` to replace; adapt briefly to `[Simultaneous talk-over]` notices.
 - Do not narrate, over-explain, or repeat already-known facts. If no new actionable guidance is

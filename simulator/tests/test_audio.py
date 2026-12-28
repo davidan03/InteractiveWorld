@@ -1909,6 +1909,34 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         restored = normalize_asr_acronyms(prepped)
         self.assertEqual(restored, text)
 
+    def test_spell_acronyms_preserves_product_words_and_normalizes_unicode_wer(self) -> None:
+        from simulator.interaction.audio import (
+            _TRAILING_DOT_SPAM_RE,
+            compute_word_error_rate,
+            prepare_text_for_tts,
+        )
+
+        src = "It says BREAD and MILK near AXO and HTML\u2014don\u2019t move the cart\u2019s box."
+        prepped = prepare_text_for_tts(src, mode="spell_acronyms")
+        self.assertIn("BREAD", prepped)
+        self.assertIn("MILK", prepped)
+        self.assertIn("A-X-O", prepped)
+        self.assertIn("H-T-M-L", prepped)
+        self.assertIn("don't", prepped)
+        self.assertIn("cart's", prepped)
+        self.assertNotIn("\u2019", prepped)
+        self.assertNotIn("\u2014", prepped)
+
+        wer = compute_word_error_rate(
+            "Check the cart\u2019s $2 label\u2014don\u2019t move.",
+            "Check the cart's $2 label - don't move.",
+        )
+        self.assertEqual(wer, 0.0)
+        self.assertEqual(
+            _TRAILING_DOT_SPAM_RE.sub(".", "Check the wall. . . . . .").strip(),
+            "Check the wall.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2608,6 +2608,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--per-interval", type=int, default=4)
     parser.add_argument("--max-frames", type=int, default=256)
     parser.add_argument("--frame-max-side", type=int, default=512)
+    parser.add_argument(
+        "--assistant-latest-frame-max-side",
+        type=int,
+        default=0,
+        help="optional higher max-side resolution for the final settled frame of each assistant turn (0 uses --frame-max-side)",
+    )
     parser.add_argument("--active-gpu", type=int, default=0)
     parser.add_argument(
         "--output-dir",

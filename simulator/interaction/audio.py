@@ -66,16 +66,35 @@ _COMMON_UPPER_WORDS: frozenset[str] = frozenset(
         "STOVE", "FRIDGE", "PANTRY", "CABINET", "DRAWER", "COUNTER", "ISLAND",
     }
 )
-_ACRONYM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z]{2,5})(?![A-Za-z0-9])")
+_ACRONYM_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Z]{2,3}|[BCDFGHJKLMNPQRSTVWXYZ]{4})(?![A-Za-z0-9])"
+)
 _DOT_SPELLED_RE = re.compile(r"\b([A-Z])(?:\.\s*([A-Z])){1,4}\.?(?![a-z])")
 _HYPHEN_SPELLED_RE = re.compile(r"\b([A-Z])(?:-([A-Z])){1,4}(?![A-Za-z])")
 _HYPHEN_PARTIAL_RE = re.compile(r"\b([A-Z])-([A-Z]{2,3})\b")
 _SPACE_SPELLED_RE = re.compile(r"\b([A-Z])(?:\s+([A-Z])){1,4}\b")
+_TRAILING_DOT_SPAM_RE = re.compile(r"(?:\s*\.\s*){3,}$")
+
+
+def _normalize_unicode_punct(text: str) -> str:
+    if not text:
+        return text
+    return (
+        text.replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2014", " - ")
+        .replace("\u2013", " - ")
+    )
 
 
 def prepare_text_for_tts(text: str, mode: str = "raw") -> str:
-    if mode != "spell_acronyms" or not text:
+    if not text:
         return text
+    cleaned = _normalize_unicode_punct(text)
+    if mode != "spell_acronyms":
+        return cleaned
 
     def _replace(match: re.Match[str]) -> str:
         tok = match.group(1)
@@ -83,7 +102,7 @@ def prepare_text_for_tts(text: str, mode: str = "raw") -> str:
             return tok
         return "-".join(tok)
 
-    return _ACRONYM_TOKEN_RE.sub(_replace, text)
+    return _ACRONYM_TOKEN_RE.sub(_replace, cleaned)
 
 
 def normalize_asr_acronyms(text: str) -> str:
@@ -419,8 +438,12 @@ _WHISPER_MODEL_CACHE: dict[tuple[str, str, bool], Any] = {}
 
 def compute_word_error_rate(reference: str, hypothesis: str) -> float:
     """Compute token-level word error rate (WER) on lowercased alphanumeric words."""
-    ref_words = re.findall(r"[a-z0-9']+", (reference or "").lower())
-    hyp_words = re.findall(r"[a-z0-9']+", (hypothesis or "").lower())
+    ref_words = re.findall(
+        r"[a-z0-9']+", _normalize_unicode_punct(reference or "").lower()
+    )
+    hyp_words = re.findall(
+        r"[a-z0-9']+", _normalize_unicode_punct(hypothesis or "").lower()
+    )
     if not ref_words:
         return 0.0 if not hyp_words else 1.0
     m, n = len(ref_words), len(hyp_words)
@@ -885,6 +908,15 @@ class WhisperTokenizerAdapter(AudioTokenizerAdapter):
             )
             sr = int(utterance.sample_rate or DEFAULT_SAMPLE_RATE)
             wav = _resample_float32_audio(wav, sr, 16000)
+            # Trim leading/trailing near-silence (with 100ms pad) to prevent Whisper
+            # end-of-utterance hallucinations (e.g. ". . . . ." or "Yo") on Kokoro tails.
+            if wav.size > 0:
+                nz = np.flatnonzero(np.abs(wav) > 0.008)
+                if nz.size > 0:
+                    pad = int(0.10 * 16000)
+                    start_i = max(0, int(nz[0]) - pad)
+                    end_i = min(wav.size, int(nz[-1]) + 1 + pad)
+                    wav = wav[start_i:end_i]
             segments, _ = model.transcribe(wav, **transcribe_kwargs)
             asr_text = " ".join(s.text.strip() for s in segments).strip()
         else:
@@ -897,6 +929,7 @@ class WhisperTokenizerAdapter(AudioTokenizerAdapter):
             finally:
                 tmp_path.unlink(missing_ok=True)
                 utterance.wav_path = ""
+        asr_text = _TRAILING_DOT_SPAM_RE.sub(".", asr_text).strip()
         if self.config.asr_normalize_acronyms:
             asr_text = normalize_asr_acronyms(asr_text)
         utterance.asr_text = asr_text

@@ -1022,6 +1022,9 @@ def build_protocol(args: argparse.Namespace) -> IsaacAgentLoop:
         str(getattr(args, "orchestrate_human_turn_guard", "on")) == "on"
     )
     proto.frame_max_side = int(args.frame_max_side)
+    proto.assistant_latest_frame_max_side = int(
+        getattr(args, "assistant_latest_frame_max_side", 0) or 0
+    )
     proto.per_interval = int(args.per_interval)
     proto.max_frames = int(args.max_frames)
     proto.max_turn_tokens = int(args.assistant_tokens)
@@ -3288,10 +3291,23 @@ def run_episode(  # noqa: C901
                                 rep_meta: dict[str, Any] = {"superseded_in_flight": True}
                                 if rep_audio_utt is not None:
                                     rep_meta["audio"] = rep_audio_utt.summary_dict()
+                                rep_eff_gen_s = recheck_gen_s
+                                rep_ttft_fn = getattr(backend, "last_ttft_s", None)
+                                rep_ttft = rep_ttft_fn() if callable(rep_ttft_fn) else None
+                                if (
+                                    bool(getattr(args, "assistant_stream_ttft", False))
+                                    and isinstance(rep_ttft, (int, float))
+                                    and rep_ttft > 0.0
+                                    and rep_out.get("mode") not in {"silence", "done"}
+                                    and str(rep_out.get("say") or "").strip()
+                                ):
+                                    rep_eff_gen_s = min(recheck_gen_s, float(rep_ttft))
+                                    rep_meta["ttft_s"] = round(float(rep_ttft), 4)
+                                    rep_meta["full_gen_s"] = round(recheck_gen_s, 4)
                                 rep_item = sim_clock.schedule_response(
                                     tick=tick,
                                     a_out=rep_out,
-                                    measured_gen_s=recheck_gen_s,
+                                    measured_gen_s=rep_eff_gen_s,
                                     speech_duration_s=rep_speech_s,
                                     raw=recheck_raw,
                                     decision_raw=recheck_raw,
@@ -3413,6 +3429,7 @@ def run_episode(  # noqa: C901
             sim_clock.enabled
             and sim_clock.config.assistant_poll_interval_s > 0.0
             and not sim_clock.is_assistant_poll_due()
+            and not str(getattr(proto, "_last_human_say", "") or "").strip()
         ):
             assistant_poll_skipped = True
             assistant_in_flight_wait = True
