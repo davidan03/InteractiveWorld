@@ -85,6 +85,35 @@ class InteractiveHumanGatewayTest(unittest.TestCase):
         self.assertIn("Put <mug> on <prep_table>", view["assistant_say"])
         self.assertEqual(view["visible_objects"], ["mug", "prep_table", "towel"])
 
+        tp_req = {
+            "system": "TaskPack human",
+            "messages": [
+                {
+                    "role": "user",
+                    "text": (
+                        "TASK CONTEXT: Find oil.\n"
+                        "NEW ASSISTANT SPEECH: (none)\n"
+                        'ASSISTANT CURRENTLY SPEAKING (live streaming, heard so far): "Head to the..."\n'
+                    ),
+                }
+            ],
+        }
+        tp_view = extract_turn_view(tp_req)
+        self.assertNotIn("NEW ASSISTANT SPEECH: (none)", tp_view["assistant_say"])
+        self.assertIn("ASSISTANT CURRENTLY SPEAKING", tp_view["assistant_say"])
+
+        tp_req2 = {
+            "system": "TaskPack human",
+            "messages": [
+                {
+                    "role": "user",
+                    "text": 'NEW ASSISTANT SPEECH: "Turn left toward the cabinet."\n',
+                }
+            ],
+        }
+        tp_view2 = extract_turn_view(tp_req2)
+        self.assertIn("Turn left toward the cabinet.", tp_view2["assistant_say"])
+
     def test_localhost_http_web_ui_audio_probe_and_turn_submission(self) -> None:
         with InteractiveHumanGateway(host="127.0.0.1", port=0, mode="web", timeout_s=10.0) as gw:
             # 1. Probe answers immediately without blocking

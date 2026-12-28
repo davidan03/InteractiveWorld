@@ -73,11 +73,16 @@ def extract_turn_view(request: Mapping[str, Any]) -> dict[str, Any]:
     assistant_lines: list[str] = []
     for line in user_text.splitlines():
         s = line.strip()
+        low = s.lower()
         if (
-            s.startswith("Assistant:")
-            or s.startswith("ASSISTANT:")
-            or s.startswith("[Assistant is currently speaking")
-            or s.startswith("New assistant speech:")
+            low.startswith("assistant:")
+            or low.startswith("[assistant is currently speaking")
+            or low.startswith("assistant currently speaking")
+            or low.startswith("the assistant just said:")
+            or (
+                low.startswith("new assistant speech:")
+                and low != "new assistant speech: (none)"
+            )
         ):
             assistant_lines.append(s)
     assistant_say = "\n".join(assistant_lines).strip()

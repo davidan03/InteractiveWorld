@@ -3152,6 +3152,102 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertEqual(guard2, "")
         self.assertEqual(loop._last_human_say, "")
 
+    def test_v2_prompt_audit_fixes(self) -> None:
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+        from simulator.interaction.interaction_profiles import assistant_system
+
+        proto = object.__new__(IsaacAgentLoop)
+        proto._transcript = []
+        proto._n = {"ticks": 1, "human_calls": 0}
+        proto._error_turn = None
+        proto._error_mode = "normal"
+        proto._human_policy_mode = "natural"
+        proto.frame_max_side = 0
+
+        # 1. TaskPack live streaming replaces contradictory tail & NEW ASSISTANT SPEECH: (none)
+        stream_obs = {
+            "task": "find_oil",
+            "interaction_family": "FIND",
+            "interaction_task_context": "Find the sesame oil.",
+            "interaction_turn_source": "idle",
+            "interaction_active_instruction": "",
+            "_interaction_streaming_speech": True,
+            "_interaction_barge_in_partial_say": "Yes, head to the silver",
+        }
+        txt = proto._interaction_human_user_text(
+            stream_obs, "", ["cabinet_1"], {"cabinet_1": "silver cabinet"}, False, []
+        )
+        self.assertNotIn("NEW ASSISTANT SPEECH: (none)", txt)
+        self.assertIn("NEW ASSISTANT SPEECH: (in progress", txt)
+        self.assertIn("While live streaming, leave both <action> and <speak> empty", txt)
+        self.assertNotIn("Otherwise, if there is no safe action", txt)
+
+        # Non-streaming TaskPack prompt stays unchanged
+        non_stream_obs = {
+            "task": "find_oil",
+            "interaction_family": "FIND",
+            "interaction_task_context": "Find the sesame oil.",
+            "interaction_turn_source": "idle",
+            "interaction_active_instruction": "",
+        }
+        plain_txt = proto._interaction_human_user_text(
+            non_stream_obs, "", ["cabinet_1"], {"cabinet_1": "silver cabinet"}, False, []
+        )
+        self.assertIn("NEW ASSISTANT SPEECH: (none)", plain_txt)
+        self.assertIn("Otherwise, if there is no safe action", plain_txt)
+
+        # 2. Generic live streaming replaces contradictory "either may be empty, but not both"
+        _, gen_stream, _ = proto._human_prompt(
+            {
+                "task": "tidy",
+                "_interaction_streaming_speech": True,
+                "_interaction_barge_in_partial_say": "Put the red mug",
+            },
+            "",
+            ["mug_1"],
+            {"mug_1": "red mug"},
+            False,
+            [],
+            "Put",
+        )
+        self.assertNotIn("either may be empty, but not both", gen_stream)
+        self.assertNotIn("The assistant has said nothing since your last action.", gen_stream)
+        self.assertIn("While live streaming, leave both <action> and <speak> empty", gen_stream)
+
+        # 3. Preempted manipulation uses PREEMPTED MID-MANIPULATION (not MID-WALK)
+        manip_txt = proto._interaction_human_user_text(
+            {
+                **non_stream_obs,
+                "_interaction_preempted_manip": "[Grab] <mug_1> (1)",
+            },
+            "Wait!",
+            ["mug_1"],
+            {"mug_1": "red mug"},
+            False,
+            [],
+        )
+        self.assertIn("PREEMPTED MID-MANIPULATION", manip_txt)
+        self.assertNotIn("PREEMPTED MID-WALK", manip_txt)
+
+        # 4. Assistant system_note is not wrapped as "The person says:"
+        msgs = proto._assistant_messages(
+            {"task": "tidy"},
+            first=False,
+            frames=[],
+            system_note="[In-flight check: You are currently saying: 'Hi'.]",
+        )
+        texts = [c["text"] for c in msgs[0]["content"] if c.get("type") == "text"]
+        self.assertTrue(any(t.startswith("[In-flight check:") for t in texts))
+        self.assertFalse(any('The person says: "[In-flight check:' in t for t in texts))
+
+        # 5. Duplex-aware assistant prompt includes $abort$ and omits autonomous nav on NARRATE
+        find_sys = assistant_system("FIND", duplex_aware=True)
+        narrate_sys = assistant_system("NARRATE", duplex_aware=True)
+        self.assertIn("$abort$", find_sys)
+        self.assertIn("destination-level navigation", find_sys)
+        self.assertIn("$abort$", narrate_sys)
+        self.assertNotIn("destination-level navigation", narrate_sys)
+
 
 if __name__ == "__main__":
     unittest.main()

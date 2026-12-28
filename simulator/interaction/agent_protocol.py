@@ -495,6 +495,7 @@ class IsaacAgentLoop:
         audio_wav_b64: str | list[str] = "",
         audio_only_boundary: bool = False,
         barge_in_notice: str = "",
+        system_note: str = "",
     ) -> list[dict]:
         """Build this tick's assistant chat turn from the PIXEL observation: this command's (downscaled) FPV
         frames (obs["frames"], 1..n uniformly sampled across the motion) as images + a terse text marker and
@@ -550,6 +551,8 @@ class IsaacAgentLoop:
                 else "The person says"
             )
             content.append({"type": "text", "text": f'{prefix}: "{heard}"'})
+        if system_note:
+            content.append({"type": "text", "text": system_note})
         duplex_aware = bool(getattr(self, "_duplex_aware_assistant", False))
         sim_clock = getattr(self, "_sim_clock", None)
         if duplex_aware and sim_clock is not None and sim_clock.enabled:
@@ -799,10 +802,18 @@ class IsaacAgentLoop:
                 "speech field contains an unfinished motor request."
             )
         elif source in {"watch_opening", "watch_default"}:
-            current_directive = (
-                "Continue the no-advice plan by emitting exactly the current intended action. "
-                "Do not evaluate, repair, or reorder it."
-            )
+            if bool(obs.get("_interaction_streaming_speech")) and str(
+                obs.get("_interaction_barge_in_partial_say") or ""
+            ).strip():
+                current_directive = (
+                    "Assistant is speaking live: react immediately to an urgent stop/warning, "
+                    "otherwise continue the current intended action with <speak> empty."
+                )
+            else:
+                current_directive = (
+                    "Continue the no-advice plan by emitting exactly the current intended action. "
+                    "Do not evaluate, repair, or reorder it."
+                )
         elif source == "idle":
             current_directive = "Wait silently with no motor action."
         else:
@@ -1180,25 +1191,29 @@ class IsaacAgentLoop:
                     "action; do not add another. Do not mechanically replay a step the Assistant "
                     "has replaced or reconstruct that old step's prerequisites. "
                 )
+        preempted_manip = str(obs.get("_interaction_preempted_manip") or "").strip()
         preempted_walk = str(obs.get("_interaction_preempted_walk") or "").strip()
-        preempted_walk_block = (
-            f'CURRENT ACTION: "{preempted_walk}" — PREEMPTED MID-WALK '
-            "(you stopped midway along the path when the assistant spoke; choose your "
-            "next action from your current position and do not assume the walk finished).\n"
-            if preempted_walk
-            else ""
-        )
-        if barge_in_partial and streaming_speech:
+        if preempted_manip:
+            preempted_walk_block = (
+                f'CURRENT ACTION: "{preempted_manip}" — PREEMPTED MID-MANIPULATION '
+                "(cancelled before committing; do not assume it completed).\n"
+            )
+        elif preempted_walk:
+            preempted_walk_block = (
+                f'CURRENT ACTION: "{preempted_walk}" — PREEMPTED MID-WALK '
+                "(you stopped midway along the path when the assistant spoke; choose your "
+                "next action from your current position and do not assume the walk finished).\n"
+            )
+        else:
+            preempted_walk_block = ""
+        is_live_streaming = bool(barge_in_partial and streaming_speech)
+        if is_live_streaming:
             barge_in_block = (
                 f'ASSISTANT CURRENTLY SPEAKING (live streaming, heard so far): "{barge_in_partial}..."\n'
-                "LIVE STREAMING SPEECH: The assistant is STILL SPEAKING right now (not cut off). "
-                "NEVER ask 'Could you finish the instruction?' or interrupt just because the sentence "
-                "is unfinished. If what you already heard is an urgent warning/stop signal (e.g. 'Stop', "
-                "'Wait', 'Don't...') or already gives a clear actionable physical change while you are "
-                "moving, react immediately in <action> (for example [Wait] to halt a mistake) with "
-                "<speak> empty so the assistant can finish talking. Otherwise leave <speak> empty to "
-                "let them finish; speak in <speak> ONLY to barge in if what you heard is factually wrong "
-                "or already done.\n"
+                "LIVE STREAMING SPEECH (overrides any rule to ask to finish or ask what's next): "
+                "The assistant is still speaking—do not ask what to do next or ask them to finish. "
+                "Leave <speak> empty to let them finish (barge in only if factually wrong or already done). "
+                "Act immediately in <action> only on a clear stop/warning or actionable physical change.\n"
             )
         elif barge_in_partial:
             barge_in_block = (
@@ -1224,7 +1239,11 @@ class IsaacAgentLoop:
             + (
                 f'NEW ASSISTANT SPEECH: "{heard}"\n'
                 if heard
-                else "NEW ASSISTANT SPEECH: (none)\n"
+                else (
+                    "NEW ASSISTANT SPEECH: (in progress — live streaming below)\n"
+                    if is_live_streaming
+                    else "NEW ASSISTANT SPEECH: (none)\n"
+                )
             )
             + barge_in_block
             + (
@@ -1264,8 +1283,13 @@ class IsaacAgentLoop:
             + watch_turn_policy
             + "For a WATCH planned speech turn, emit no action and say only the supplied sentence. "
             + action_policy
-            + " On a WATCH idle turn, leave both <action> and <speak> empty and wait. Otherwise, if "
-            "there is no safe action, leave <action> empty and say what you need."
+            + (
+                " While live streaming, leave both <action> and <speak> empty to keep listening "
+                "unless reacting to a clear stop/warning or factual error."
+                if is_live_streaming
+                else " On a WATCH idle turn, leave both <action> and <speak> empty and wait. Otherwise, if "
+                "there is no safe action, leave <action> empty and say what you need."
+            )
             + (
                 f"\n\n{_NATURAL_ASK_HUMAN_GATE if natural_mode else ASK_HUMAN_PER_TURN_GATE}"
                 if interaction_family == "ASK"
@@ -1476,24 +1500,30 @@ class IsaacAgentLoop:
         if human_persona is not None:
             system = f"{system}\n\n{human_persona.human_card()}"
         heard = assistant_say.strip()[:300]
+        preempted_manip = str(obs.get("_interaction_preempted_manip") or "").strip()
         preempted_walk = str(obs.get("_interaction_preempted_walk") or "").strip()
-        preempted_walk_block = (
-            f'CURRENT ACTION: "{preempted_walk}" — PREEMPTED MID-WALK '
-            "(you stopped midway along the path when the assistant spoke; choose your "
-            "next action from your current position and do not assume the walk finished).\n"
-            if preempted_walk
-            else ""
-        )
+        if preempted_manip:
+            preempted_walk_block = (
+                f'CURRENT ACTION: "{preempted_manip}" — PREEMPTED MID-MANIPULATION '
+                "(cancelled before committing; do not assume it completed).\n"
+            )
+        elif preempted_walk:
+            preempted_walk_block = (
+                f'CURRENT ACTION: "{preempted_walk}" — PREEMPTED MID-WALK '
+                "(you stopped midway along the path when the assistant spoke; choose your "
+                "next action from your current position and do not assume the walk finished).\n"
+            )
+        else:
+            preempted_walk_block = ""
         barge_in_partial = str(obs.get("_interaction_barge_in_partial_say") or "").strip()
         streaming_speech = bool(obs.get("_interaction_streaming_speech"))
-        if barge_in_partial and streaming_speech:
+        is_live_streaming = bool(barge_in_partial and streaming_speech)
+        if is_live_streaming:
             barge_in_block = (
                 f'ASSISTANT CURRENTLY SPEAKING (live streaming, heard so far): "{barge_in_partial}..."\n'
-                "LIVE STREAMING SPEECH: The assistant is STILL SPEAKING right now (not cut off). "
-                "NEVER ask them to finish or interrupt just because the sentence is unfinished. If what "
-                "you already heard is an urgent stop/warning while you are moving, react immediately in "
-                "<action> with <speak> empty so they can finish talking; otherwise leave <speak> empty "
-                "to let them finish.\n"
+                "LIVE STREAMING SPEECH: The assistant is still speaking—do not ask what's next or ask "
+                "them to finish. Leave <speak> empty to let them finish; react in <action> immediately "
+                "only on a clear stop/warning.\n"
             )
         elif barge_in_partial:
             barge_in_block = (
@@ -1512,7 +1542,11 @@ class IsaacAgentLoop:
             + (
                 f'The assistant just said: "{heard}"\n'
                 if heard
-                else "The assistant has said nothing since your last action.\n"
+                else (
+                    ""
+                    if is_live_streaming
+                    else "The assistant has said nothing since your last action.\n"
+                )
             )
             + barge_in_block
             + f"{self._grammar_generic(put_verb)}\n"
@@ -1521,7 +1555,13 @@ class IsaacAgentLoop:
                 if getattr(self, "_last_cmd_error", "")
                 else ""
             )
-            + "Reply with <reasoning>, then <action>, then <speak>. <action> may hold the short sequence of commands that carries out what the assistant asked -- they run one at a time. Both blocks must be present; either may be empty, but not both. If <action> is empty, <speak> must name what stopped you."
+            + (
+                "Reply with <reasoning>, then <action>, then <speak>. While live streaming, leave "
+                "both <action> and <speak> empty to keep listening unless reacting to a stop/warning "
+                "or factual error."
+                if is_live_streaming
+                else "Reply with <reasoning>, then <action>, then <speak>. <action> may hold the short sequence of commands that carries out what the assistant asked -- they run one at a time. Both blocks must be present; either may be empty, but not both. If <action> is empty, <speak> must name what stopped you."
+            )
         )
         return (system, user_text, "")
 

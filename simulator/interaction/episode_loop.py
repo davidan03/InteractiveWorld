@@ -2148,6 +2148,10 @@ def _interaction_human_command(
         human_observation["_interaction_preempted_walk"] = str(
             observation["_interaction_preempted_walk"]
         )
+    if observation.get("_interaction_preempted_manip"):
+        human_observation["_interaction_preempted_manip"] = str(
+            observation["_interaction_preempted_manip"]
+        )
     model_transcript_start = len(proto._transcript)
     try:
         command, row = _model_interaction_human_command(
@@ -2969,6 +2973,7 @@ def run_episode(  # noqa: C901
     active_walk_cmd_before_qual: str | None = None
     active_walk_trace: dict[str, object] | None = None
     preempted_walk_cmd: str = ""
+    preempted_manip_cmd: str = ""
     last_preempt_dispatch_tick: int | None = None
     active_walk_triggered_by_dispatch_tick: int | None = None
     pending_delivered_say_after_walk: str = ""
@@ -3155,14 +3160,27 @@ def run_episode(  # noqa: C901
                             if interaction is not None
                             else (assistant_obs(obs, goal_text) if goal_text else obs)
                         )
-                        recheck_msgs = _with_declare_clause(
-                            proto._assistant_messages(
-                                recheck_view,
-                                first=False,
-                                frames=recheck_frames,
-                                heard=recheck_note,
+                        import inspect as _inspect
+
+                        _am_params = _inspect.signature(proto._assistant_messages).parameters
+                        if "system_note" in _am_params:
+                            recheck_msgs = _with_declare_clause(
+                                proto._assistant_messages(
+                                    recheck_view,
+                                    first=False,
+                                    frames=recheck_frames,
+                                    system_note=recheck_note,
+                                )
                             )
-                        )
+                        else:
+                            recheck_msgs = _with_declare_clause(
+                                proto._assistant_messages(
+                                    recheck_view,
+                                    first=False,
+                                    frames=recheck_frames,
+                                    heard=recheck_note,
+                                )
+                            )
                         t_rc0 = time.perf_counter()
                         recheck_raw = backend.generate(recheck_msgs)
                         recheck_gen_s = proto._tadd("t_gen_s", t_rc0)
@@ -3849,7 +3867,10 @@ def run_episode(  # noqa: C901
                     ) + len(proto._pending_cmds)
                     proto._pending_cmds = []
                 proto._pending_human_say = ""
-                preempted_walk_cmd = active_walk_cmd
+                if active_walk_is_manip:
+                    preempted_manip_cmd = active_walk_cmd
+                else:
+                    preempted_walk_cmd = active_walk_cmd
                 if not assistant_delivered_speech and partial_dispatch_tick is not None:
                     last_preempt_dispatch_tick = partial_dispatch_tick
                 active_walk_cmd = None
@@ -3985,19 +4006,20 @@ def run_episode(  # noqa: C901
         elif interaction is not None:
             try:
                 pass_preempted = bool(
-                    preempted_walk_cmd
+                    (preempted_walk_cmd or preempted_manip_cmd)
                     and not (
                         bool(a_out.get("_in_flight_wait"))
                         and not a_out.get("partial_say")
                     )
                 )
-                turn_obs = (
-                    {**obs, "_interaction_preempted_walk": preempted_walk_cmd}
-                    if pass_preempted
-                    else obs
-                )
+                turn_obs = dict(obs) if pass_preempted else obs
                 if pass_preempted:
-                    preempted_walk_cmd = ""
+                    if preempted_walk_cmd:
+                        turn_obs["_interaction_preempted_walk"] = preempted_walk_cmd
+                        preempted_walk_cmd = ""
+                    if preempted_manip_cmd:
+                        turn_obs["_interaction_preempted_manip"] = preempted_manip_cmd
+                        preempted_manip_cmd = ""
                 t_ih0 = time.perf_counter()
                 cmd, from_queue, interaction_turn = _interaction_human_command(
                     proto, interaction, turn_obs, a_out, human_frames
@@ -4085,11 +4107,20 @@ def run_episode(  # noqa: C901
                         "_interaction_preempted_walk": preempted_walk_cmd,
                     }
                     preempted_walk_cmd = ""
+                if preempted_manip_cmd:
+                    base_human_obs = {
+                        **base_human_obs,
+                        "_interaction_preempted_manip": preempted_manip_cmd,
+                    }
+                    preempted_manip_cmd = ""
+                gen_say = (
+                    a_out.get("say", "")
+                    if (a_out.get("_streaming_speech") and a_out.get("partial_prefix"))
+                    else (a_out.get("say", "") or a_out.get("partial_say", ""))
+                )
                 cmd = proto._human_command(
                     base_human_obs,
-                    proto._merge_carried_say(
-                        a_out.get("say", "") or a_out.get("partial_say", "")
-                    ),
+                    proto._merge_carried_say(gen_say),
                     human_frames,
                 )
                 proto._n["human_calls"] += 1

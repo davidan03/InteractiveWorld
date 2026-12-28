@@ -737,6 +737,13 @@ def profile_for(family: str) -> InteractionProfile:
         ) from exc
 
 
+_DUPLEX_AWARE_NAV_BULLET = (
+    "- Use destination-level navigation: when the person needs to move to another room or piece of\n"
+    "  furniture, name the destination landmark directly (e.g., \"go to the bedroom cabinet\", \"walk to\n"
+    "  the living room coffee table\") rather than micro-steering every turn and forward step—the person\n"
+    "  can navigate around furniture autonomously to any named landmark.\n"
+)
+
 _DUPLEX_AWARE_ASSISTANT_RULES = """REAL-TIME FULL-DUPLEX SPOKEN DELIVERY RULES:
 - Your spoken replies are played aloud in real time (~2.5 words/sec) while the person keeps moving.
 - Keep every spoken utterance concise and direct (1-2 short sentences, ~10-25 words) so it
@@ -746,10 +753,8 @@ _DUPLEX_AWARE_ASSISTANT_RULES = """REAL-TIME FULL-DUPLEX SPOKEN DELIVERY RULES:
   it in the sink.").
 - Name objects and places with concrete visual anchors (e.g., "the green sponge", "the stainless
   counter"), never latency-fragile pronouns like "what you're holding" or "that one".
-- Use destination-level navigation: when the person needs to move to another room or piece of
-  furniture, name the destination landmark directly (e.g., "go to the bedroom cabinet", "walk to
-  the living room coffee table") rather than micro-steering every turn and forward step—the person
-  can navigate around furniture autonomously to any named landmark.
+- During an [In-flight check], output `$silent$` to continue, `$abort$` if newer frames nullify it,
+  or `$interrupt$<update>` to replace; adapt briefly to `[Simultaneous talk-over]` notices.
 - Do not narrate, over-explain, or repeat already-known facts. If no new actionable guidance is
   needed right now, output `$silent$`."""
 
@@ -758,7 +763,13 @@ def assistant_system(family: str, *, duplex_aware: bool = False) -> str:
     profile = profile_for(family)
     base = f"{_ASSISTANT_BASE}\n{profile.assistant_rules}"
     if duplex_aware:
-        return f"{base}\n\n{_DUPLEX_AWARE_ASSISTANT_RULES}"
+        rules = _DUPLEX_AWARE_ASSISTANT_RULES
+        if profile.family != "NARRATE":
+            rules = rules.replace(
+                "- During an [In-flight check]",
+                f"{_DUPLEX_AWARE_NAV_BULLET}- During an [In-flight check]",
+            )
+        return f"{base}\n\n{rules}"
     return base
 
 
