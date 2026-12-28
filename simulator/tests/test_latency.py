@@ -3152,6 +3152,20 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertEqual(guard2, "")
         self.assertEqual(loop._last_human_say, "")
 
+        # Silent listening during GUIDE streaming with an active instruction must not trigger mute block
+        guide_obs = {
+            "interaction_turn_source": "assistant_active",
+            "interaction_active_instruction": "Place the red box on the bottom shelf.",
+            "_interaction_streaming_speech": True,
+            "_interaction_barge_in_partial_say": "Wait, put it on the",
+        }
+        cmds3, guard3 = IsaacAgentLoop._apply_interaction_human_policy(
+            loop, guide_obs, "GUIDE", []
+        )
+        self.assertEqual(cmds3, [])
+        self.assertEqual(guard3, "")
+        self.assertEqual(loop._last_human_say, "")
+
     def test_v2_prompt_audit_fixes(self) -> None:
         from simulator.interaction.agent_protocol import IsaacAgentLoop
         from simulator.interaction.interaction_profiles import assistant_system
