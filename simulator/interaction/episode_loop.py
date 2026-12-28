@@ -2853,16 +2853,18 @@ def run_episode(  # noqa: C901
         or bool(getattr(args, "assistant_native_audio_out", False))
     ) and audio_channel.enabled:
         setattr(backend, "native_audio_out", True)
+    if bool(getattr(args, "assistant_stream_ttft", False)):
+        setattr(backend, "stream_ttft", True)
 
     max_loop_ticks = (
         proto.max_ticks
         + recovery_budget.allowance
         + (proto.max_ticks * 2 if sim_clock.enabled else 0)
         + (proto.max_ticks * 12 if sim_clock.config.action_chunk_s > 0.0 else 0)
-        + (proto.max_ticks * 12 if sim_clock.config.manip_chunk_s > 0.0 else 0)
+        + (proto.max_ticks * 16 if sim_clock.config.manip_chunk_s > 0.0 else 0)
         + (proto.max_ticks * 4 if sim_clock.config.assistant_poll_interval_s > 0.0 else 0)
         + (
-            proto.max_ticks * 12
+            proto.max_ticks * 16
             if sim_clock.config.streaming_speech and sim_clock.config.streaming_word_by_word
             else (proto.max_ticks * 4 if sim_clock.config.streaming_speech else 0)
         )
@@ -3111,23 +3113,36 @@ def run_episode(  # noqa: C901
                 human_frame_batches.append(list(human_handed))
                 fresh_frames = False
             else:
-                # Mid-turn assistant self-abort / supersede check when newer frames arrive.
+                # Mid-turn assistant self-abort / supersede check when newer actions & frames arrive.
                 self_aborted_this_tick = False
+                _cur_if_chk = sim_clock.in_flight
+                _non_wait_cmds_chk = (
+                    [
+                        c
+                        for c in _cur_if_chk.commands_while_inflight
+                        if not str(c).strip().lower().startswith("[wait]")
+                    ]
+                    if _cur_if_chk is not None
+                    else []
+                )
                 if (
                     sim_clock.config.assistant_self_abort
-                    and sim_clock.in_flight is not None
+                    and _cur_if_chk is not None
                     and sim_clock.is_assistant_poll_due()
-                    and tick > sim_clock.in_flight.dispatched_at_tick
-                    and sim_clock.in_flight.last_abort_check_tick != tick
+                    and tick > _cur_if_chk.dispatched_at_tick
+                    and _cur_if_chk.last_abort_check_tick != tick
                     and fresh_frames
                     and assistant_pending_intervals
                     >= sim_clock.config.assistant_abort_min_frames
-                    and str(sim_clock.in_flight.a_out.get("mode") or "silence")
+                    and len(_non_wait_cmds_chk) > _cur_if_chk.last_abort_check_cmd_count
+                    and _cur_if_chk.played_fraction(sim_clock.sim_time_s) < 0.85
+                    and str(_cur_if_chk.a_out.get("mode") or "silence")
                     not in {"silence", "done"}
-                    and bool(str(sim_clock.in_flight.a_out.get("say") or "").strip())
+                    and bool(str(_cur_if_chk.a_out.get("say") or "").strip())
                 ):
-                    cur_if = sim_clock.in_flight
+                    cur_if = _cur_if_chk
                     cur_if.last_abort_check_tick = tick
+                    cur_if.last_abort_check_cmd_count = len(_non_wait_cmds_chk)
                     a_cap_rc = int(getattr(args, "assistant_frame_cap", 0) or 0)
                     recheck_frames, _ = _assistant_frame_batch(
                         fb, tick, True, interaction, a_cap_rc
@@ -3638,10 +3653,26 @@ def run_episode(  # noqa: C901
                     if audio_utt.asr_text is not None:
                         a_out = {**a_out, "say": audio_utt.delivered_text()}
             if sim_clock.enabled:
+                effective_gen_s = gen_elapsed_s
+                last_ttft_fn = getattr(backend, "last_ttft_s", None)
+                ttft_s = last_ttft_fn() if callable(last_ttft_fn) else None
+                if (
+                    bool(getattr(args, "assistant_stream_ttft", False))
+                    and isinstance(ttft_s, (int, float))
+                    and ttft_s > 0.0
+                    and a_out.get("mode") not in {"silence", "done"}
+                    and str(a_out.get("say") or "").strip()
+                ):
+                    effective_gen_s = min(gen_elapsed_s, float(ttft_s))
+                    turn_metadata = {
+                        **turn_metadata,
+                        "ttft_s": round(float(ttft_s), 4),
+                        "full_gen_s": round(gen_elapsed_s, 4),
+                    }
                 in_flight_item = sim_clock.schedule_response(
                     tick=tick,
                     a_out=a_out,
-                    measured_gen_s=gen_elapsed_s,
+                    measured_gen_s=effective_gen_s,
                     speech_duration_s=speech_dur_s,
                     raw=raw,
                     decision_raw=decision_raw,
@@ -3960,7 +3991,7 @@ def run_episode(  # noqa: C901
         ):
             if sim_clock.has_in_flight:
                 if sim_clock.config.streaming_speech:
-                    wait_s = sim_clock.advance_for_streaming_wait()
+                    wait_s = sim_clock.advance_for_streaming_wait(idle=True)
                 else:
                     wait_s = sim_clock.advance_for_idle_wait()
                 _wait_marker = (
@@ -4363,7 +4394,11 @@ def run_episode(  # noqa: C901
             pending_human_speech_dt_s = 0.0
             if sim_clock.enabled and sim_clock.has_in_flight:
                 if sim_clock.config.streaming_speech:
-                    wait_s = sim_clock.advance_for_streaming_wait()
+                    _idle_stream = (
+                        interaction is None
+                        or str(getattr(interaction, "family", "") or "").upper() != "WATCH"
+                    )
+                    wait_s = sim_clock.advance_for_streaming_wait(idle=_idle_stream)
                 else:
                     wait_s = sim_clock.advance_for_idle_wait()
                 if not popped_ready_silence:

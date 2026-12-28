@@ -3262,6 +3262,148 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertIn("$abort$", narrate_sys)
         self.assertNotIn("destination-level navigation", narrate_sys)
 
+    def test_self_abort_gated_on_new_non_wait_action_and_not_near_end(self) -> None:
+        recheck_calls = 0
+
+        class _CountingAbortBackend(_MockBackend):
+            def should_abort_inflight(self, _if, _frames, _obs, _tick: int) -> str:
+                nonlocal recheck_calls
+                recheck_calls += 1
+                return "$interrupt$Updated."
+
+        # Zero real actions (human only [Wait]s) must NOT trigger self-abort livelock
+        env = _MockEnv(frames_per_step=12)  # 1.0s per Wait
+        proto = _MockProto(max_ticks=6, human_responses=["[Wait]"] * 6)
+        backend = _CountingAbortBackend(
+            ["$interrupt$Head to the silver cabinet in the living room.", "$done$"]
+        )
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=4.0,
+            assistant_poll_interval_s=1.0,
+            assistant_self_abort=True,
+            tts_mode="estimated",
+            tts_words_per_second=2.0,
+            tts_base_overhead_s=0.0,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(recheck_calls, 0)
+        self.assertEqual(proto._sim_clock.summary().get("self_abort_count", 0), 0)
+
+    def test_silent_delivery_excluded_from_spoken_timeliness_and_adaptive_streaming(self) -> None:
+        cfg = LatencyConfig(
+            mode="fixed",
+            fixed_delay_s=2.0,
+            streaming_speech=True,
+            streaming_word_by_word=True,
+            streaming_words_per_step=3,
+            streaming_idle_words_per_step=6,
+        )
+        clk = SimulationClock(cfg)
+        clk.schedule_response(
+            tick=0,
+            a_out={"mode": "silence", "say": "", "done": False},
+            measured_gen_s=2.0,
+            speech_duration_s=0.0,
+        )
+        clk.advance_for_idle_wait()
+        popped = clk.pop_ready_response(1)
+        assert popped is not None
+        _, rec = popped
+        self.assertFalse(rec["spoken"])
+        self.assertIsNone(rec["timeliness_score"])
+        self.assertIsNone(rec["completion_timeliness_score"])
+        summ = clk.summary()
+        self.assertEqual(summ["silent_decisions_count"], 1)
+        self.assertEqual(summ["spoken_deliveries_count"], 0)
+
+        # Adaptive streaming: idle=True advances 6 words, idle=False advances 3 words
+        words = " ".join(f"w{i}" for i in range(12))
+        clk.schedule_response(
+            tick=2,
+            a_out={"mode": "interrupt", "say": words, "done": False},
+            measured_gen_s=0.0,
+            speech_duration_s=12.0,  # 1s per word
+        )
+        # First advance past 2.0s fixed inference + 3 words (idle=False) -> 2.0 + 3.0 = 5.0s
+        dt_active = clk.advance_for_streaming_wait(idle=False)
+        self.assertAlmostEqual(dt_active, 5.0, places=3)
+        # Next advance with idle=True -> 6 words = 6.0s
+        dt_idle = clk.advance_for_streaming_wait(idle=True)
+        self.assertAlmostEqual(dt_idle, 6.0, places=3)
+
+    def test_openai_sse_stream_ttft_localhost_server_and_onset_wiring(self) -> None:
+        import json as _json
+        import threading
+        import time as _time
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from simulator.interaction.assistant_backend import ProviderAssistant
+
+        seen_stream_flags: list[bool] = []
+
+        class _SSEHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = _json.loads(self.rfile.read(n).decode("utf-8"))
+                seen_stream_flags.append(bool(body.get("stream")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunks = [
+                    {"choices": [{"delta": {"content": "$interrupt$"}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"content": "Turn "}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"content": "left now."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 4}},
+                ]
+                for idx, ch in enumerate(chunks):
+                    if idx == 1:
+                        _time.sleep(0.05)  # TTFT ~0.05s
+                    if idx == 2:
+                        _time.sleep(0.25)  # full completion ~0.30s
+                    self.wfile.write(f"data: {_json.dumps(ch)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        srv = HTTPServer(("127.0.0.1", 0), _SSEHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            asst = ProviderAssistant(
+                "openai-compatible",
+                model="test-model",
+                base_url=f"http://127.0.0.1:{port}/v1",
+            )
+            asst.stream_ttft = True
+            t0 = _time.perf_counter()
+            reply = asst.generate(
+                [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                ]
+            )
+            full_dt = _time.perf_counter() - t0
+            self.assertEqual(reply, "$interrupt$Turn left now.")
+            self.assertEqual(seen_stream_flags, [True])
+            ttft = asst.last_ttft_s()
+            self.assertIsNotNone(ttft)
+            assert ttft is not None
+            self.assertGreater(ttft, 0.03)
+            self.assertLess(ttft, full_dt - 0.10)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

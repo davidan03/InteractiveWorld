@@ -2410,7 +2410,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--streaming-words-per-step",
         type=int,
         default=1,
-        help="number of word boundaries to advance per idle streaming-wait step (default: 1)",
+        help="number of word boundaries to advance per streaming-wait step (default: 1)",
+    )
+    parser.add_argument(
+        "--streaming-idle-words-per-step",
+        type=int,
+        default=0,
+        help="word boundaries to advance per stationary idle streaming-wait step; 0 uses --streaming-words-per-step (default: 0)",
     )
     parser.add_argument(
         "--human-reaction-mode",
@@ -2586,6 +2592,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="request native audio output from audio-capable openai-compatible assistant endpoints",
+    )
+    parser.add_argument(
+        "--assistant-stream-ttft",
+        action="store_true",
+        default=False,
+        help="stream OpenAI-compatible assistant replies via SSE and use time-to-first-spoken-token (TTFT) as speech onset latency",
     )
     parser.add_argument(
         "--frame-budget",

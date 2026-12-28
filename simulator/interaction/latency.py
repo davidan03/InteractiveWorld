@@ -78,6 +78,7 @@ class LatencyConfig:
     streaming_chunk_s: float = 1.5
     streaming_word_by_word: bool = False
     streaming_words_per_step: int = 1
+    streaming_idle_words_per_step: int = 0
     human_reaction_mode: str = "off"
     human_reaction_s: float = 0.0
     human_reaction_scale: float = 1.0
@@ -165,6 +166,8 @@ class LatencyConfig:
             raise ValueError("streaming_chunk_s must be > 0")
         if int(self.streaming_words_per_step) < 1:
             raise ValueError("streaming_words_per_step must be >= 1")
+        if int(self.streaming_idle_words_per_step) < 0:
+            raise ValueError("streaming_idle_words_per_step must be >= 0")
 
     @property
     def enabled(self) -> bool:
@@ -211,6 +214,9 @@ class LatencyConfig:
             streaming_word_by_word=bool(getattr(args, "streaming_word_by_word", False)),
             streaming_words_per_step=int(
                 getattr(args, "streaming_words_per_step", 1) or 1
+            ),
+            streaming_idle_words_per_step=int(
+                getattr(args, "streaming_idle_words_per_step", 0) or 0
             ),
             human_reaction_mode=str(
                 getattr(args, "human_reaction_mode", "off") or "off"
@@ -272,6 +278,7 @@ class InFlightResponse:
     commands_while_inflight: list[str] = field(default_factory=list)
     streaming_chunks_delivered: int = 0
     last_abort_check_tick: int = -1
+    last_abort_check_cmd_count: int = 0
 
     @property
     def total_delay_s(self) -> float:
@@ -455,14 +462,21 @@ class SimulationClock:
             item.onset_latency_s if item.speech_duration_s > 0.0 else staleness_s
         )
         mode = str(item.a_out.get("mode") or "silence")
+        is_spoken = mode not in {"silence", "done"}
         window = (
             self.config.urgent_window_s
             if mode in {"error", "errordetection"}
             else self.config.reply_window_s
         )
-        timeliness = piecewise_latency_score(onset_latency_s, window[0], window[1])
-        completion_timeliness = piecewise_latency_score(
-            staleness_s, window[0], window[1]
+        timeliness = (
+            piecewise_latency_score(onset_latency_s, window[0], window[1])
+            if is_spoken
+            else None
+        )
+        completion_timeliness = (
+            piecewise_latency_score(staleness_s, window[0], window[1])
+            if is_spoken
+            else None
         )
         record = {
             "dispatched_at_tick": item.dispatched_at_tick,
@@ -477,9 +491,14 @@ class SimulationClock:
             "actions_elapsed_while_inflight": item.actions_elapsed_while_inflight,
             "commands_while_inflight": list(item.commands_while_inflight),
             "mode": mode,
+            "spoken": is_spoken,
             "done": bool(item.a_out.get("done")),
-            "timeliness_score": round(timeliness, 2),
-            "completion_timeliness_score": round(completion_timeliness, 2),
+            "timeliness_score": round(timeliness, 2) if timeliness is not None else None,
+            "completion_timeliness_score": (
+                round(completion_timeliness, 2)
+                if completion_timeliness is not None
+                else None
+            ),
         }
         self.deliveries.append(record)
         return item, record
@@ -700,7 +719,7 @@ class SimulationClock:
             self.total_idle_wait_s += wait_s
         return wait_s
 
-    def advance_for_streaming_wait(self) -> float:
+    def advance_for_streaming_wait(self, *, idle: bool = False) -> float:
         """Advance clock to the next incremental speech chunk or word boundary (or full delivery)."""
         if self.in_flight is None:
             return 0.0
@@ -718,7 +737,10 @@ class SimulationClock:
         speech_start_s = item.speech_onset_s
         if self.config.streaming_word_by_word:
             elapsed_s = max(0.0, self.sim_time_s - speech_start_s)
-            words_per_step = max(1, int(self.config.streaming_words_per_step))
+            if idle and int(self.config.streaming_idle_words_per_step) > 0:
+                words_per_step = int(self.config.streaming_idle_words_per_step)
+            else:
+                words_per_step = max(1, int(self.config.streaming_words_per_step))
             next_boundary: float | None = None
             if item.audio_utterance is not None and hasattr(
                 item.audio_utterance, "next_word_boundary_s"
@@ -892,9 +914,15 @@ class SimulationClock:
             ),
             "deliveries_count": n,
             "spoken_deliveries_count": n_spoken,
+            "silent_decisions_count": n - n_spoken,
             "mean_inference_latency_s": (
                 round(sum(d["inference_latency_s"] for d in self.deliveries) / n, 3)
                 if n
+                else 0.0
+            ),
+            "mean_spoken_inference_latency_s": (
+                round(sum(d["inference_latency_s"] for d in spoken) / n_spoken, 3)
+                if n_spoken
                 else 0.0
             ),
             "mean_staleness_s": (

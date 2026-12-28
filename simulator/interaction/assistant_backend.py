@@ -276,6 +276,34 @@ class _StreamedHTTPResponse:
                 raise TimeoutError(str(exc)) from exc
             raise urllib.error.URLError(str(exc)) from exc
 
+    @property
+    def headers(self) -> Any:
+        return self._response.headers
+
+    def iter_lines(self) -> Any:
+        try:
+            total = 0
+            for raw_line in self._response.iter_lines(
+                chunk_size=1, decode_unicode=False
+            ):
+                if raw_line is None:
+                    continue
+                total += len(raw_line) + 1
+                if total > _MAX_PROVIDER_RESPONSE_BYTES:
+                    raise AssistantBackendError(
+                        "provider streaming response exceeds the response size limit"
+                    )
+                yield raw_line.decode("utf-8", errors="replace")
+        except AssistantBackendError:
+            raise
+        except TimeoutError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            name = type(exc).__name__.lower()
+            if "timeout" in name:
+                raise TimeoutError(str(exc)) from exc
+            raise urllib.error.URLError(str(exc)) from exc
+
     def close(self) -> None:
         self._response.close()
 
@@ -630,15 +658,21 @@ class HttpJsonAssistant(AssistantBackend):
         self._frame_provenance_batches: list[list[dict]] = []
         self.native_audio_out: bool = False
         self._last_native_audio: dict[str, Any] | None = None
+        self.stream_ttft: bool = False
+        self._last_ttft_s: float | None = None
 
     def reset(self) -> None:
         self.system = ""
         self._history = []
         self._frame_provenance_batches = []
         self._last_native_audio = None
+        self._last_ttft_s = None
 
     def last_native_audio(self) -> dict[str, Any] | None:
         return self._last_native_audio
+
+    def last_ttft_s(self) -> float | None:
+        return self._last_ttft_s
 
     def notify_barge_in(self, played_ms: int) -> bool:
         del played_ms
@@ -799,7 +833,10 @@ class HttpJsonAssistant(AssistantBackend):
             request["max_new_tokens"] = self.max_new_tokens
         if self.native_audio_out:
             request["native_audio_out"] = True
+        if self.stream_ttft:
+            request["stream_ttft"] = True
         self._last_native_audio = None
+        self._last_ttft_s = None
         self._capture_request(request, selected_provenance)
 
         started = time.perf_counter()
@@ -837,6 +874,9 @@ class HttpJsonAssistant(AssistantBackend):
         self._capture_response(reply, latency)
         if not reply.strip():
             self._bump("empty")
+        ttft_val = response.get("provider_ttft_s")
+        if isinstance(ttft_val, (int, float)) and ttft_val > 0.0:
+            self._last_ttft_s = float(ttft_val)
         native_pcm_b64 = response.get("native_audio_pcm_b64")
         if isinstance(native_pcm_b64, str) and native_pcm_b64:
             self._last_native_audio = {
@@ -1880,8 +1920,20 @@ class ProviderClient:
                 request,
                 official_api=_official_provider_host(self.provider, self.endpoint),
             )
-            payload = self._post_provider(provider_request, api_key, timeout_s)
+            use_sse = bool(
+                self.provider == "openai-compatible" and request.get("stream_ttft")
+            )
+            ttft_s: float | None = None
+            if use_sse:
+                sse_req = dict(provider_request)
+                sse_req["stream"] = True
+                sse_req["stream_options"] = {"include_usage": True}
+                payload, ttft_s = self._post_provider_sse(sse_req, api_key, timeout_s)
+            else:
+                payload = self._post_provider(provider_request, api_key, timeout_s)
             output = self._normalized_output(payload, request, api_key)
+            if ttft_s is not None and ttft_s > 0.0:
+                output["provider_ttft_s"] = round(ttft_s, 4)
         if meter:
             system_text = str(request.get("system") or "")
             messages = request.get("messages")
@@ -2006,6 +2058,134 @@ class ProviderClient:
             message = _redact_secret(_response_error_text(payload), api_key)
             raise AssistantBackendError(f"{self.provider} error: {message[:300]}")
         return payload
+
+    def _post_provider_sse(
+        self,
+        provider_request: Mapping[str, object],
+        api_key: str,
+        timeout_s: float | None,
+    ) -> tuple[Mapping[str, Any], float | None]:
+        """Stream an OpenAI-compatible chat/completions SSE response and record TTFT."""
+        encoded = json.dumps(provider_request, ensure_ascii=False).encode("utf-8")
+        headers = self._headers(api_key)
+        req_timeout = _request_timeout(timeout_s, self.timeout_s, self.role)
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            http_request = urllib.request.Request(
+                self.endpoint,
+                data=encoded,
+                headers=headers,
+            )
+            t0 = time.perf_counter()
+            try:
+                with _open_http_request(http_request, req_timeout) as response:
+                    ctype = str(
+                        (getattr(response, "headers", None) or {}).get("Content-Type")
+                        or ""
+                    ).lower()
+                    if "application/json" in ctype or (
+                        "event-stream" not in ctype
+                        and not hasattr(response, "iter_lines")
+                    ):
+                        payload = json.loads(
+                            _read_http_response(response, "provider response").decode(
+                                "utf-8"
+                            )
+                        )
+                        return payload, None
+                    deltas: list[str] = []
+                    accum = ""
+                    ttft_s: float | None = None
+                    first_tok_s: float | None = None
+                    finish_reason = "stop"
+                    usage: dict[str, Any] = {}
+                    for line in response.iter_lines():
+                        s = line.strip()
+                        if not s or not s.startswith("data:"):
+                            continue
+                        data_str = s[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(chunk, Mapping):
+                            continue
+                        if chunk.get("error") is not None:
+                            message = _redact_secret(
+                                _response_error_text(chunk), api_key
+                            )
+                            raise AssistantBackendError(
+                                f"{self.provider} error: {message[:300]}"
+                            )
+                        if isinstance(chunk.get("usage"), Mapping):
+                            usage = dict(chunk["usage"])
+                        choices = chunk.get("choices")
+                        if isinstance(choices, list) and choices:
+                            c0 = choices[0]
+                            if isinstance(c0, Mapping):
+                                if c0.get("finish_reason"):
+                                    finish_reason = str(c0["finish_reason"])
+                                delta = c0.get("delta")
+                                if isinstance(delta, Mapping):
+                                    piece = delta.get("content")
+                                    if isinstance(piece, str) and piece:
+                                        now_dt = time.perf_counter() - t0
+                                        if first_tok_s is None:
+                                            first_tok_s = now_dt
+                                        deltas.append(piece)
+                                        accum += piece
+                                        if ttft_s is None:
+                                            low = accum.lstrip().lower()
+                                            for tok in ("$interrupt$", "$error$"):
+                                                idx = low.find(tok)
+                                                if idx >= 0 and low[idx + len(tok) :].strip():
+                                                    ttft_s = now_dt
+                                                    break
+                                            else:
+                                                if not low.startswith("$") and low.strip():
+                                                    ttft_s = now_dt
+                    text = "".join(deltas)
+                    payload_out: dict[str, Any] = {
+                        "choices": [
+                            {
+                                "message": {"role": "assistant", "content": text},
+                                "finish_reason": finish_reason,
+                            }
+                        ]
+                    }
+                    if usage:
+                        payload_out["usage"] = usage
+                    return payload_out, (ttft_s if ttft_s is not None else first_tok_s)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
+                    _reset_requests_session()
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                self._raise_http_error(exc, api_key)
+            except urllib.error.URLError as exc:
+                if attempt + 1 < max_attempts:
+                    _reset_requests_session()
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                reason = _redact_secret(str(exc.reason), api_key)
+                raise AssistantBackendError(
+                    f"{self.provider} request failed: {reason[:300]}"
+                ) from exc
+            except TimeoutError as exc:
+                if attempt + 1 < max_attempts:
+                    _reset_requests_session()
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise AssistantBackendError(
+                    f"{self.provider} request timed out"
+                ) from exc
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise AssistantBackendError(
+                    f"{self.provider} response is not valid UTF-8 JSON"
+                ) from exc
+        raise AssistantBackendError(f"{self.provider} SSE request failed after retries")
 
     def _raise_http_error(
         self, error: urllib.error.HTTPError, api_key: str
