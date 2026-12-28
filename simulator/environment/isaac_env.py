@@ -1957,7 +1957,9 @@ class IsaacEnv:
         env.report_frame_span = dict(snap["report_frame_span"])
         env.report_state = dict(snap["report_state"])
         self._step_out = list(snap["step_out"])
-        self._world_epoch = int(snap["world_epoch"]) + (0 if restore_frames else 1)
+        self._world_epoch = int(snap["world_epoch"]) + (
+            0 if (restore_frames or keep_body_pose) else 1
+        )
         if hasattr(scene, "note_body_state") and env.st is not None:
             scene.note_body_state(env.st)
         self._fk_clear()
