@@ -275,10 +275,14 @@ class InFlightResponse:
     audio_utterance: Any = None
     dispatched_msgs: list[dict[str, Any]] | None = None
     actions_elapsed_while_inflight: int = 0
+    completed_non_wait_actions_while_inflight: int = 0
+    walk_chunks_while_inflight: int = 0
     commands_while_inflight: list[str] = field(default_factory=list)
     streaming_chunks_delivered: int = 0
     last_abort_check_tick: int = -1
     last_abort_check_cmd_count: int = 0
+    last_abort_check_action_count: int = 0
+    last_abort_check_walk_chunks: int = 0
 
     @property
     def total_delay_s(self) -> float:
@@ -526,6 +530,10 @@ class SimulationClock:
         if self.in_flight is not None:
             if not is_chunk:
                 self.in_flight.actions_elapsed_while_inflight += 1
+                if command and not str(command).strip().lower().startswith("[wait]"):
+                    self.in_flight.completed_non_wait_actions_while_inflight += 1
+            elif chunk_kind == "walk":
+                self.in_flight.walk_chunks_while_inflight += 1
             if command:
                 self.in_flight.commands_while_inflight.append(command)
         return dt

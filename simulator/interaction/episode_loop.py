@@ -1508,6 +1508,18 @@ _MARKDOWN_CONTROL_RE = re.compile(
     r"^(?P<fence>`{1,3})\s*(?P<token>\$silent\$|\$done\$|<done/>)\s*(?P=fence)$",
     re.IGNORECASE,
 )
+_URGENT_MANIP_PREEMPT_RE = re.compile(
+    r"\b(?:stop|wait|hold\s+(?:on|up)|don['\u2019]t|do\s+not|wrong|not\s+(?:that|the|there)"
+    r"|no(?=[,!.\s]|$)|instead|actually|never\s*mind|cancel|drop|freeze|watch\s+out"
+    r"|careful|other\s+one|abort|turn\s+back|put\s+\w+\s+back)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_urgent_manip_preempt(mode: str, text: str) -> bool:
+    if str(mode or "").strip().lower() in {"error", "errordetection"}:
+        return True
+    return bool(_URGENT_MANIP_PREEMPT_RE.search(str(text or "")))
 _DECLARE_ADDENDUM = """
 Nothing here stops on its own, and the job is not over until you say so.
 - When you judge the task complete, reply with EXACTLY: $done$
@@ -2963,6 +2975,27 @@ def run_episode(  # noqa: C901
             )
         return ov_rec
 
+    def _should_yield_unspoken_inflight() -> bool:
+        if not (
+            sim_clock.enabled
+            and sim_clock.config.barge_in
+            and sim_clock.in_flight is not None
+        ):
+            return False
+        item = sim_clock.in_flight
+        if (
+            str(item.a_out.get("mode") or "silence") in {"silence", "done"}
+            or not str(item.a_out.get("say") or "").strip()
+        ):
+            return False
+        if item.played_fraction(sim_clock.sim_time_s) > 0.0:
+            return False
+        return (
+            sim_clock.sim_time_s > item.dispatched_at_s + 1e-6
+            or item.actions_elapsed_while_inflight > 0
+            or item.completed_non_wait_actions_while_inflight > 0
+        )
+
     def _advance_human_speech(dt_s: float) -> None:
         if sim_clock.enabled and dt_s > 0.0:
             sim_clock.advance_for_human_speech(dt_s)
@@ -3119,14 +3152,18 @@ def run_episode(  # noqa: C901
                 # Mid-turn assistant self-abort / supersede check when newer actions & frames arrive.
                 self_aborted_this_tick = False
                 _cur_if_chk = sim_clock.in_flight
-                _non_wait_cmds_chk = (
-                    [
-                        c
-                        for c in _cur_if_chk.commands_while_inflight
-                        if not str(c).strip().lower().startswith("[wait]")
-                    ]
-                    if _cur_if_chk is not None
-                    else []
+                _has_new_completed_action_chk = (
+                    _cur_if_chk is not None
+                    and _cur_if_chk.completed_non_wait_actions_while_inflight
+                    > _cur_if_chk.last_abort_check_action_count
+                )
+                _has_sustained_walk_chk = (
+                    _cur_if_chk is not None
+                    and (
+                        _cur_if_chk.walk_chunks_while_inflight
+                        - _cur_if_chk.last_abort_check_walk_chunks
+                    )
+                    >= 3
                 )
                 if (
                     sim_clock.config.assistant_self_abort
@@ -3137,7 +3174,7 @@ def run_episode(  # noqa: C901
                     and fresh_frames
                     and assistant_pending_intervals
                     >= sim_clock.config.assistant_abort_min_frames
-                    and len(_non_wait_cmds_chk) > _cur_if_chk.last_abort_check_cmd_count
+                    and (_has_new_completed_action_chk or _has_sustained_walk_chk)
                     and _cur_if_chk.played_fraction(sim_clock.sim_time_s) < 0.85
                     and str(_cur_if_chk.a_out.get("mode") or "silence")
                     not in {"silence", "done"}
@@ -3145,7 +3182,12 @@ def run_episode(  # noqa: C901
                 ):
                     cur_if = _cur_if_chk
                     cur_if.last_abort_check_tick = tick
-                    cur_if.last_abort_check_cmd_count = len(_non_wait_cmds_chk)
+                    cur_if.last_abort_check_action_count = (
+                        cur_if.completed_non_wait_actions_while_inflight
+                    )
+                    cur_if.last_abort_check_walk_chunks = (
+                        cur_if.walk_chunks_while_inflight
+                    )
                     a_cap_rc = int(getattr(args, "assistant_frame_cap", 0) or 0)
                     recheck_frames, _ = _assistant_frame_batch(
                         fb, tick, True, interaction, a_cap_rc
@@ -3204,14 +3246,33 @@ def run_episode(  # noqa: C901
                         recheck_gen_s = proto._tadd("t_gen_s", t_rc0)
                         proto._tk["t_gen_s"].append(round(recheck_gen_s, 3))
                     sim_clock.note_assistant_polled()
+                    recheck_stripped = (recheck_raw or "").strip()
+                    recheck_low = recheck_stripped.lower()
+                    recheck_has_explicit_control = any(
+                        tok in recheck_low
+                        for tok in (
+                            "$abort$",
+                            "<abort/>",
+                            "$interrupt$",
+                            "$error$",
+                            "$done$",
+                            "<done/>",
+                            "$silent$",
+                        )
+                    )
                     recheck_out = (
                         parse_assistant_eval(proto, recheck_raw)
-                        if recheck_raw.strip()
+                        if (recheck_stripped and recheck_has_explicit_control)
                         else {"mode": "silence", "say": "", "done": False}
                     )
                     rc_mode = str(recheck_out.get("mode") or "silence")
                     rc_say = str(recheck_out.get("say") or "").strip()
                     rc_done = bool(recheck_out.get("done"))
+                    if rc_mode != "abort" and not rc_done and len(rc_say) < 2:
+                        rc_mode = "silence"
+                        rc_say = ""
+                    elif rc_mode == "abort" and rc_say and len(rc_say) < 2:
+                        rc_say = ""
                     if rc_mode == "abort" or (rc_mode != "silence" and (rc_say or rc_done)):
                         is_replace = bool(rc_say or rc_done)
                         abort_rec = sim_clock.abort_in_flight(
@@ -3888,6 +3949,26 @@ def run_episode(  # noqa: C901
             and partial_dispatch_tick != last_preempt_dispatch_tick
             and partial_dispatch_tick != active_walk_triggered_by_dispatch_tick
         )
+        if should_preempt_walk and active_walk_cmd is not None and active_walk_is_manip:
+            preempt_mode = (
+                str(a_out.get("mode") or "silence")
+                if assistant_delivered_speech
+                else str(
+                    (
+                        sim_clock.in_flight.a_out.get("mode")
+                        if sim_clock.in_flight is not None
+                        else ""
+                    )
+                    or "silence"
+                )
+            )
+            preempt_text = (
+                str(a_out.get("say") or "")
+                if assistant_delivered_speech
+                else str(a_out.get("partial_prefix") or a_out.get("partial_say") or "")
+            )
+            if not _is_urgent_manip_preempt(preempt_mode, preempt_text):
+                should_preempt_walk = False
         if active_walk_cmd is not None:
             if should_preempt_walk:
                 if hasattr(env, "cancel_walk"):
@@ -4375,6 +4456,24 @@ def run_episode(  # noqa: C901
                 and sim_clock.in_flight.played_fraction(sim_clock.sim_time_s) <= 0.0
             )
             if (
+                current_turn_human_say
+                and _should_yield_unspoken_inflight()
+            ):
+                if _apply_barge_in(
+                    tick,
+                    current_turn_human_say,
+                    prior_buffered=prior_buffered_human_say,
+                ):
+                    _advance_human_speech(pending_human_speech_dt_s)
+                    pending_human_speech_dt_s = 0.0
+                    tick_accounting = recovery_budget.note_no_action()
+                    update_recovery_observation_context(tick_accounting)
+                    if interaction is not None and proto._assistant_turn_trace:
+                        proto._assistant_turn_trace[-1]["watch_tick_accounting"] = (
+                            tick_accounting
+                        )
+                    continue
+            elif (
                 sim_clock.enabled
                 and sim_clock.config.simultaneous_talk_over
                 and sim_clock.has_in_flight
@@ -4411,9 +4510,13 @@ def run_episode(  # noqa: C901
             pending_human_speech_dt_s = 0.0
             if sim_clock.enabled and sim_clock.has_in_flight:
                 if sim_clock.config.streaming_speech:
+                    _inter_family = (
+                        getattr(getattr(interaction, "spec", None), "family", None)
+                        or getattr(interaction, "family", "")
+                    )
                     _idle_stream = (
                         interaction is None
-                        or str(getattr(interaction, "family", "") or "").upper() != "WATCH"
+                        or str(_inter_family or "").upper() != "WATCH"
                     )
                     wait_s = sim_clock.advance_for_streaming_wait(idle=_idle_stream)
                 else:
@@ -4482,6 +4585,15 @@ def run_episode(  # noqa: C901
         # Apply barge-in and human speech time BEFORE executing the action so sim_clock
         # reflects the speech timestamp rather than post-action time.
         if (
+            current_turn_human_say
+            and _should_yield_unspoken_inflight()
+        ):
+            _apply_barge_in(
+                tick,
+                current_turn_human_say,
+                prior_buffered=prior_buffered_human_say,
+            )
+        elif (
             sim_clock.enabled
             and sim_clock.config.simultaneous_talk_over
             and sim_clock.has_in_flight
@@ -4682,6 +4794,8 @@ def run_episode(  # noqa: C901
             sim_clock.total_actions += 1
             if sim_clock.in_flight is not None:
                 sim_clock.in_flight.actions_elapsed_while_inflight += 1
+                if cmd and not str(cmd).strip().lower().startswith("[wait]"):
+                    sim_clock.in_flight.completed_non_wait_actions_while_inflight += 1
         raw_human_say_for_interaction = current_turn_human_say
         if interaction is not None:
             proto._human_action_trace[-1]["attempts"] = public_attempts
@@ -4841,6 +4955,15 @@ def run_episode(  # noqa: C901
                         deferred_dt_s = float(human_utt.duration_s)
                 raw_human_say_for_interaction = released_human_say
                 if (
+                    (released_human_say or deferred_dt_s > 0.0)
+                    and _should_yield_unspoken_inflight()
+                ):
+                    _apply_barge_in(
+                        tick,
+                        released_human_say,
+                        prior_buffered=prior_buffered_human_say,
+                    )
+                elif (
                     sim_clock.enabled
                     and sim_clock.config.simultaneous_talk_over
                     and sim_clock.has_in_flight

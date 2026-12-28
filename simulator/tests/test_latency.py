@@ -3491,6 +3491,264 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         # Second poll woke immediately after human speech (~0.5s), NOT waiting 5.0s!
         self.assertLess(poll_times[1], 2.0)
 
+    def test_manip_preempt_skips_routine_speech_but_fires_on_error_mode(self) -> None:
+        from simulator.interaction.episode_loop import _is_urgent_manip_preempt
+
+        self.assertFalse(
+            _is_urgent_manip_preempt(
+                "interrupt",
+                "That's the right card. Post it beside the striped candy cane.",
+            )
+        )
+        self.assertTrue(
+            _is_urgent_manip_preempt("errordetection", "Put it on the blue tray.")
+        )
+        self.assertTrue(
+            _is_urgent_manip_preempt("interrupt", "Stop, don't grab that mug!")
+        )
+
+        class _ManipMockEnv(self._ChunkingMockEnv):
+            def __init__(self) -> None:
+                super().__init__({"[Grab] <mug> (1)": 36}, chunk_frames=12)
+                self.manip_chunk_s = 1.0
+                self.held: set[str] = set()
+
+            def step(self, cmd: str) -> dict:
+                self.executed.append(cmd)
+                total = self.frame_counts.get(cmd, 12)
+                if total > self.chunk_frames and self.manip_chunk_s > 0.0:
+                    self._active_cmd = cmd
+                    self._total = total
+                    self._remaining = total - self.chunk_frames
+                    return self._emit(cmd, self.chunk_frames, True)
+                self._active_cmd = None
+                self._remaining = 0
+                return self._emit(cmd, total, False)
+
+            def _emit(self, cmd: str, n_frames: int, in_progress: bool) -> dict:
+                obs = super()._emit(cmd, n_frames, in_progress)
+                obs["manip_in_progress"] = bool(in_progress)
+                if not in_progress and cmd == "[Grab] <mug> (1)":
+                    self.held.add("mug")
+                obs["held"] = sorted(self.held)
+                return obs
+
+            def cancel_walk(self) -> None:
+                super().cancel_walk()
+                self.held.discard("mug")
+
+        class _ActingProto(_MockProto):
+            def __init__(self, responses: list[str]) -> None:
+                super().__init__(max_ticks=6, human_responses=responses)
+                self._idx = 0
+                self._resp_list = list(responses)
+
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                self._last_human_say = ""
+                if self._idx < len(self._resp_list):
+                    cmd = self._resp_list[self._idx]
+                    self._idx += 1
+                    return cmd
+                return ""
+
+        # 1. Routine non-urgent $interrupt$ must NOT preempt in-progress [Grab]
+        env1 = _ManipMockEnv()
+        proto1 = _ActingProto(["[Grab] <mug> (1)", "[Wait]"])
+        backend1 = _MockBackend(
+            [
+                "$silent$",
+                "$interrupt$That is the right mug, set it on the shelf.",
+                "$silent$",
+                "$done$",
+            ]
+        )
+        args = _make_args(latency_mode="fixed", fixed_latency_s=0.0, manip_chunk_s=1.0)
+        run_episode(
+            env1,
+            proto1,
+            backend1,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(env1.cancelled, [])
+        self.assertEqual(env1.held, {"mug"})
+        self.assertEqual(proto1._n.get("manip_preempted", 0), 0)
+
+        # 2. $error$ DOES preempt in-progress [Grab] immediately even without "stop"
+        env2 = _ManipMockEnv()
+        proto2 = _ActingProto(["[Grab] <mug> (1)", "[Wait]"])
+        backend2 = _MockBackend(
+            ["$silent$", "$error$Use the blue cup on the left.", "$done$"]
+        )
+        run_episode(
+            env2,
+            proto2,
+            backend2,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(env2.cancelled, ["[Grab] <mug> (1)"])
+        self.assertEqual(env2.held, set())
+        self.assertEqual(proto2._n.get("manip_preempted", 0), 1)
+
+    def test_unspoken_thinking_draft_yields_to_post_action_human_speech(self) -> None:
+        delivered_says: list[str] = []
+
+        class _PostActionSpeakProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=6)
+                self.calls = 0
+
+            def _human_command(self, obs, say, frames):
+                del obs, frames
+                self.calls += 1
+                if say and "[Assistant is currently speaking" not in say:
+                    delivered_says.append(say)
+                if self.calls == 1:
+                    self._last_human_say = ""
+                    return "[Walk] <table_1> (1)"
+                if self.calls == 2:
+                    self._last_human_say = "I am at the table, what next?"
+                    return ""
+                self._last_human_say = ""
+                return ""
+
+        # Assistant infer=4.0s, action=1.0s -> at tick 1 (sim_t=1.0s), played_fraction=0.0!
+        env = _MockEnv(frames_per_step=12)
+        proto = _PostActionSpeakProto()
+        backend = _MockBackend(
+            [
+                "$interrupt$Take one step forward out of the aisle.",
+                "$interrupt$Set the carton on the tabletop.",
+                "$done$",
+            ]
+        )
+        args = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=4.0,
+            barge_in=True,
+            simultaneous_talk_over=True,
+            tts_mode="estimated",
+            tts_words_per_second=2.5,
+            tts_base_overhead_s=0.0,
+            human_tts=True,
+        )
+        run_episode(
+            env,
+            proto,
+            backend,
+            _DummyLogger(),
+            args,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        summary = proto._sim_clock.summary()
+        self.assertEqual(summary.get("barge_in_count"), 1)
+        self.assertEqual(summary.get("talk_over_count", 0), 0)
+        self.assertFalse(any("Take one step forward" in s for s in delivered_says))
+        self.assertTrue(any("Set the carton on the tabletop" in s for s in delivered_says))
+
+    def test_self_abort_ignores_manip_chunks_and_untokenised_garbage(self) -> None:
+        # 1. Mid-manipulation chunks (0 completed actions) must NOT trigger self-abort
+        class _ManipOnlyEnv(self._ChunkingMockEnv):
+            def __init__(self) -> None:
+                super().__init__({"[Put] <cup> (1) <table_1> (1)": 48}, chunk_frames=12)
+                self.manip_chunk_s = 1.0
+
+            def step(self, cmd: str) -> dict:
+                self.executed.append(cmd)
+                total = self.frame_counts.get(cmd, 12)
+                if total > self.chunk_frames and self.manip_chunk_s > 0.0:
+                    self._active_cmd = cmd
+                    self._total = total
+                    self._remaining = total - self.chunk_frames
+                    return self._emit(cmd, self.chunk_frames, True)
+                self._active_cmd = None
+                self._remaining = 0
+                return self._emit(cmd, total, False)
+
+            def _emit(self, cmd: str, n_frames: int, in_progress: bool) -> dict:
+                obs = super()._emit(cmd, n_frames, in_progress)
+                obs["manip_in_progress"] = bool(in_progress)
+                return obs
+
+        class _CheckSpyBackend(_MockBackend):
+            def __init__(self, responses: list[str], recheck_reply: str) -> None:
+                super().__init__(responses)
+                self.recheck_calls = 0
+                self._recheck_reply = recheck_reply
+
+            def should_abort_inflight(self, in_flight, frames, obs, tick):
+                del in_flight, frames, obs, tick
+                self.recheck_calls += 1
+                return self._recheck_reply
+
+        env1 = _ManipOnlyEnv()
+        proto1 = _MockProto(max_ticks=6, human_responses=["[Put] <cup> (1) <table_1> (1)"])
+        backend1 = _CheckSpyBackend(
+            ["$interrupt$Set the cup down gently on the table.", "$done$"],
+            recheck_reply="$abort$",
+        )
+        args1 = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=3.5,
+            manip_chunk_s=1.0,
+            assistant_self_abort=True,
+            tts_mode="estimated",
+            tts_words_per_second=2.5,
+            tts_base_overhead_s=0.0,
+        )
+        run_episode(
+            env1,
+            proto1,
+            backend1,
+            _DummyLogger(),
+            args1,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        # During the 3 intermediate manip chunks (0 completed actions), self-abort never fired;
+        # only once the manipulation completed could a recheck happen.
+        self.assertTrue(
+            all(
+                int(sa.get("actions_elapsed_while_inflight") or 0) >= 1
+                for sa in proto1._sim_clock.self_aborts
+            )
+        )
+
+        # 2. Untokenised 1-word garbage ("s", "instant") or 1-char "$interrupt$s" must NOT abort
+        for bad_reply in ("s", "S", "instant", "$interrupt$s"):
+            env2 = _MockEnv(frames_per_step=12)
+            proto2 = _MockProto(
+                max_ticks=5, human_responses=["[Grab] <cup> (1)", "[Wait]", "[Wait]"]
+            )
+            backend2 = _CheckSpyBackend(
+                ["$interrupt$Hold the cup steady on the counter.", "$done$"],
+                recheck_reply=bad_reply,
+            )
+            args2 = _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=2.0,
+                assistant_self_abort=True,
+                tts_mode="estimated",
+                tts_words_per_second=2.0,
+                tts_base_overhead_s=0.0,
+            )
+            run_episode(
+                env2,
+                proto2,
+                backend2,
+                _DummyLogger(),
+                args2,
+                {"frames": ["init_0"], "held": [], "score": {"success": False}},
+            )
+            self.assertEqual(
+                proto2._sim_clock.summary().get("self_abort_count", 0),
+                0,
+                f"malformed recheck {bad_reply!r} must not trigger self-abort",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

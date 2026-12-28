@@ -757,8 +757,8 @@ _DUPLEX_AWARE_ASSISTANT_RULES = """REAL-TIME FULL-DUPLEX SPOKEN DELIVERY RULES:
   or look directly at the item so you can read it from the camera.
 - During an [In-flight check], output `$silent$` to continue, `$abort$` if newer frames nullify it,
   or `$interrupt$<update>` to replace; adapt briefly to `[Simultaneous talk-over]` notices.
-- Do not narrate, over-explain, or repeat already-known facts. If no new actionable guidance is
-  needed right now, output `$silent$`."""
+- Do not narrate, over-explain, or repeat already-known facts. While the person is visibly carrying
+  out your current instruction correctly, stay `$silent$` until they finish or make a mistake."""
 
 
 def assistant_system(family: str, *, duplex_aware: bool = False) -> str:
