@@ -3749,6 +3749,120 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
                 f"malformed recheck {bad_reply!r} must not trigger self-abort",
             )
 
+    def test_self_abort_starvation_cap_and_generic_next_no_barge_in(self) -> None:
+        from simulator.interaction.episode_loop import _is_generic_next_prompt
+
+        self.assertTrue(_is_generic_next_prompt("Done, what's next?"))
+        self.assertTrue(_is_generic_next_prompt("Okay what's next."))
+        self.assertTrue(_is_generic_next_prompt("Done—what’s next?"))
+        self.assertFalse(_is_generic_next_prompt("Which shelf should I walk up to?"))
+        self.assertFalse(_is_generic_next_prompt("I am blocked straight ahead."))
+
+        # 1. Consecutive self-aborts are capped at 1 before a spoken reply delivers
+        delivered_starve: list[str] = []
+
+        class _AlwaysAbortBackend(_MockBackend):
+            def __init__(self, responses: list[str]) -> None:
+                super().__init__(responses)
+                self.recheck_calls = 0
+
+            def should_abort_inflight(self, in_flight, frames, obs, tick):
+                del in_flight, frames, obs, tick
+                self.recheck_calls += 1
+                return f"$interrupt$Updated guidance number {self.recheck_calls}."
+
+        class _TurningProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=8)
+                self._step = 0
+
+            def _human_command(self, obs, say, frames):
+                del obs, frames
+                if say and "[Assistant is currently speaking" not in say:
+                    delivered_starve.append(say)
+                self._last_human_say = ""
+                self._step += 1
+                return "[TurnLeft]" if self._step <= 6 else ""
+
+        env_s = _MockEnv(frames_per_step=12)  # 1.0s per turn
+        proto_s = _TurningProto()
+        backend_s = _AlwaysAbortBackend(
+            ["$interrupt$Initial guidance before turning.", "$done$"]
+        )
+        args_s = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=3.5,
+            assistant_poll_interval_s=1.0,
+            assistant_self_abort=True,
+            tts_mode="estimated",
+            tts_words_per_second=3.0,
+            tts_base_overhead_s=0.0,
+        )
+        run_episode(
+            env_s,
+            proto_s,
+            backend_s,
+            _DummyLogger(),
+            args_s,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(proto_s._sim_clock.summary().get("self_abort_count"), 1)
+        self.assertTrue(
+            any("Updated guidance number 1" in s for s in delivered_starve),
+            f"replacement reply must deliver without starvation: {delivered_starve}",
+        )
+
+        # 2. Generic "Done, what's next?" must NOT barge-in / cancel a ready thinking draft
+        delivered_gen: list[str] = []
+
+        class _GenericDoneProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=5)
+                self.calls = 0
+
+            def _human_command(self, obs, say, frames):
+                del obs, frames
+                self.calls += 1
+                if say and "[Assistant is currently speaking" not in say:
+                    delivered_gen.append(say)
+                if self.calls == 1:
+                    self._last_human_say = ""
+                    return "[LookScan]"
+                if self.calls == 2:
+                    self._last_human_say = "Done, what's next?"
+                    return ""
+                self._last_human_say = ""
+                return ""
+
+        env_g = _MockEnv(frames_per_step=12)
+        proto_g = _GenericDoneProto()
+        backend_g = _MockBackend(
+            ["$interrupt$Pick up the yellow bread card from the cart.", "$done$"]
+        )
+        args_g = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=3.0,
+            barge_in=True,
+            simultaneous_talk_over=True,
+            tts_mode="estimated",
+            tts_words_per_second=3.0,
+            tts_base_overhead_s=0.0,
+            human_tts=True,
+        )
+        run_episode(
+            env_g,
+            proto_g,
+            backend_g,
+            _DummyLogger(),
+            args_g,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(proto_g._sim_clock.summary().get("barge_in_count"), 0)
+        self.assertTrue(
+            any("yellow bread card" in s for s in delivered_gen),
+            f"ready thinking draft should not be cancelled by generic 'Done, what's next?': {delivered_gen}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

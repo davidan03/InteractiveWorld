@@ -1691,16 +1691,18 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         src = "Put the AXO, BYT, and CUE routers on the TOP table, OK? I will STOP now."
         self.assertEqual(prepare_text_for_tts(src, "raw"), src)
         spelled = prepare_text_for_tts(src, "spell_acronyms")
-        self.assertIn("A-X-O", spelled)
-        self.assertIn("B-Y-T", spelled)
-        self.assertIn("C-U-E", spelled)
+        self.assertIn("A. X. O.", spelled)
+        self.assertIn("B. Y. T.", spelled)
+        self.assertIn("C. U. E.", spelled)
         self.assertIn("TOP", spelled)
         self.assertIn("OK", spelled)
         self.assertIn("STOP", spelled)
 
         self.assertEqual(
-            normalize_asr_acronyms("Move A-XO and C. U. E. and B Y T to the table. I see A red box."),
-            "Move AXO and CUE and BYT to the table. I see A red box.",
+            normalize_asr_acronyms(
+                "Move A-XO and C. U. E. and B Y T to the table. D. E. X. J. E. T. stays off. I see A red box."
+            ),
+            "Move AXO and CUE and BYT to the table. DEX. JET stays off. I see A red box.",
         )
 
     def test_whisper_transcribe_passes_deterministic_kwargs_and_normalizes(self) -> None:
@@ -1904,8 +1906,8 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         self.assertIn("UNIT C", prepped)
         self.assertIn("RACK B", prepped)
         self.assertIn("SHELF A", prepped)
-        self.assertIn("A-X-O", prepped)
-        self.assertIn("B-Y-T", prepped)
+        self.assertIn("A. X. O.", prepped)
+        self.assertIn("B. Y. T.", prepped)
         restored = normalize_asr_acronyms(prepped)
         self.assertEqual(restored, text)
 
@@ -1920,8 +1922,8 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
         prepped = prepare_text_for_tts(src, mode="spell_acronyms")
         self.assertIn("BREAD", prepped)
         self.assertIn("MILK", prepped)
-        self.assertIn("A-X-O", prepped)
-        self.assertIn("H-T-M-L", prepped)
+        self.assertIn("A. X. O.", prepped)
+        self.assertIn("H. T. M. L.", prepped)
         self.assertIn("don't", prepped)
         self.assertIn("cart's", prepped)
         self.assertNotIn("\u2019", prepped)

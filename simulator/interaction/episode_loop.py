@@ -1514,12 +1514,26 @@ _URGENT_MANIP_PREEMPT_RE = re.compile(
     r"|careful|other\s+one|abort|turn\s+back|put\s+\w+\s+back)\b",
     re.IGNORECASE,
 )
+_GENERIC_NEXT_PROMPT_RE = re.compile(
+    r"^(?:(?:ok(?:ay)?|done|alright|all\s+right|all\s+set|ready|got\s+it|sure|yes|yep|yeah"
+    r"|i['\u2019]?m\s+done|i\s+am\s+done|that['\u2019]?s\s+done)[\s,.;:!?\u2014-]*)?"
+    r"(?:what['\u2019]?s\s+next|what\s+is\s+next|what\s+next|what\s+now|where\s+next"
+    r"|what\s+should\s+i\s+do\s+next|what\s+would\s+you\s+like\s+me\s+to\s+do\s+next)?[\s.!?]*$",
+    re.IGNORECASE,
+)
 
 
 def _is_urgent_manip_preempt(mode: str, text: str) -> bool:
     if str(mode or "").strip().lower() in {"error", "errordetection"}:
         return True
     return bool(_URGENT_MANIP_PREEMPT_RE.search(str(text or "")))
+
+
+def _is_generic_next_prompt(text: str) -> bool:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return True
+    return bool(_GENERIC_NEXT_PROMPT_RE.fullmatch(cleaned))
 _DECLARE_ADDENDUM = """
 Nothing here stops on its own, and the job is not over until you say so.
 - When you judge the task complete, reply with EXACTLY: $done$
@@ -2023,6 +2037,7 @@ def _interaction_human_command(
         )
         proto._n["queue_played"] += 1
         proto._last_human_say = ""
+        proto._last_human_say_unredacted = ""
         deferred_say = proto._pending_human_say if not proto._pending_cmds else ""
         human_observation = interaction.human_observation(
             {
@@ -2975,14 +2990,18 @@ def run_episode(  # noqa: C901
             )
         return ov_rec
 
-    def _should_yield_unspoken_inflight() -> bool:
+    def _should_yield_unspoken_inflight(cur_tick: int, raw_say: str) -> bool:
         if not (
             sim_clock.enabled
             and sim_clock.config.barge_in
             and sim_clock.in_flight is not None
         ):
             return False
+        if _is_generic_next_prompt(raw_say):
+            return False
         item = sim_clock.in_flight
+        if cur_tick <= item.dispatched_at_tick:
+            return False
         if (
             str(item.a_out.get("mode") or "silence") in {"silence", "done"}
             or not str(item.a_out.get("say") or "").strip()
@@ -3017,6 +3036,7 @@ def run_episode(  # noqa: C901
     pending_delivered_say_after_walk: str = ""
     awaiting_reply_after_question: bool = False
     last_barge_in_human_say: str = ""
+    consecutive_self_aborts: int = 0
     for tick in range(max_loop_ticks):
         if sim_clock.enabled and sim_clock.budget_exceeded():
             proto._stop_reason = "max_sim_time"
@@ -3167,6 +3187,7 @@ def run_episode(  # noqa: C901
                 )
                 if (
                     sim_clock.config.assistant_self_abort
+                    and consecutive_self_aborts < 1
                     and _cur_if_chk is not None
                     and sim_clock.is_assistant_poll_due()
                     and tick > _cur_if_chk.dispatched_at_tick
@@ -3286,6 +3307,7 @@ def run_episode(  # noqa: C901
                         )
                         if abort_rec is not None:
                             self_aborted_this_tick = True
+                            consecutive_self_aborts += 1
                             assistant_pending_intervals = 0
                             proto._n["assistant_self_aborts"] = (
                                 proto._n.get("assistant_self_aborts", 0) + 1
@@ -3926,6 +3948,7 @@ def run_episode(  # noqa: C901
             awaiting_reply_after_question = False
         if assistant_delivered_speech:
             last_barge_in_human_say = ""
+            consecutive_self_aborts = 0
         partial_dispatch_tick: int | None = None
         if (
             not assistant_delivered_speech
@@ -4457,7 +4480,7 @@ def run_episode(  # noqa: C901
             )
             if (
                 current_turn_human_say
-                and _should_yield_unspoken_inflight()
+                and _should_yield_unspoken_inflight(tick, current_turn_human_say)
             ):
                 if _apply_barge_in(
                     tick,
@@ -4586,7 +4609,7 @@ def run_episode(  # noqa: C901
         # reflects the speech timestamp rather than post-action time.
         if (
             current_turn_human_say
-            and _should_yield_unspoken_inflight()
+            and _should_yield_unspoken_inflight(tick, current_turn_human_say)
         ):
             _apply_barge_in(
                 tick,
@@ -4956,7 +4979,7 @@ def run_episode(  # noqa: C901
                 raw_human_say_for_interaction = released_human_say
                 if (
                     (released_human_say or deferred_dt_s > 0.0)
-                    and _should_yield_unspoken_inflight()
+                    and _should_yield_unspoken_inflight(tick, released_human_say)
                 ):
                     _apply_barge_in(
                         tick,

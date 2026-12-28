@@ -2121,6 +2121,7 @@ class IsaacAgentLoop:
             deferred_say = self._last_human_say
             self._pending_human_say = deferred_say
             self._last_human_say = ""
+            self._last_human_say_unredacted = ""
         if len(cmds) - 1 > _room:
             self._n["queue_clipped"] += 1
         if human_policy_guard and getattr(

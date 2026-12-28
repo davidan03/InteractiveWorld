@@ -69,7 +69,10 @@ _COMMON_UPPER_WORDS: frozenset[str] = frozenset(
 _ACRONYM_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9])([A-Z]{2,3}|[BCDFGHJKLMNPQRSTVWXYZ]{4})(?![A-Za-z0-9])"
 )
-_DOT_SPELLED_RE = re.compile(r"\b([A-Z])(?:\.\s*([A-Z])){1,4}\.?(?![a-z])")
+_DOT_PAIR_RE = re.compile(
+    r"\b([A-Z]\.\s*[A-Z]\.\s*[A-Z]\.)\s+([A-Z]\.\s*[A-Z]\.\s*[A-Z]\.?)(?![a-z])"
+)
+_DOT_SPELLED_RE = re.compile(r"\b([A-Z])(?:\.\s*([A-Z])){1,3}\.?(?![a-z])")
 _HYPHEN_SPELLED_RE = re.compile(r"\b([A-Z])(?:-([A-Z])){1,4}(?![A-Za-z])")
 _HYPHEN_PARTIAL_RE = re.compile(r"\b([A-Z])-([A-Z]{2,3})\b")
 _SPACE_SPELLED_RE = re.compile(r"\b([A-Z])(?:\s+([A-Z])){1,4}\b")
@@ -100,7 +103,10 @@ def prepare_text_for_tts(text: str, mode: str = "raw") -> str:
         tok = match.group(1)
         if tok in _COMMON_UPPER_WORDS:
             return tok
-        return "-".join(tok)
+        end = match.end()
+        next_ch = cleaned[end : end + 1]
+        spelled = ". ".join(tok)
+        return spelled if next_ch in {".", "!", "?"} else f"{spelled}."
 
     return _ACRONYM_TOKEN_RE.sub(_replace, cleaned)
 
@@ -112,7 +118,13 @@ def normalize_asr_acronyms(text: str) -> str:
     def _collapse_letters(match: re.Match[str]) -> str:
         return "".join(re.findall(r"[A-Z]", match.group(0)))
 
-    out = _DOT_SPELLED_RE.sub(_collapse_letters, text)
+    def _collapse_pair(match: re.Match[str]) -> str:
+        left = "".join(re.findall(r"[A-Z]", match.group(1)))
+        right = "".join(re.findall(r"[A-Z]", match.group(2)))
+        return f"{left}. {right}"
+
+    out = _DOT_PAIR_RE.sub(_collapse_pair, text)
+    out = _DOT_SPELLED_RE.sub(_collapse_letters, out)
     out = _HYPHEN_SPELLED_RE.sub(_collapse_letters, out)
     out = _HYPHEN_PARTIAL_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}", out)
 
