@@ -182,7 +182,10 @@ def _load_dialogue_deliveries(
             tick = ev.get("tick")
             if isinstance(tick, int) and speaker in ("assistant", "human"):
                 utterances.append({"tick": tick, "speaker": speaker, "text": text})
-        elif kind == "marker" and ev.get("marker") == "assistant_barge_in":
+        elif kind == "marker" and ev.get("marker") in (
+            "assistant_barge_in",
+            "assistant_self_abort",
+        ):
             tick = ev.get("tick")
             txt = str(ev.get("text") or "")
             frac_m = re.search(r"played=([0-9]+(?:\.[0-9]+)?)", txt)
@@ -246,7 +249,10 @@ def collect_timed_clip_specs(
                 row.get("inference_latency_s", 0.0)
             )
             deliveries_by_tick.setdefault(tick, start_s)
-        for row in counters.get("latency_barge_ins") or []:
+        for row in (
+            *(counters.get("latency_barge_ins") or ()),
+            *(counters.get("latency_self_aborts") or ()),
+        ):
             tick = int(row.get("dispatched_at_tick", -1))
             if tick >= 0:
                 barge_in_by_dispatch_tick[tick] = float(
@@ -478,6 +484,8 @@ def build_ffmpeg_command(
                 "0:v",
                 "-map",
                 "[aout]",
+                "-map",
+                "0:s?",
                 "-vf",
                 f"tpad=stop_mode=clone:stop_duration={pad_video_s:.3f}",
                 "-c:v",
@@ -486,6 +494,8 @@ def build_ffmpeg_command(
                 "yuv420p",
                 "-c:a",
                 "aac",
+                "-c:s",
+                "copy",
                 "-movflags",
                 "+faststart",
                 str(video_out),
@@ -498,10 +508,14 @@ def build_ffmpeg_command(
                 "0:v",
                 "-map",
                 "[aout]",
+                "-map",
+                "0:s?",
                 "-c:v",
                 "copy",
                 "-c:a",
                 "aac",
+                "-c:s",
+                "copy",
                 "-movflags",
                 "+faststart",
                 str(video_out),

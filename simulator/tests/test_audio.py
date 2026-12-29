@@ -1446,6 +1446,7 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
     ) -> None:
         import json
         import tempfile
+        import json
         import wave
         from scripts import mux_episode_av
 
@@ -1681,6 +1682,75 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
             )
             self.assertAlmostEqual(specs[0].start_s, 6.0, places=2)
             self.assertAlmostEqual(specs[1].start_s, 10.0, places=2)
+
+    def test_mux_episode_av_drops_self_aborted_clips_and_maps_optional_subtitles(
+        self,
+    ) -> None:
+        import json
+        import wave
+        from scripts import mux_episode_av
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio_dir = root / "audio"
+            audio_dir.mkdir()
+            for name in ("tick0005_assistant.wav", "tick0008_assistant.wav"):
+                with wave.open(str(audio_dir / name), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(b"\x00\x00" * 32000)
+            dlg_path = root / "ep_dialogue.json"
+            dlg_path.write_text(
+                json.dumps(
+                    {
+                        "events": [
+                            {
+                                "tick": 8,
+                                "speaker": "system",
+                                "kind": "marker",
+                                "marker": "assistant_self_abort",
+                                "text": "reason=superseded_by_newer_frames, played=0.00",
+                            },
+                            {
+                                "tick": 12,
+                                "speaker": "assistant",
+                                "kind": "utterance",
+                                "text": "Updated instruction.",
+                                "meta": {},
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            eval_path = root / "ep_eval.json"
+            eval_path.write_text(
+                json.dumps(
+                    {
+                        "counters": {
+                            "latency_self_aborts": [
+                                {
+                                    "dispatched_at_tick": 5,
+                                    "played_fraction": 0.0,
+                                    "dispatched_at_s": 5.0,
+                                    "inference_latency_s": 2.0,
+                                }
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            specs = mux_episode_av.collect_timed_clip_specs(
+                audio_dir, eval_json=eval_path, dialogue_json=dlg_path, video_fps=4.0
+            )
+            self.assertEqual([s.path.name for s in specs], ["tick0008_assistant.wav"])
+            cmd = mux_episode_av.build_ffmpeg_command(
+                root / "in.mp4", specs, root / "out.mp4", video_duration_s=10.0
+            )
+            self.assertIn("0:s?", cmd)
+            self.assertIn("-c:s", cmd)
 
     def test_tts_acronym_pronunciation_and_asr_normalization(self) -> None:
         from simulator.interaction.audio import (
