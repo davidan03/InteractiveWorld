@@ -103,13 +103,16 @@ export TRITON_CACHE_DIR="${LOCAL_CACHE_DIR}/triton"
 export TORCHINDUCTOR_CACHE_DIR="${LOCAL_CACHE_DIR}/inductor"
 source "${ASSETS_ENV}"
 
-# Use GPU 1 for vLLM if 2 GPUs allocated; otherwise share single 48GB GPU cleanly (vLLM ~0.68 + Isaac ~4-6GB)
+# Use GPU 1+ for the local Human server if >=2 GPUs allocated; otherwise share single 48GB GPU cleanly (vLLM ~0.68 + Isaac ~4-6GB)
 IFS=',' read -r -a ALLOC_GPUS <<< "${CUDA_VISIBLE_DEVICES:-0}"
-if [[ "${#ALLOC_GPUS[@]}" -ge 2 ]]; then
-  VLLM_GPU="${ALLOC_GPUS[1]}"
+if [[ "${#ALLOC_GPUS[@]}" -ge 3 ]]; then
+  VLLM_GPU="${VLLM_GPU:-$(IFS=,; echo "${ALLOC_GPUS[*]:1}")}"
+  VLLM_MEM_UTIL="${VLLM_MEM_UTIL:-0.85}"
+elif [[ "${#ALLOC_GPUS[@]}" -ge 2 ]]; then
+  VLLM_GPU="${VLLM_GPU:-${ALLOC_GPUS[1]}}"
   VLLM_MEM_UTIL="${VLLM_MEM_UTIL:-0.85}"
 else
-  VLLM_GPU="${ALLOC_GPUS[0]}"
+  VLLM_GPU="${VLLM_GPU:-${ALLOC_GPUS[0]}}"
   VLLM_MEM_UTIL="${VLLM_MEM_UTIL:-0.68}"
 fi
 
