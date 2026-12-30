@@ -480,6 +480,7 @@ def _frame_records(
                 "interval": interval,
                 "source_tick": source_tick,
                 "is_prologue": is_prologue,
+                "content_digest": frame.get("sha256") or frame.get("same_as") or None,
                 "digest": frame.get("sha256") or frame.get("same_as") or str(path),
                 "order": order,
             }
@@ -491,12 +492,14 @@ def _deduplicate_frames(frames: Sequence[Mapping[str, Any]]) -> list[dict[str, A
     unique: dict[tuple[str, Any], dict[str, Any]] = {}
     sequence = 0
     for frame in frames:
+        content_digest = frame.get("content_digest")
         global_index = frame.get("global_index")
-        key = (
-            ("global", global_index)
-            if type(global_index) is int
-            else ("digest", frame.get("digest"))
-        )
+        if isinstance(content_digest, str) and content_digest:
+            key = ("content", content_digest)
+        elif type(global_index) is int:
+            key = ("global", global_index)
+        else:
+            key = ("digest", frame.get("digest"))
         if key not in unique:
             unique[key] = {**frame, "sequence": sequence}
             sequence += 1
@@ -511,21 +514,21 @@ def _deduplicate_frames(frames: Sequence[Mapping[str, Any]]) -> list[dict[str, A
             interval = frame.get("interval")
             src_tick = frame.get("source_tick")
             turn = frame.get("turn")
-            order = frame.get("order")
+            gi = frame.get("global_index")
             seq = int(frame.get("sequence", 0) or 0)
-            ord_i = int(order) if type(order) is int else seq
+            gi_i = int(gi) if type(gi) is int else seq
             if is_pro is True:
-                return (0, int(interval) if type(interval) is int else -1, 0, ord_i, seq)
+                return (0, int(interval) if type(interval) is int else -1, 0, gi_i, seq)
             if type(src_tick) is int:
                 return (
                     1,
                     src_tick,
                     int(interval) if type(interval) is int else 10**9,
-                    ord_i,
+                    gi_i,
                     seq,
                 )
             turn_i = int(turn) if type(turn) is int else 10**9
-            return (1, turn_i, int(interval) if type(interval) is int else -1, ord_i, seq)
+            return (1, turn_i, int(interval) if type(interval) is int else -1, gi_i, seq)
 
         return sorted(values, key=_prov_key)
     return sorted(
@@ -1059,12 +1062,16 @@ def _prepare_command(
         command.extend(["-i", str(subtitle), "-map", "0:v:0", "-map", "1:0"])
     scale = (
         f"scale={config.width}:{config.height}:force_original_aspect_ratio=decrease,"
-        f"pad={config.width}:{config.height}:(ow-iw)/2:(oh-ih)/2"
+        f"pad={config.width}:{config.height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
-    vf = f"fps={timeline.output_fps:g},{scale}" if timeline is not None else scale
+    vf = (
+        f"{scale},fps={timeline.output_fps:g}:start_time=0"
+        if timeline is not None
+        else scale
+    )
     command.extend(["-vf", vf])
     if timeline is not None:
-        command.extend(["-t", f"{timeline.total_duration_s:.3f}"])
+        command.extend(["-fps_mode", "cfr", "-t", f"{timeline.total_duration_s:.3f}"])
     command.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
     if subtitle is not None:
         command.extend(["-c:s", "mov_text", "-metadata:s:s:0", "language=eng"])

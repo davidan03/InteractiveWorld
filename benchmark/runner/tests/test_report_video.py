@@ -993,3 +993,66 @@ class VideoTest(unittest.TestCase):
             self.assertEqual(flat[1][2], "Assistant: Long sentence.\nHuman: Wait.")
             self.assertEqual(flat[2][2], "Assistant: Long sentence.")
             self.assertAlmostEqual(flat[2][1], 16.0, places=2)
+
+    def test_mixed_resolution_realtime_video_stays_true_12fps_cfr_and_dedups_redelivered_frames(
+        self,
+    ) -> None:
+        import shutil
+        import subprocess
+        from PIL import Image
+        from benchmark.runner.video import VideoConfig, _deduplicate_frames, build_video
+
+        # 1. Re-delivered identical frames with new global_index are deduplicated by content_digest
+        deduped = _deduplicate_frames(
+            [
+                {"path": Path("a.png"), "global_index": 10, "content_digest": "h1", "source_tick": 5, "interval": 2, "is_prologue": False, "order": 28},
+                {"path": Path("b.png"), "global_index": 11, "content_digest": "h2", "source_tick": 5, "interval": 2, "is_prologue": False, "order": 29},
+                {"path": Path("c.png"), "global_index": 40, "content_digest": "h1", "source_tick": 5, "interval": 2, "is_prologue": False, "order": 0},
+            ]
+        )
+        self.assertEqual([d["path"].name for d in deduped], ["a.png", "b.png"])
+
+        # 2. Mixed 512px + 1024px PNGs (from --assistant-latest-frame-max-side 1024) encode as true 12fps CFR with zero PTS gaps
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            io_dir = p / "ep_io"
+            io_dir.mkdir()
+            Image.new("RGB", (512, 384), (200, 40, 40)).save(io_dir / "turn00_img00.png")
+            Image.new("RGB", (1024, 768), (40, 200, 40)).save(io_dir / "turn00_img01.png")
+            Image.new("RGB", (512, 384), (40, 40, 200)).save(io_dir / "turn05_img00.png")
+            Image.new("RGB", (1024, 768), (200, 200, 40)).save(io_dir / "turn05_img01.png")
+            req = {
+                "images": [
+                    {"file": "turn00_img00.png", "global_index": 0, "sha256": "s0", "provenance": {"source": "start_state", "interval": 0}},
+                    {"file": "turn00_img01.png", "global_index": 1, "sha256": "s1", "provenance": {"source": "prologue:[Wait]", "interval": 1}},
+                    {"file": "turn05_img00.png", "global_index": 2, "sha256": "s2", "provenance": {"source": "tick5:attempt1:[Walk]", "interval": 2}},
+                    {"file": "turn05_img01.png", "global_index": 3, "sha256": "s3", "provenance": {"source": "tick5:attempt1:[Walk]", "interval": 2}},
+                ]
+            }
+            (io_dir / "turn05_req.json").write_text(json.dumps(req))
+            (io_dir / "index.json").write_text(json.dumps({"turns": [{"turn": 5, "requests": [{"file": "turn05_req.json"}]}]}))
+            dlg = {"events": [
+                {"seq": 0, "tick": 0, "frame": 2, "speaker": "system", "kind": "marker", "marker": "latency_streaming_wait", "ref": "sim_time_s=4.00", "text": "4.00s"},
+                {"seq": 1, "tick": 5, "frame": 10, "speaker": "system", "kind": "marker", "marker": "env_step", "text": "[Walk]"},
+                {"seq": 2, "tick": 5, "frame": 10, "speaker": "system", "kind": "marker", "marker": "walk_chunk", "ref": "sim_time_s=6.00", "text": "[Walk]"},
+            ]}
+            (p / "ep_dialogue.json").write_text(json.dumps(dlg))
+            (p / "ep_eval.json").write_text(json.dumps({"counters": {}}))
+            res = build_video(
+                {"task_id": "T1", "tag": "ep", "artifact_dir": str(p)},
+                p / "videos",
+                VideoConfig(mode="all", fps=4.0, width=320, height=240, captions="off"),
+            )
+            self.assertEqual(res["status"], "CREATED")
+            crc = subprocess.run(
+                ["ffmpeg", "-i", res["path"], "-f", "framecrc", "-"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            pts = [int(l.split(",")[2].strip()) for l in crc.splitlines() if l.startswith("0,")]
+            self.assertGreaterEqual(len(pts), 80)  # ~7.0s * 12fps = 84 frames
+            self.assertEqual(pts[0], 0)
+            self.assertEqual(set(b - a for a, b in zip(pts, pts[1:])), {1})
