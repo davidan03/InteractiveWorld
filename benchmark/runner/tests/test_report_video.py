@@ -861,3 +861,63 @@ class VideoTest(unittest.TestCase):
         with self.assertRaisesRegex(VideoError, "not found"):
             validate_video_environment(VideoConfig(mode="all"))
         validate_video_environment(VideoConfig(mode="off"))
+
+    def test_realtime_sim_time_pacing_holds_frames_aligns_captions_and_hides_reasoning(
+        self,
+    ) -> None:
+        from benchmark.runner.video import build_realtime_timeline
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            frames = [
+                {"path": root / f"f{i}.png", "global_index": i, "turn": 0}
+                for i in range(6)
+            ]
+            dialogue_events = [
+                {"seq": 0, "tick": None, "frame": 2, "speaker": "human", "kind": "utterance", "text": "Which one is it?", "meta": {"channel": "opening"}},
+                {"seq": 1, "tick": 0, "frame": 2, "speaker": "system", "kind": "marker", "marker": "latency_streaming_wait", "ref": "sim_time_s=4.00", "text": "4.00s"},
+                {"seq": 2, "tick": 2, "frame": 2, "speaker": "assistant", "kind": "utterance", "text": "Pick up the carton on the counter.", "meta": {}},
+                {"seq": 3, "tick": 3, "frame": 2, "speaker": "system", "kind": "marker", "marker": "human_reaction_time", "ref": "sim_time_s=6.50", "text": "0.50s"},
+                {"seq": 4, "tick": 3, "frame": 2, "speaker": "human", "kind": "utterance", "text": "<reasoning>Grab it.</reasoning>\n<action>[Grab]</action>\n<speak></speak>", "meta": {"channel": "action"}},
+                {"seq": 5, "tick": 3, "frame": 4, "speaker": "system", "kind": "marker", "marker": "env_step", "text": "[Grab]"},
+                {"seq": 6, "tick": 3, "frame": 4, "speaker": "system", "kind": "marker", "marker": "manip_chunk", "ref": "sim_time_s=7.50", "text": "[Grab]"},
+                {"seq": 7, "tick": 4, "frame": 6, "speaker": "system", "kind": "marker", "marker": "env_step", "text": "[Grab]"},
+                {"seq": 8, "tick": 5, "frame": 6, "speaker": "human", "kind": "utterance", "text": "Got it, what next?", "meta": {"channel": "speech"}},
+                {"seq": 9, "tick": 5, "frame": 6, "speaker": "system", "kind": "marker", "marker": "human_speech_time", "ref": "sim_time_s=10.50", "text": "2.00s"},
+            ]
+            eval_payload = {
+                "counters": {
+                    "latency_deliveries": [
+                        {
+                            "dispatched_at_tick": 0,
+                            "delivered_at_tick": 2,
+                            "dispatched_at_s": 0.0,
+                            "speech_onset_s": 2.0,
+                            "delivered_at_s": 6.0,
+                            "speech_duration_s": 4.0,
+                            "spoken": True,
+                        }
+                    ]
+                }
+            }
+            tl = build_realtime_timeline(
+                frames, dialogue_events, eval_payload, prologue_fps=4.0, render_fps=12.0
+            )
+            self.assertIsNotNone(tl)
+            assert tl is not None
+            # 2 prologue frames at 4 fps -> prologue_offset_s = 0.50s
+            self.assertAlmostEqual(tl.prologue_offset_s, 0.50, places=3)
+            # Frame 1 (last prologue frame at t=0.25s) held until first Grab frame at 0.50 + 6.50 = 7.00s
+            self.assertAlmostEqual(tl.frame_entries[1][2], 6.75, places=2)
+            # First post-prologue Grab frame starts AFTER assistant speech_onset_s (0.50 + 2.00 = 2.50s)
+            self.assertAlmostEqual(tl.frame_entries[2][1], 7.00, places=2)
+            # Captions contain spoken dialogue aligned to sim_time_s and zero <reasoning>
+            self.assertFalse(any("<reasoning>" in c[2] for c in tl.caption_cues))
+            asst_cues = [c for c in tl.caption_cues if c[2].startswith("Assistant:")]
+            self.assertEqual(len(asst_cues), 1)
+            self.assertAlmostEqual(asst_cues[0][0], 2.50, places=2)
+            self.assertAlmostEqual(asst_cues[0][1], 6.50, places=2)
+            hum_cues = [c for c in tl.caption_cues if "Got it" in c[2]]
+            self.assertEqual(len(hum_cues), 1)
+            self.assertAlmostEqual(hum_cues[0][0], 9.00, places=2)
+            self.assertAlmostEqual(hum_cues[0][1], 11.00, places=2)

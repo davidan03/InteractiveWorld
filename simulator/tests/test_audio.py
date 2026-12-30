@@ -1752,6 +1752,149 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
             self.assertIn("0:s?", cmd)
             self.assertIn("-c:s", cmd)
 
+    def test_mux_episode_av_realtime_sim_time_alignment_and_talkover(self) -> None:
+        import json
+        import wave
+        from scripts import mux_episode_av
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio_dir = root / "audio"
+            audio_dir.mkdir()
+            for name, dur_s in (
+                ("tick0000_assistant.wav", 4.0),
+                ("tick0004_human.wav", 2.0),
+                ("tick0005_assistant.wav", 3.0),
+                ("tick0008_assistant.wav", 3.0),
+                ("tick0009_assistant.wav", 2.0),
+            ):
+                with wave.open(str(audio_dir / name), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(b"\x00\x00" * int(16000 * dur_s))
+            io_dir = root / "ep_io"
+            io_dir.mkdir()
+            for i in range(4):
+                (io_dir / f"f{i}.png").write_bytes(b"png")
+            io_index = io_dir / "index.json"
+            io_index.write_text(
+                json.dumps(
+                    {
+                        "turns": [
+                            {
+                                "turn": 0,
+                                "requests": [
+                                    {
+                                        "images": [f"f{i}.png" for i in range(4)],
+                                    }
+                                ],
+                                "human_inputs": [
+                                    {
+                                        "images": [
+                                            {"file": f"f{i}.png", "global_index": i}
+                                            for i in range(4)
+                                        ]
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Rewrite request file with global_index so _collect_frames reads global_index
+            req_path = io_dir / "req0.json"
+            req_path.write_text(
+                json.dumps(
+                    {
+                        "images": [
+                            {"file": f"f{i}.png", "global_index": i} for i in range(4)
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            io_index.write_text(
+                json.dumps({"turns": [{"turn": 0, "requests": [{"file": "req0.json"}]}]}),
+                encoding="utf-8",
+            )
+            dlg_path = root / "ep_dialogue.json"
+            dlg_path.write_text(
+                json.dumps(
+                    {
+                        "events": [
+                            {"seq": 0, "tick": None, "frame": 2, "speaker": "system", "kind": "marker", "marker": "prologue_step"},
+                            {"seq": 1, "tick": 0, "frame": 2, "speaker": "system", "kind": "marker", "marker": "latency_streaming_wait", "ref": "sim_time_s=6.00"},
+                            {"seq": 2, "tick": 3, "frame": 2, "speaker": "assistant", "kind": "utterance", "text": "First reply.", "meta": {}},
+                            {"seq": 3, "tick": 4, "frame": 2, "speaker": "human", "kind": "utterance", "text": "Talking over.", "meta": {"channel": "speech"}},
+                            {"seq": 4, "tick": 4, "frame": 2, "speaker": "system", "kind": "marker", "marker": "human_speech_time", "text": "2.00s", "ref": "sim_time_s=10.00"},
+                            {"seq": 5, "tick": 7, "frame": 4, "speaker": "system", "kind": "marker", "marker": "env_step", "text": "[Walk]"},
+                            {"seq": 6, "tick": 7, "frame": 4, "speaker": "system", "kind": "marker", "marker": "walk_chunk", "ref": "sim_time_s=12.00"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            eval_path = root / "ep_eval.json"
+            eval_path.write_text(
+                json.dumps(
+                    {
+                        "counters": {
+                            "latency_deliveries": [
+                                {
+                                    "dispatched_at_tick": 0,
+                                    "delivered_at_tick": 3,
+                                    "dispatched_at_s": 0.0,
+                                    "speech_onset_s": 2.0,
+                                    "delivered_at_s": 6.0,
+                                    "speech_duration_s": 4.0,
+                                    "spoken": True,
+                                },
+                                {
+                                    "dispatched_at_tick": 5,
+                                    "delivered_at_tick": 7,
+                                    "dispatched_at_s": 6.5,
+                                    "speech_onset_s": 9.0,
+                                    "delivered_at_s": 12.0,
+                                    "speech_duration_s": 3.0,
+                                    "spoken": True,
+                                },
+                            ],
+                            "latency_self_aborts": [
+                                {
+                                    "dispatched_at_tick": 8,
+                                    "dispatched_at_s": 12.0,
+                                    "onset_latency_s": 1.0,
+                                    "speech_duration_s": 3.0,
+                                    "played_fraction": 0.0,
+                                }
+                            ],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            specs = mux_episode_av.collect_timed_clip_specs(
+                audio_dir,
+                eval_json=eval_path,
+                io_index=io_index,
+                dialogue_json=dlg_path,
+                video_fps=4.0,
+            )
+            # tick0008 (played=0.0 self-abort) and tick0009 (undelivered tail in-flight) dropped!
+            self.assertEqual(
+                [s.path.name for s in specs],
+                ["tick0000_assistant.wav", "tick0004_human.wav", "tick0005_assistant.wav"],
+            )
+            # 2 prologue frames @ 4 fps -> prologue_offset_s = 0.50s
+            # tick0000_assistant starts at 0.50 + 2.0 = 2.50s
+            # tick0004_human starts at 0.50 + (10.0 - 2.0) = 8.50s (ends 10.50s)
+            # tick0005_assistant starts at 0.50 + 9.0 = 9.50s (genuine 1.0s talk-over preserved!)
+            self.assertAlmostEqual(specs[0].start_s, 2.50, places=2)
+            self.assertAlmostEqual(specs[1].start_s, 8.50, places=2)
+            self.assertAlmostEqual(specs[2].start_s, 9.50, places=2)
+
     def test_tts_acronym_pronunciation_and_asr_normalization(self) -> None:
         from simulator.interaction.audio import (
             normalize_asr_acronyms,

@@ -24,6 +24,8 @@ from .report import load_transcript, ReportError
 VIDEO_MODES = ("off", "failures", "all")
 CAPTION_MODES = ("off", "speaker", "full")
 _SAFE_TAG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_SIM_TIME_RE = re.compile(r"sim_time_s=([0-9]+(?:\.[0-9]+)?)")
+_DURATION_S_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)s")
 _REQUIRED_VALIDITY_CHECKS = (
     "scene_setup_ok",
     "runtime_complete",
@@ -491,6 +493,390 @@ def _deduplicate_frames(frames: Sequence[Mapping[str, Any]]) -> list[dict[str, A
     )
 
 
+@dataclass(frozen=True)
+class RealtimeTimeline:
+    prologue_offset_s: float
+    frame_entries: list[tuple[Path, float, float]]
+    total_duration_s: float
+    assistant_clips: dict[int, list[dict[str, Any]]]
+    human_clips: dict[int, list[dict[str, Any]]]
+    caption_cues: list[tuple[float, float, str]]
+    output_fps: float = 12.0
+
+
+def _parse_sim_time_ref(ref: Any) -> float | None:
+    if not isinstance(ref, str) or not ref:
+        return None
+    match = _SIM_TIME_RE.search(ref)
+    if not match:
+        return None
+    val = float(match.group(1))
+    return val if math.isfinite(val) and val >= 0.0 else None
+
+
+def _is_internal_human_action_event(event: Mapping[str, Any]) -> bool:
+    meta = event.get("meta") if isinstance(event.get("meta"), Mapping) else {}
+    if meta.get("channel") == "action":
+        return True
+    if "ok" in meta and "channel" not in meta:
+        return True
+    text = str(event.get("text") or "").lstrip()
+    return text.startswith("<reasoning>") or text.startswith("<action>")
+
+
+def _load_dialogue_and_eval_for_record(
+    record: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]] | None, Mapping[str, Any]]:
+    artifact_dir = _artifact_dir(record)
+    dialogue_events: list[dict[str, Any]] | None = None
+    eval_payload: Mapping[str, Any] = record
+    if artifact_dir is not None:
+        tag = record.get("tag")
+        if isinstance(tag, str) and tag:
+            dlg_name = record.get("dialogue_log")
+            dlg_path = (
+                (artifact_dir / str(dlg_name)).resolve()
+                if isinstance(dlg_name, str) and dlg_name
+                else (artifact_dir / f"{tag}_dialogue.json").resolve()
+            )
+            try:
+                _require_within(dlg_path, artifact_dir)
+            except VideoError:
+                dlg_path = None  # type: ignore[assignment]
+            if dlg_path is not None and dlg_path.is_file():
+                try:
+                    data = json.loads(dlg_path.read_text(encoding="utf-8"))
+                    if isinstance(data, Mapping) and isinstance(data.get("events"), list):
+                        dialogue_events = [
+                            ev for ev in data["events"] if isinstance(ev, dict)
+                        ]
+                except (OSError, json.JSONDecodeError):
+                    dialogue_events = None
+            if not (
+                isinstance(record.get("counters"), Mapping)
+                and record["counters"].get("latency_deliveries") is not None
+            ):
+                for suffix in (f"{tag}_taskpack_eval.json", f"{tag}_eval.json"):
+                    ev_path = (artifact_dir / suffix).resolve()
+                    try:
+                        _require_within(ev_path, artifact_dir)
+                    except VideoError:
+                        continue
+                    if ev_path.is_file():
+                        try:
+                            loaded = json.loads(ev_path.read_text(encoding="utf-8"))
+                            if isinstance(loaded, Mapping):
+                                eval_payload = loaded
+                                break
+                        except (OSError, json.JSONDecodeError):
+                            pass
+    return dialogue_events, eval_payload
+
+
+def build_realtime_timeline(
+    frames: Sequence[Mapping[str, Any]],
+    dialogue_events: Sequence[Mapping[str, Any]] | None,
+    eval_payload: Mapping[str, Any] | None = None,
+    *,
+    prologue_fps: float = 4.0,
+    render_fps: float = 12.0,
+    output_fps: float = 12.0,
+) -> RealtimeTimeline | None:
+    if not frames or not dialogue_events:
+        return None
+    has_sim_time = any(
+        _parse_sim_time_ref(ev.get("ref")) is not None for ev in dialogue_events
+    )
+    if not has_sim_time:
+        return None
+
+    prologue_end_frame = 0
+    for ev in dialogue_events:
+        if ev.get("tick") is not None:
+            fr = ev.get("frame")
+            if isinstance(fr, int) and fr >= 0:
+                prologue_end_frame = fr
+            break
+
+    trace_end_by_tick: dict[int, float] = {}
+    if isinstance(eval_payload, Mapping):
+        for row in eval_payload.get("human_action_trace") or ():
+            if not isinstance(row, Mapping):
+                continue
+            t_tick = row.get("tick")
+            t_sim = row.get("sim_time_s")
+            if (
+                isinstance(t_tick, int)
+                and type(t_sim) in (int, float)
+                and math.isfinite(float(t_sim))
+            ):
+                trace_end_by_tick[t_tick] = max(
+                    trace_end_by_tick.get(t_tick, 0.0), float(t_sim)
+                )
+
+    frame_sim_t: dict[int, float] = {}
+    cur_sim_s = 0.0
+    prev_frame = prologue_end_frame
+    n_events = len(dialogue_events)
+    human_clips: dict[int, list[dict[str, Any]]] = {}
+    human_spoken_cues: list[tuple[float, float, str]] = []
+    assistant_utterance_texts: dict[int, list[str]] = {}
+    opening_text = ""
+    done_sim_s: float | None = None
+    pending_human_utt: tuple[int, str] | None = None
+
+    for idx, ev in enumerate(dialogue_events):
+        kind = ev.get("kind")
+        marker = ev.get("marker")
+        tick = ev.get("tick")
+        fr = ev.get("frame")
+        ref_sim = _parse_sim_time_ref(ev.get("ref"))
+
+        if kind == "utterance":
+            meta = ev.get("meta") if isinstance(ev.get("meta"), Mapping) else {}
+            spk = str(ev.get("speaker") or "").lower()
+            text = str(ev.get("text") or "").strip()
+            if spk == "human" and meta.get("channel") == "opening" and text:
+                opening_text = text
+            elif spk == "human" and not _is_internal_human_action_event(ev) and text:
+                if isinstance(tick, int):
+                    pending_human_utt = (tick, text)
+            elif spk == "assistant" and text:
+                if isinstance(tick, int):
+                    if text.startswith("(declares the task finished)"):
+                        done_sim_s = cur_sim_s
+                    else:
+                        assistant_utterance_texts.setdefault(tick, []).append(text)
+            continue
+
+        if marker == "assistant_done" and done_sim_s is None:
+            done_sim_s = cur_sim_s
+
+        if marker == "human_speech_time" and ref_sim is not None:
+            dur_match = _DURATION_S_RE.search(str(ev.get("text") or ""))
+            dur_s = float(dur_match.group(1)) if dur_match else 0.0
+            end_s = max(cur_sim_s, ref_sim)
+            start_s = max(0.0, end_s - dur_s) if dur_s > 0.0 else cur_sim_s
+            cur_sim_s = end_s
+            h_tick = tick if isinstance(tick, int) else (pending_human_utt[0] if pending_human_utt else 0)
+            h_text = pending_human_utt[1] if pending_human_utt else ""
+            pending_human_utt = None
+            human_clips.setdefault(h_tick, []).append(
+                {
+                    "start_s": start_s,
+                    "end_s": end_s,
+                    "duration_s": max(0.0, end_s - start_s),
+                    "text": h_text,
+                }
+            )
+            if h_text:
+                human_spoken_cues.append((start_s, max(start_s + 0.25, end_s), f"Human: {h_text}"))
+            continue
+
+        if marker == "env_step" and isinstance(fr, int) and fr > prev_frame:
+            step_start_s = cur_sim_s
+            step_end_s: float | None = None
+            for look_ev in dialogue_events[idx + 1 :]:
+                look_mk = look_ev.get("marker")
+                look_fr = look_ev.get("frame")
+                if look_mk in ("walk_chunk", "manip_chunk") and look_fr == fr:
+                    t_chk = _parse_sim_time_ref(look_ev.get("ref"))
+                    if t_chk is not None:
+                        step_end_s = max(step_start_s + 0.05, t_chk)
+                    break
+                if look_mk in (
+                    "env_step",
+                    "human_reaction_time",
+                    "human_speech_time",
+                    "latency_streaming_wait",
+                    "assistant_barge_in",
+                    "assistant_self_abort",
+                ) or look_ev.get("kind") == "utterance":
+                    break
+            if step_end_s is None and isinstance(tick, int) and tick in trace_end_by_tick:
+                cand = trace_end_by_tick[tick]
+                if cand > step_start_s + 0.01:
+                    step_end_s = cand
+            if step_end_s is None:
+                step_end_s = step_start_s + (fr - prev_frame) / max(1.0, float(render_fps))
+            n_new = fr - prev_frame
+            span = max(0.02, step_end_s - step_start_s)
+            for offset in range(n_new):
+                frame_sim_t[prev_frame + offset] = step_start_s + (offset * span / n_new)
+            cur_sim_s = max(cur_sim_s, step_end_s)
+            prev_frame = fr
+            continue
+
+        if ref_sim is not None:
+            cur_sim_s = max(cur_sim_s, ref_sim)
+
+    assistant_clips: dict[int, list[dict[str, Any]]] = {}
+    assistant_cues: list[tuple[float, float, str]] = []
+    max_audio_end_sim_s = cur_sim_s
+    counters = (
+        eval_payload.get("counters")
+        if isinstance(eval_payload, Mapping)
+        and isinstance(eval_payload.get("counters"), Mapping)
+        else {}
+    )
+    raw_assistant_events: list[tuple[float, int, str, Mapping[str, Any]]] = []
+    for row in counters.get("latency_deliveries") or ():
+        if isinstance(row, Mapping) and row.get("spoken"):
+            raw_assistant_events.append(
+                (
+                    float(row.get("dispatched_at_s", 0.0) or 0.0),
+                    int(row.get("dispatched_at_tick", 0) or 0),
+                    "delivery",
+                    row,
+                )
+            )
+    for kind_key, label in (
+        ("latency_barge_ins", "barge_in"),
+        ("latency_self_aborts", "self_abort"),
+    ):
+        for row in counters.get(kind_key) or ():
+            if isinstance(row, Mapping) and float(row.get("speech_duration_s", 0.0) or 0.0) > 0.0:
+                raw_assistant_events.append(
+                    (
+                        float(row.get("dispatched_at_s", 0.0) or 0.0),
+                        int(row.get("dispatched_at_tick", 0) or 0),
+                        label,
+                        row,
+                    )
+                )
+    raw_assistant_events.sort(key=lambda item: (item[0], item[1]))
+    used_utt_by_tick: dict[int, int] = {}
+    for _disp_s, disp_tick, kind_label, row in raw_assistant_events:
+        if kind_label == "delivery":
+            onset_s = float(
+                row.get("speech_onset_s")
+                if row.get("speech_onset_s") is not None
+                else float(row.get("dispatched_at_s", 0.0) or 0.0)
+                + float(row.get("inference_latency_s", 0.0) or 0.0)
+            )
+            dur_s = float(row.get("speech_duration_s", 0.0) or 0.0)
+            end_s = float(row.get("delivered_at_s") or (onset_s + dur_s))
+            del_tick = int(row.get("delivered_at_tick", disp_tick) or disp_tick)
+            texts = assistant_utterance_texts.get(del_tick) or []
+            u_idx = used_utt_by_tick.get(del_tick, 0)
+            text = texts[u_idx] if u_idx < len(texts) else ""
+            if u_idx < len(texts):
+                used_utt_by_tick[del_tick] = u_idx + 1
+            assistant_clips.setdefault(disp_tick, []).append(
+                {
+                    "onset_s": onset_s,
+                    "end_s": end_s,
+                    "played_fraction": 1.0,
+                    "text": text,
+                    "dropped": False,
+                }
+            )
+            max_audio_end_sim_s = max(max_audio_end_sim_s, end_s)
+            if text:
+                assistant_cues.append((onset_s, max(onset_s + 0.25, end_s), f"Assistant: {text}"))
+        else:
+            frac = float(row.get("played_fraction", 0.0) or 0.0)
+            onset_lat = float(
+                row.get("onset_latency_s")
+                if row.get("onset_latency_s") is not None
+                else row.get("inference_latency_s", 0.0) or 0.0
+            )
+            onset_s = float(row.get("dispatched_at_s", 0.0) or 0.0) + onset_lat
+            dur_s = float(row.get("speech_duration_s", 0.0) or 0.0)
+            end_s = onset_s + max(0.0, dur_s * frac)
+            dropped = frac <= 0.0
+            prefix = str(row.get("played_prefix") or "").strip()
+            assistant_clips.setdefault(disp_tick, []).append(
+                {
+                    "onset_s": onset_s,
+                    "end_s": end_s,
+                    "played_fraction": frac,
+                    "text": prefix,
+                    "dropped": dropped,
+                }
+            )
+            if not dropped:
+                max_audio_end_sim_s = max(max_audio_end_sim_s, end_s)
+                if prefix:
+                    assistant_cues.append(
+                        (onset_s, max(onset_s + 0.25, end_s), f"Assistant: {prefix}...")
+                    )
+
+    pre_frames: list[Mapping[str, Any]] = []
+    post_frames: list[Mapping[str, Any]] = []
+    for f in frames:
+        gi = f.get("global_index")
+        if type(gi) is int and gi < prologue_end_frame:
+            pre_frames.append(f)
+        else:
+            post_frames.append(f)
+
+    pre_step = 1.0 / max(1.0, float(prologue_fps))
+    prologue_offset_s = len(pre_frames) * pre_step
+
+    episode_end_sim_s = max(cur_sim_s, max_audio_end_sim_s, done_sim_s or 0.0) + 0.5
+    post_timed: list[tuple[Path, float]] = []
+    last_known_sim = 0.0
+    for f in post_frames:
+        gi = f.get("global_index")
+        if type(gi) is int and gi in frame_sim_t:
+            t_sim = frame_sim_t[gi]
+        elif frame_sim_t and type(gi) is int:
+            earlier = [k for k in frame_sim_t if k <= gi]
+            t_sim = frame_sim_t[max(earlier)] if earlier else last_known_sim
+        else:
+            t_sim = last_known_sim
+        t_sim = max(last_known_sim, t_sim)
+        last_known_sim = t_sim
+        post_timed.append((Path(f["path"]), prologue_offset_s + t_sim))
+
+    total_duration_s = prologue_offset_s + max(episode_end_sim_s, last_known_sim + 0.5)
+    frame_entries: list[tuple[Path, float, float]] = []
+    if pre_frames:
+        for i, f in enumerate(pre_frames[:-1]):
+            frame_entries.append((Path(f["path"]), i * pre_step, pre_step))
+        last_pre_start = (len(pre_frames) - 1) * pre_step
+        next_t = post_timed[0][1] if post_timed else total_duration_s
+        frame_entries.append(
+            (Path(pre_frames[-1]["path"]), last_pre_start, max(0.02, next_t - last_pre_start))
+        )
+    if post_timed:
+        if not pre_frames and post_timed[0][1] > 0.0:
+            post_timed[0] = (post_timed[0][0], 0.0)
+        for i, (fpath, start_t) in enumerate(post_timed):
+            end_t = post_timed[i + 1][1] if i + 1 < len(post_timed) else total_duration_s
+            frame_entries.append((fpath, start_t, max(0.02, end_t - start_t)))
+
+    caption_cues: list[tuple[float, float, str]] = []
+    if opening_text and prologue_offset_s > 0.25:
+        caption_cues.append(
+            (max(0.0, prologue_offset_s - min(5.0, prologue_offset_s)), prologue_offset_s, f"Human: {opening_text}")
+        )
+    for s, e, txt in assistant_cues:
+        caption_cues.append((prologue_offset_s + s, prologue_offset_s + e, txt))
+    for s, e, txt in human_spoken_cues:
+        caption_cues.append((prologue_offset_s + s, prologue_offset_s + e, txt))
+    if done_sim_s is not None:
+        caption_cues.append(
+            (
+                prologue_offset_s + done_sim_s,
+                min(total_duration_s, prologue_offset_s + done_sim_s + 2.0),
+                "Assistant: (declares the task finished)",
+            )
+        )
+    caption_cues.sort(key=lambda c: (c[0], c[1]))
+
+    return RealtimeTimeline(
+        prologue_offset_s=prologue_offset_s,
+        frame_entries=frame_entries,
+        total_duration_s=total_duration_s,
+        assistant_clips=assistant_clips,
+        human_clips=human_clips,
+        caption_cues=caption_cues,
+        output_fps=output_fps,
+    )
+
+
 def _prepare_command(
     record: Mapping[str, Any],
     source: Mapping[str, Any],
@@ -499,6 +885,7 @@ def _prepare_command(
 ) -> tuple[list[str], list[Path], str, int | None]:
     sidecars: list[Path] = []
     source_kind = str(source["kind"])
+    timeline: RealtimeTimeline | None = None
     if source_kind == "existing_mp4":
         command = [config.ffmpeg, "-y", "-i", str(source["path"])]
         frame_count: int | None = None
@@ -506,7 +893,20 @@ def _prepare_command(
     else:
         frames = list(source["frames"])
         concat_path = destination.with_suffix(".ffconcat")
-        _write_concat(concat_path, frames, config.fps)
+        dialogue_events, eval_payload = _load_dialogue_and_eval_for_record(record)
+        timeline = build_realtime_timeline(
+            frames,
+            dialogue_events,
+            eval_payload,
+            prologue_fps=config.fps,
+            render_fps=_record_fps(record) or 12.0,
+        )
+        if timeline is not None:
+            _write_timed_concat(concat_path, timeline.frame_entries)
+            duration = timeline.total_duration_s
+        else:
+            _write_concat(concat_path, frames, config.fps)
+            duration = len(frames) / config.fps
         sidecars.append(concat_path)
         command = [
             config.ffmpeg,
@@ -519,8 +919,9 @@ def _prepare_command(
             str(concat_path),
         ]
         frame_count = len(frames)
-        duration = frame_count / config.fps
-    subtitle = _write_subtitles(record, destination, config, source, duration)
+    subtitle = _write_subtitles(
+        record, destination, config, source, duration, timeline=timeline
+    )
     if subtitle is not None:
         sidecars.append(subtitle)
         command.extend(["-i", str(subtitle), "-map", "0:v:0", "-map", "1:0"])
@@ -528,7 +929,11 @@ def _prepare_command(
         f"scale={config.width}:{config.height}:force_original_aspect_ratio=decrease,"
         f"pad={config.width}:{config.height}:(ow-iw)/2:(oh-ih)/2"
     )
-    command.extend(["-vf", scale, "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+    vf = f"fps={timeline.output_fps:g},{scale}" if timeline is not None else scale
+    command.extend(["-vf", vf])
+    if timeline is not None:
+        command.extend(["-t", f"{timeline.total_duration_s:.3f}"])
+    command.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
     if subtitle is not None:
         command.extend(["-c:s", "mov_text", "-metadata:s:s:0", "language=eng"])
     command.extend(["-movflags", "+faststart", str(destination)])
@@ -546,25 +951,53 @@ def _write_concat(path: Path, frames: Sequence[Mapping[str, Any]], fps: float) -
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _write_timed_concat(
+    path: Path, entries: Sequence[tuple[Path, float, float]]
+) -> None:
+    _reject_symlink(path)
+    lines = ["ffconcat version 1.0"]
+    for frame_path, _start_s, duration_s in entries:
+        lines.append(f"file '{_ffconcat_escape(frame_path)}'")
+        lines.append(f"duration {max(0.02, float(duration_s)):.9f}")
+    if entries:
+        lines.append(f"file '{_ffconcat_escape(entries[-1][0])}'")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def _write_subtitles(
     record: Mapping[str, Any],
     destination: Path,
     config: VideoConfig,
     source: Mapping[str, Any],
     duration: float | None,
+    *,
+    timeline: RealtimeTimeline | None = None,
 ) -> Path | None:
     if config.captions == "off":
         return None
-    transcript, _source = load_transcript(record)
-    if not transcript:
-        return None
-    cues = _caption_cues(
-        transcript,
-        source,
-        config,
-        duration,
-        event_fps=_record_fps(record),
-    )
+    if timeline is not None and timeline.caption_cues:
+        cues = [
+            (
+                start,
+                end,
+                _sanitize_subtitle(text)
+                if config.captions == "full"
+                else _sanitize_subtitle(text)[:160],
+            )
+            for start, end, text in timeline.caption_cues
+            if _sanitize_subtitle(text)
+        ]
+    else:
+        transcript, _source = load_transcript(record)
+        if not transcript:
+            return None
+        cues = _caption_cues(
+            transcript,
+            source,
+            config,
+            duration,
+            event_fps=_record_fps(record),
+        )
     if not cues:
         return None
     path = destination.with_suffix(".srt")
@@ -683,7 +1116,7 @@ def _owned_manifest_path(record: Mapping[str, Any], artifact_dir: Path) -> Path 
 def _caption_text(message: Mapping[str, Any], mode: str) -> str:
     speaker = str(message.get("speaker") or "").capitalize()
     text = str(message.get("text") or "").strip()
-    if not text:
+    if not text or text.startswith("<reasoning>") or text.startswith("<action>"):
         return ""
     value = _sanitize_subtitle(f"{speaker}: {text}" if speaker else text)
     return value if mode == "full" else value[:160]

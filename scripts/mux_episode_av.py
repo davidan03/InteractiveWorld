@@ -219,6 +219,56 @@ def _find_matching_file(arm_dir: Path, task_id: str, pattern: str) -> Path | Non
     return None
 
 
+def _load_realtime_timeline(
+    io_index: Path | None,
+    dialogue_json: Path | None,
+    eval_json: Path | None,
+    video_fps: float,
+) -> Any | None:
+    if dialogue_json is None or not dialogue_json.is_file():
+        return None
+    try:
+        dlg_data = json.loads(dialogue_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    events = dlg_data.get("events") if isinstance(dlg_data, dict) else None
+    if not isinstance(events, list):
+        return None
+    eval_payload: dict[str, Any] | None = None
+    if eval_json is not None and eval_json.is_file():
+        try:
+            loaded = json.loads(eval_json.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                eval_payload = loaded
+        except (OSError, json.JSONDecodeError):
+            eval_payload = None
+    frames: list[dict[str, Any]] = []
+    if io_index is not None and io_index.is_file():
+        try:
+            index = json.loads(io_index.read_text(encoding="utf-8"))
+            if isinstance(index, dict):
+                from benchmark.runner.video import _collect_frames
+
+                frames = _collect_frames(io_index.parent, index)
+        except Exception:
+            frames = []
+    if not frames:
+        # Provide synthetic placeholder frames only when io_index wasn't supplied,
+        # so prologue_offset_s stays 0.0 and audio still aligns to sim_time_s.
+        frames = [{"path": "frame.png", "global_index": 0, "turn": 0}]
+    try:
+        from benchmark.runner.video import build_realtime_timeline
+
+        return build_realtime_timeline(
+            frames,
+            events,
+            eval_payload,
+            prologue_fps=video_fps,
+        )
+    except Exception:
+        return None
+
+
 def collect_timed_clip_specs(
     audio_dir: Path,
     eval_json: Path | None = None,
@@ -228,7 +278,65 @@ def collect_timed_clip_specs(
     video_fps: float = 4.0,
     min_gap_s: float = 0.25,
 ) -> list[ClipSpec]:
-    """Build non-overlapping, frame-synced ``ClipSpec`` entries for episode WAVs."""
+    """Build frame-synced ``ClipSpec`` entries for episode WAVs."""
+    rt = _load_realtime_timeline(io_index, dialogue_json, eval_json, video_fps)
+    if rt is not None:
+        a_queues = {k: list(v) for k, v in rt.assistant_clips.items()}
+        h_queues = {k: list(v) for k, v in rt.human_clips.items()}
+        rt_specs: list[tuple[float, int, ClipSpec]] = []
+        wav_files = sorted(audio_dir.glob("tick*.wav"))
+        for idx_wav, wav in enumerate(wav_files):
+            dur_s = _wav_duration_s(wav)
+            if dur_s <= 0.0:
+                continue
+            wav_tick, speaker = _parse_wav_tick_speaker(wav)
+            if speaker == "assistant":
+                queue = a_queues.get(wav_tick)
+                if not queue:
+                    continue
+                entry = queue.pop(0)
+                if entry.get("dropped"):
+                    continue
+                frac = float(entry.get("played_fraction", 1.0) or 0.0)
+                if frac <= 0.0:
+                    continue
+                trim_s = max(0.05, dur_s * frac) if frac < 1.0 else None
+                start_s = max(0.0, float(rt.prologue_offset_s) + float(entry["onset_s"]))
+                rt_specs.append(
+                    (
+                        start_s,
+                        idx_wav,
+                        ClipSpec(
+                            start_s=start_s,
+                            path=wav,
+                            duration_s=dur_s,
+                            trim_duration_s=trim_s,
+                            allow_overlap=True,
+                        ),
+                    )
+                )
+            elif speaker == "human":
+                queue = h_queues.get(wav_tick)
+                if not queue:
+                    continue
+                entry = queue.pop(0)
+                start_s = max(0.0, float(rt.prologue_offset_s) + float(entry["start_s"]))
+                rt_specs.append(
+                    (
+                        start_s,
+                        idx_wav,
+                        ClipSpec(
+                            start_s=start_s,
+                            path=wav,
+                            duration_s=dur_s,
+                            trim_duration_s=None,
+                            allow_overlap=True,
+                        ),
+                    )
+                )
+        rt_specs.sort(key=lambda item: (item[0], item[1]))
+        return [spec for _, _, spec in rt_specs]
+
     deliveries_by_tick: dict[int, float] = {}
     barge_in_by_dispatch_tick: dict[int, float] = {}
     barge_in_start_by_dispatch_tick: dict[int, float] = {}
@@ -626,16 +734,16 @@ def main(argv: list[str] | None = None) -> int:
             if not specs:
                 print(f"Skipping {video_in.name}: no delivered WAV clips in {audio_dir}")
                 continue
-            _, io_vid_dur = _tick_to_video_time_map(io_index, video_fps)
-            vid_dur = (
-                io_vid_dur
-                if io_vid_dur is not None
-                else (
-                    None
-                    if args.dry_run
-                    else _probe_video_duration_s(video_in, ffmpeg_bin)
-                )
-            )
+            probed_dur = None if args.dry_run else _probe_video_duration_s(video_in, ffmpeg_bin)
+            if probed_dur is not None:
+                vid_dur = probed_dur
+            else:
+                rt = _load_realtime_timeline(io_index, dialogue_json, eval_json, video_fps)
+                if rt is not None:
+                    vid_dur = rt.total_duration_s
+                else:
+                    _, io_vid_dur = _tick_to_video_time_map(io_index, video_fps)
+                    vid_dur = io_vid_dur
             cmd = build_ffmpeg_command(
                 video_in,
                 specs,
