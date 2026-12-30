@@ -581,6 +581,17 @@ class KokoroTTSAdapter(TTSAdapter):
         cleaned = (text or "").strip()
         if not cleaned:
             return OffTTSAdapter(self.config).synthesize("", speaker=speaker)
+        tts_input = prepare_text_for_tts(cleaned, self.config.tts_pronunciation_mode)
+        if not tts_input.strip():
+            return AudioUtterance(
+                speaker=speaker,
+                text="",
+                sample_rate=24000,
+                duration_s=0.0,
+                pcm_bytes=b"",
+                asr_text="",
+                metadata={"tts_backend": "kokoro", "empty_after_sanitize": True},
+            )
         import numpy as np  # type: ignore[import-not-found]
 
         pipeline = self._ensure_pipeline()
@@ -594,7 +605,6 @@ class KokoroTTSAdapter(TTSAdapter):
             if speaker == "human"
             else self.config.kokoro_speed
         )
-        tts_input = prepare_text_for_tts(cleaned, self.config.tts_pronunciation_mode)
         chunks = [
             audio
             for _, _, audio in pipeline(tts_input, voice=voice, speed=speed)

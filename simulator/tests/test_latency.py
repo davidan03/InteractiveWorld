@@ -4151,6 +4151,30 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             f"expected [TurnAround] carried in _interaction_streaming_executed_cmds: {seen_executed_cmds}",
         )
 
+    def test_pass2_audit_fixes_silent_abort_sanitize_and_recheck_capture(self) -> None:
+        from simulator.interaction.episode_loop import parse_assistant_eval
+        from simulator.interaction.audio import AudioConfig, KokoroTTSAdapter
+
+        proto = _MockProto()
+        # Leading $silent$ with stray scratchpad/tokens stays silence (no spoken leak)
+        self.assertEqual(parse_assistant_eval(proto, "$silent$ Essa")["mode"], "silence")
+        self.assertEqual(
+            parse_assistant_eval(proto, "$silent$ Have to ensure exact. \n")["mode"],
+            "silence",
+        )
+        # Pure non-Latin $abort$ strips to empty say (never promoted to spoken replacement)
+        parsed_abort = parse_assistant_eval(proto, "$abort$\u0578\u0582\u0584")
+        self.assertEqual(parsed_abort["mode"], "abort")
+        self.assertEqual(parsed_abort["say"], "")
+
+        # KokoroTTSAdapter returns empty AudioUtterance (not EstimatedTTSAdapter silence PCM) on empty sanitized text
+        adapter = KokoroTTSAdapter(AudioConfig(tts_mode="kokoro"))
+        adapter._ensure_pipeline = lambda: None  # must never even be called when empty after sanitize
+        utt = adapter.synthesize("\u0578\u0582\u0584", speaker="assistant")
+        self.assertEqual(utt.duration_s, 0.0)
+        self.assertEqual(utt.pcm_bytes, b"")
+        self.assertEqual(utt.asr_text, "")
+
 
 if __name__ == "__main__":
     unittest.main()

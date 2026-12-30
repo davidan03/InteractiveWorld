@@ -1642,7 +1642,9 @@ def parse_assistant_eval(proto: Any, raw: str) -> dict:
         proto._last_assistant_raw = t[:200]
         return {"mode": "abort", "say": "", "done": False}
     if low.startswith("$abort$"):
-        rest = t[7:].strip()
+        from simulator.interaction.audio import _normalize_unicode_punct
+
+        rest = _normalize_unicode_punct(t[7:].strip())
         proto._last_assistant_raw = t[:200]
         if rest.lower() in ("$done$", "<done/>"):
             return {"mode": "done", "say": "", "done": True}
@@ -1685,7 +1687,10 @@ def parse_assistant_eval(proto: Any, raw: str) -> dict:
             proto._n.get("malformed_control_token", 0) + 1
         )
         speech = re.sub(r"\$silent\$", "", t, flags=re.IGNORECASE).strip()
-        parsed = proto._parse_assistant(f"$interrupt${speech}")
+        if low.startswith("$silent$") or len(speech) < 5:
+            parsed = proto._parse_assistant("$silent$")
+        else:
+            parsed = proto._parse_assistant(f"$interrupt${speech}")
         proto._last_assistant_raw = t[:200]
         return parsed
     sanitized = t
@@ -3308,6 +3313,15 @@ def run_episode(  # noqa: C901
                                     heard=recheck_note,
                                 )
                             )
+                        recheck_prov = ledger.deliver(recheck_frames)
+                        if cap is not None:
+                            cap.begin_turn(
+                                tick,
+                                n_frames_handed=len(recheck_frames),
+                                frame_provenance=recheck_prov,
+                                heard_from_human="[in-flight recheck]",
+                                held=sorted(obs.get("held") or []),
+                            )
                         t_rc0 = time.perf_counter()
                         recheck_raw = backend.generate(recheck_msgs)
                         recheck_gen_s = proto._tadd("t_gen_s", t_rc0)
@@ -3332,8 +3346,10 @@ def run_episode(  # noqa: C901
                         if (recheck_stripped and recheck_has_explicit_control)
                         else {"mode": "silence", "say": "", "done": False}
                     )
+                    from simulator.interaction.audio import _normalize_unicode_punct as _norm_tts
+
                     rc_mode = str(recheck_out.get("mode") or "silence")
-                    rc_say = str(recheck_out.get("say") or "").strip()
+                    rc_say = _norm_tts(str(recheck_out.get("say") or "").strip())
                     rc_done = bool(recheck_out.get("done"))
                     if rc_mode != "abort" and not rc_done and len(rc_say) < 2:
                         rc_mode = "silence"
@@ -3342,6 +3358,10 @@ def run_episode(  # noqa: C901
                         rc_say = ""
                     if rc_mode == "abort" or (rc_mode != "silence" and (rc_say or rc_done)):
                         is_replace = bool(rc_say or rc_done)
+                        aborted_had_early = bool(
+                            sim_clock.in_flight is not None
+                            and sim_clock.in_flight.early_reaction_commands
+                        )
                         abort_rec = sim_clock.abort_in_flight(
                             tick,
                             reason=(
@@ -3355,6 +3375,16 @@ def run_episode(  # noqa: C901
                             self_aborted_this_tick = True
                             consecutive_self_aborts += 1
                             assistant_pending_intervals = 0
+                            if (
+                                (
+                                    aborted_had_early
+                                    or float(abort_rec.get("played_fraction", 0.0) or 0.0) > 0.0
+                                )
+                                and interaction is not None
+                                and interaction.spec.family != "WATCH"
+                            ):
+                                interaction.active_instruction = ""
+                                interaction._active_instruction_successful_commands.clear()
                             proto._n["assistant_self_aborts"] = (
                                 proto._n.get("assistant_self_aborts", 0) + 1
                             )
@@ -3741,9 +3771,11 @@ def run_episode(  # noqa: C901
             turn_metadata = metadata_fn() if metadata_fn is not None else {}
             a_out = parse_assistant_eval(proto, decision_raw)
             if a_out.get("mode") == "abort":
+                _abort_say = str(a_out.get("say") or "").strip()
                 a_out = {
                     **a_out,
-                    "mode": "interrupt" if a_out.get("say") else "silence",
+                    "mode": "interrupt" if len(_abort_say) >= 2 else "silence",
+                    "say": _abort_say if len(_abort_say) >= 2 else "",
                 }
             speech_dur_s = 0.0
             audio_utt = None
@@ -4580,6 +4612,10 @@ def run_episode(  # noqa: C901
                 sim_clock.in_flight is not None
                 and sim_clock.in_flight.played_fraction(sim_clock.sim_time_s) <= 0.0
             )
+            if current_turn_human_say and (
+                interaction is None or interaction.spec.family != "WATCH"
+            ):
+                proto._last_cmd_error = ""
             if (
                 current_turn_human_say
                 and _should_yield_unspoken_inflight(tick, current_turn_human_say)
@@ -4696,10 +4732,6 @@ def run_episode(  # noqa: C901
                     break
                 continue
             proto._n["human_none"] += 1
-            if current_turn_human_say and (
-                interaction is None or interaction.spec.family != "WATCH"
-            ):
-                proto._last_cmd_error = ""
             tick_accounting = recovery_budget.note_no_action()
             update_recovery_observation_context(tick_accounting)
             if interaction is not None and proto._assistant_turn_trace:
