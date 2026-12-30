@@ -3315,11 +3315,13 @@ def run_episode(  # noqa: C901
                             )
                         recheck_prov = ledger.deliver(recheck_frames)
                         if cap is not None:
-                            cap.begin_turn(
-                                tick,
-                                n_frames_handed=len(recheck_frames),
-                                frame_provenance=recheck_prov,
-                                heard_from_human="[in-flight recheck]",
+                            cap.begin_turn(tick)
+                            cap.set_frame_provenance(recheck_prov)
+                            cap.record(
+                                heard="[in-flight recheck]",
+                                n_frames_new=len(recheck_frames),
+                                frames_new=recheck_prov,
+                                answers_visible_cumulative=ledger.answers_seen(),
                                 held=sorted(obs.get("held") or []),
                             )
                         t_rc0 = time.perf_counter()

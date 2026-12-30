@@ -4175,6 +4175,81 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertEqual(utt.pcm_bytes, b"")
         self.assertEqual(utt.asr_text, "")
 
+        # Real IOCapture through an in-flight self-abort recheck: zero capture errors and clean turn provenance
+        import base64
+        import io
+        import tempfile
+        from PIL import Image
+        from simulator.interaction.episode_loop import run_episode
+        from simulator.interaction.io_capture import IOCapture
+
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), (100, 150, 200)).save(buf, format="PNG")
+        png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cap = IOCapture(tmp, tag="recheck_test")
+
+            class _CapBackend(_MockBackend):
+                def generate(self, messages: list[dict]) -> str:
+                    imgs = [
+                        ("b64", f)
+                        for m in messages
+                        for f in (m.get("images") or ())
+                    ]
+                    saved = cap.save_images(imgs)
+                    cap.record_request("mock", {"messages": []}, saved)
+                    out = super().generate(messages)
+                    cap.record_response(out, latency_s=0.1)
+                    return out
+
+            class _WalkEnv(_MockEnv):
+                def step(self, cmd: str) -> dict:
+                    return {
+                        "frames": [png_b64, png_b64],
+                        "held": [],
+                        "score": {"success": False},
+                    }
+
+            class _ActProto(_MockProto):
+                def _assistant_messages(
+                    self, view: dict, *, first: bool, frames: list, heard: str
+                ) -> list[dict]:
+                    del view, first
+                    return [{"role": "user", "content": f"heard={heard}", "images": list(frames)}]
+
+                def _human_command(self, obs, say, frames):
+                    del obs, frames
+                    return "[Forward]" if not say else None
+
+            args_rc = _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=3.0,
+                tts_mode="estimated",
+                tts_words_per_second=2.5,
+                tts_base_overhead_s=0.0,
+                barge_in=True,
+                assistant_self_abort=True,
+                assistant_poll_interval_s=0.5,
+            )
+            cap_backend = _CapBackend(
+                ["$interrupt$Walk forward now please.", "$abort$", "$done$"]
+            )
+            cap_backend.io_capture = cap
+            run_episode(
+                _WalkEnv(),
+                _ActProto(max_ticks=5),
+                cap_backend,
+                _DummyLogger(),
+                args_rc,
+                {"frames": [png_b64], "held": [], "score": {"success": False}},
+            )
+            self.assertEqual(cap.errors, [], f"unexpected IOCapture errors: {cap.errors}")
+            self.assertTrue(
+                any(t.get("heard") == "[in-flight recheck]" for t in cap.turns),
+                f"expected recheck turn recorded in IOCapture: {[t.get('heard') for t in cap.turns]}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
