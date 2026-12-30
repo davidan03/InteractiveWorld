@@ -3261,9 +3261,18 @@ def run_episode(  # noqa: C901
                         cur_if.walk_chunks_while_inflight
                     )
                     a_cap_rc = int(getattr(args, "assistant_frame_cap", 0) or 0)
-                    recheck_frames, _ = _assistant_frame_batch(
-                        fb, tick, True, interaction, a_cap_rc
-                    )
+                    if (
+                        tick != 0
+                        and assistant_pending_intervals > 1
+                        and hasattr(fb, "recent_frames")
+                    ):
+                        recheck_frames = fb.recent_frames(assistant_pending_intervals)
+                        if a_cap_rc > 0 and len(recheck_frames) > a_cap_rc:
+                            recheck_frames = recheck_frames[-a_cap_rc:]
+                    else:
+                        recheck_frames, _ = _assistant_frame_batch(
+                            fb, tick, True, interaction, a_cap_rc
+                        )
                     recheck_raw = ""
                     recheck_gen_s = 0.0
                     recheck_msgs: list[dict[str, Any]] = []
@@ -3328,6 +3337,7 @@ def run_episode(  # noqa: C901
                         recheck_raw = backend.generate(recheck_msgs)
                         recheck_gen_s = proto._tadd("t_gen_s", t_rc0)
                         proto._tk["t_gen_s"].append(round(recheck_gen_s, 3))
+                        assistant_pending_intervals = 0
                     sim_clock.note_assistant_polled()
                     recheck_stripped = (recheck_raw or "").strip()
                     recheck_low = recheck_stripped.lower()
@@ -3358,6 +3368,18 @@ def run_episode(  # noqa: C901
                         rc_say = ""
                     elif rc_mode == "abort" and rc_say and len(rc_say) < 2:
                         rc_say = ""
+                    if cap is not None and not callable(should_abort_fn):
+                        _rc_cap_fields = {
+                            "in_flight_recheck": True,
+                            "parsed_mode": rc_mode,
+                            "parsed_say": rc_say,
+                            "parsed_done": rc_done,
+                            "recheck_aborted": False,
+                        }
+                        if hasattr(cap, "record_for_turn"):
+                            cap.record_for_turn(tick, **_rc_cap_fields)
+                        else:
+                            cap.record(**_rc_cap_fields)
                     if rc_mode == "abort" or (rc_mode != "silence" and (rc_say or rc_done)):
                         is_replace = bool(rc_say or rc_done)
                         aborted_had_early = bool(
@@ -3377,6 +3399,20 @@ def run_episode(  # noqa: C901
                             self_aborted_this_tick = True
                             consecutive_self_aborts += 1
                             assistant_pending_intervals = 0
+                            if cap is not None and not callable(should_abort_fn):
+                                if hasattr(cap, "record_for_turn"):
+                                    cap.record_for_turn(tick, recheck_aborted=True)
+                                    _ab_disp = abort_rec.get("dispatched_at_tick")
+                                    if _ab_disp is not None and int(_ab_disp) != tick:
+                                        cap.record_for_turn(
+                                            int(_ab_disp),
+                                            aborted_at_tick=tick,
+                                            abort_reason=str(
+                                                abort_rec.get("reason") or ""
+                                            ),
+                                        )
+                                else:
+                                    cap.record(recheck_aborted=True)
                             if (
                                 (
                                     aborted_had_early
@@ -3965,12 +4001,26 @@ def run_episode(  # noqa: C901
                     }
                 )
             if cap is not None:
-                cap.record(
-                    parsed_mode=a_out.get("mode"),
-                    parsed_say=a_out.get("say"),
-                    parsed_done=bool(a_out.get("done")),
-                    **turn_metadata,
+                _cap_target_turn = (
+                    int(dispatched_at_tick)
+                    if dispatched_at_tick is not None
+                    else tick
                 )
+                if hasattr(cap, "record_for_turn"):
+                    cap.record_for_turn(
+                        _cap_target_turn,
+                        parsed_mode=a_out.get("mode"),
+                        parsed_say=a_out.get("say"),
+                        parsed_done=bool(a_out.get("done")),
+                        **turn_metadata,
+                    )
+                else:
+                    cap.record(
+                        parsed_mode=a_out.get("mode"),
+                        parsed_say=a_out.get("say"),
+                        parsed_done=bool(a_out.get("done")),
+                        **turn_metadata,
+                    )
             if a_out.get("mode") == "silence":
                 dlog.silence(
                     "assistant",
@@ -4518,6 +4568,7 @@ def run_episode(  # noqa: C901
                 and assistant_in_flight_wait
                 and a_out.get("_streaming_speech")
                 and not resuming_walk
+                and not from_queue
             ):
                 expected_watch_cmd = (
                     getattr(interaction_turn, "expected_watch_command", "")
@@ -4614,9 +4665,7 @@ def run_episode(  # noqa: C901
                 sim_clock.in_flight is not None
                 and sim_clock.in_flight.played_fraction(sim_clock.sim_time_s) <= 0.0
             )
-            if current_turn_human_say and (
-                interaction is None or interaction.spec.family != "WATCH"
-            ):
+            if current_turn_human_say:
                 proto._last_cmd_error = ""
             if (
                 current_turn_human_say
@@ -4855,6 +4904,7 @@ def run_episode(  # noqa: C901
             None,
         )
         public_attempts: list[dict[str, object]] = []
+        step_added_frames = False
         for attempt in step_attempts:
             attempt_observation = attempt.get("_observation")
             public_attempt = {
@@ -4884,6 +4934,7 @@ def run_episode(  # noqa: C901
                 fb.add_interval(rendered_frames, _obs_frame_segs(attempt_observation))
                 if len(fb.intervals) > _fb_before:
                     assistant_pending_intervals += 1
+                    step_added_frames = True
                 ledger.note(
                     fb,
                     f"tick{tick}:attempt{attempt_index}:{cmd}",
@@ -5084,7 +5135,8 @@ def run_episode(  # noqa: C901
                 text=cmd,
                 ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
             )
-            fresh_frames = True
+            if step_added_frames:
+                fresh_frames = True
             continue
         if resuming_walk:
             active_walk_cmd = None
@@ -5160,6 +5212,8 @@ def run_episode(  # noqa: C901
                     after_action_success=True,
                 )
                 _advance_human_speech(deferred_dt_s)
+                if not proto._pending_cmds:
+                    awaiting_reply_after_question = True
                 if cap is not None:
                     cap.record(human_say=released_human_say)
             interaction.note_step(
@@ -5230,7 +5284,8 @@ def run_episode(  # noqa: C901
                 held_after=sorted(obs.get("held") or []),
                 env_action_attempts=public_attempts,
             )
-        fresh_frames = True
+        if step_added_frames:
+            fresh_frames = True
         # ⛔ NO HALT-ON-GOAL. Stopping the instant object state happens to satisfy the key would freeze
         # the episode at a guesser's luckiest moment and credit it -- see the DECLARE-DONE note above.
         # The tick is recorded because "when did it first become true" is still worth knowing; it is

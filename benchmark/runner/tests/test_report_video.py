@@ -1056,3 +1056,91 @@ class VideoTest(unittest.TestCase):
             self.assertGreaterEqual(len(pts), 80)  # ~7.0s * 12fps = 84 frames
             self.assertEqual(pts[0], 0)
             self.assertEqual(set(b - a for a, b in zip(pts, pts[1:])), {1})
+
+    def test_deduplicate_frames_merges_mixed_resolution_copies_by_provenance_and_prefers_high_res(
+        self,
+    ) -> None:
+        from PIL import Image
+        from benchmark.runner.video import _deduplicate_frames, _frame_records
+
+        with tempfile.TemporaryDirectory() as tmp:
+            io_dir = Path(tmp)
+            Image.new("RGB", (512, 405), (10, 20, 30)).save(io_dir / "t19_0.png")
+            Image.new("RGB", (960, 760), (40, 50, 60)).save(io_dir / "t19_1_hi.png")
+            Image.new("RGB", (512, 405), (40, 50, 60)).save(io_dir / "t24_1_lo.png")
+
+            # Legacy trace (no frame_index in provenance, inferred from contiguous n_frames == 2)
+            r19 = _frame_records(
+                io_dir,
+                [
+                    {
+                        "file": "t19_0.png",
+                        "sha256": "aaa",
+                        "px": [512, 405],
+                        "global_index": 56,
+                        "provenance": {"interval": 19, "source": "tick18:attempt1:[LookAt]", "n_frames": 2},
+                    },
+                    {
+                        "file": "t19_1_hi.png",
+                        "sha256": "bbb_hi",
+                        "px": [960, 760],
+                        "global_index": 57,
+                        "provenance": {"interval": 19, "source": "tick18:attempt1:[LookAt]", "n_frames": 2},
+                    },
+                ],
+                turn=19,
+            )
+            r24 = _frame_records(
+                io_dir,
+                [
+                    {
+                        "file": "t19_0.png",
+                        "sha256": "aaa",
+                        "px": [512, 405],
+                        "global_index": 80,
+                        "provenance": {"interval": 19, "source": "tick18:attempt1:[LookAt]", "n_frames": 2},
+                    },
+                    {
+                        "file": "t24_1_lo.png",
+                        "sha256": "bbb_lo",
+                        "px": [512, 405],
+                        "global_index": 81,
+                        "provenance": {"interval": 19, "source": "tick18:attempt1:[LookAt]", "n_frames": 2},
+                    },
+                ],
+                turn=24,
+            )
+            deduped = _deduplicate_frames(r19 + r24)
+            self.assertEqual(len(deduped), 2)
+            self.assertEqual([d["path"].name for d in deduped], ["t19_0.png", "t19_1_hi.png"])
+
+            # Explicit frame_index: low-res arrives first, high-res upgrades it in-place
+            r_lo_first = _frame_records(
+                io_dir,
+                [
+                    {
+                        "file": "t24_1_lo.png",
+                        "sha256": "bbb_lo",
+                        "px": [512, 405],
+                        "global_index": 57,
+                        "provenance": {"interval": 19, "frame_index": 1, "source": "tick18:attempt1:[LookAt]", "n_frames": 2},
+                    },
+                ],
+                turn=19,
+            )
+            r_hi_later = _frame_records(
+                io_dir,
+                [
+                    {
+                        "file": "t19_1_hi.png",
+                        "sha256": "bbb_hi",
+                        "px": [960, 760],
+                        "global_index": 81,
+                        "provenance": {"interval": 19, "frame_index": 1, "source": "tick18:attempt1:[LookAt]", "n_frames": 2},
+                    },
+                ],
+                turn=24,
+            )
+            upgraded = _deduplicate_frames(r_lo_first + r_hi_later)
+            self.assertEqual(len(upgraded), 1)
+            self.assertEqual(upgraded[0]["path"].name, "t19_1_hi.png")

@@ -346,6 +346,15 @@ class IOCapture:
         if cur is not None:
             cur.update(kw)
 
+    def record_for_turn(self, turn: int, **kw: Any) -> None:
+        """Merge loop-side facts into the turn matching ``turn``, falling back to current."""
+        target = int(turn)
+        for entry in reversed(self.turns):
+            if entry.get("turn") == target:
+                entry.update(kw)
+                return
+        self.record(**kw)
+
     def record_episode_frames(self, ledger: Any) -> None:
         """The whole episode's interval table, so the trail stands alone without the render log."""
         self.meta["intervals"] = list(getattr(ledger, "intervals", []))
@@ -404,7 +413,7 @@ class FrameLedger:
     def __init__(self, answers: set[str]) -> None:
         self.answers: set[str] = {str(a) for a in answers if a}
         self.intervals: list[dict] = []
-        self.owner: dict[int, int] = {}
+        self.owner: dict[int, tuple[int, int]] = {}
         self.cum: list[dict] = []
 
     def note(self, fb: Any, source: str, obs: dict) -> None:
@@ -425,19 +434,20 @@ class FrameLedger:
                     "n_frames": len(fb.intervals[i]),
                 }
             )
-            for fr in fb.intervals[i]:
-                self.owner[id(fr)] = i
+            for frame_idx, fr in enumerate(fb.intervals[i]):
+                self.owner[id(fr)] = (i, frame_idx)
 
     def trace(self, frames: list) -> list[dict]:
         """Return source provenance for ``frames`` without changing delivery history."""
         out: list[dict] = []
         for fr in frames:
-            i = self.owner.get(id(fr))
-            out.append(
-                dict(self.intervals[i])
-                if i is not None and i < len(self.intervals)
-                else {"interval": None, "source": "(unattributed)"}
-            )
+            entry = self.owner.get(id(fr))
+            if entry is not None and entry[0] < len(self.intervals):
+                rec = dict(self.intervals[entry[0]])
+                rec["frame_index"] = entry[1]
+                out.append(rec)
+            else:
+                out.append({"interval": None, "source": "(unattributed)"})
         return out
 
     def deliver(self, frames: list) -> list[dict]:

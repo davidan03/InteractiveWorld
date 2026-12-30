@@ -461,6 +461,20 @@ def _frame_records(
         prov = frame.get("provenance") if isinstance(frame.get("provenance"), Mapping) else {}
         source = prov.get("source") if isinstance(prov.get("source"), str) else None
         interval = prov.get("interval") if type(prov.get("interval")) is int else None
+        frame_index = (
+            prov.get("frame_index") if type(prov.get("frame_index")) is int else None
+        )
+        n_frames_in_interval = (
+            prov.get("n_frames") if type(prov.get("n_frames")) is int else None
+        )
+        px = frame.get("px")
+        px_area = (
+            int(px[0]) * int(px[1])
+            if isinstance(px, (list, tuple))
+            and len(px) == 2
+            and all(type(v) is int and v > 0 for v in px)
+            else 0
+        )
         source_tick: int | None = None
         is_prologue: bool | None = None
         if source is not None:
@@ -478,6 +492,9 @@ def _frame_records(
                 "global_index": frame.get("global_index"),
                 "source": source,
                 "interval": interval,
+                "frame_index": frame_index,
+                "n_frames_in_interval": n_frames_in_interval,
+                "px_area": px_area,
                 "source_tick": source_tick,
                 "is_prologue": is_prologue,
                 "content_digest": frame.get("sha256") or frame.get("same_as") or None,
@@ -485,23 +502,70 @@ def _frame_records(
                 "order": order,
             }
         )
+    idx = 0
+    while idx < len(frames):
+        iv = frames[idx].get("interval")
+        end = idx + 1
+        while end < len(frames) and frames[end].get("interval") == iv:
+            end += 1
+        if type(iv) is int:
+            n_expected = frames[idx].get("n_frames_in_interval")
+            if (
+                type(n_expected) is int
+                and n_expected == (end - idx)
+                and all(frames[j].get("frame_index") is None for j in range(idx, end))
+            ):
+                for offset, j in enumerate(range(idx, end)):
+                    frames[j]["frame_index"] = offset
+        idx = end
     return frames
 
 
 def _deduplicate_frames(frames: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    unique: dict[tuple[str, Any], dict[str, Any]] = {}
+    unique: dict[tuple[Any, ...], dict[str, Any]] = {}
+    seen_digests: dict[str, tuple[Any, ...]] = {}
     sequence = 0
     for frame in frames:
+        interval = frame.get("interval")
+        frame_index = frame.get("frame_index")
         content_digest = frame.get("content_digest")
         global_index = frame.get("global_index")
-        if isinstance(content_digest, str) and content_digest:
+        if type(interval) is int and type(frame_index) is int:
+            key: tuple[Any, ...] = ("prov", interval, frame_index)
+        elif isinstance(content_digest, str) and content_digest:
             key = ("content", content_digest)
         elif type(global_index) is int:
             key = ("global", global_index)
         else:
             key = ("digest", frame.get("digest"))
-        if key not in unique:
+        existing_key = (
+            seen_digests.get(content_digest)
+            if isinstance(content_digest, str) and content_digest
+            else None
+        )
+        if key in unique:
+            existing = unique[key]
+            if int(frame.get("px_area", 0) or 0) > int(existing.get("px_area", 0) or 0):
+                existing["path"] = frame["path"]
+                existing["px_area"] = frame.get("px_area", 0)
+                if content_digest:
+                    existing["content_digest"] = content_digest
+                    existing["digest"] = frame.get("digest")
+                    seen_digests[content_digest] = key
+            elif isinstance(content_digest, str) and content_digest:
+                seen_digests.setdefault(content_digest, key)
+        elif existing_key is not None and existing_key in unique:
+            existing = unique[existing_key]
+            if type(interval) is int and type(frame_index) is int and existing.get("frame_index") is None:
+                existing["interval"] = interval
+                existing["frame_index"] = frame_index
+            if int(frame.get("px_area", 0) or 0) > int(existing.get("px_area", 0) or 0):
+                existing["path"] = frame["path"]
+                existing["px_area"] = frame.get("px_area", 0)
+        else:
             unique[key] = {**frame, "sequence": sequence}
+            if isinstance(content_digest, str) and content_digest:
+                seen_digests[content_digest] = key
             sequence += 1
     values = list(unique.values())
     has_provenance = any(
@@ -509,26 +573,29 @@ def _deduplicate_frames(frames: Sequence[Mapping[str, Any]]) -> list[dict[str, A
         for f in values
     )
     if has_provenance:
-        def _prov_key(frame: Mapping[str, Any]) -> tuple[int, int, int, int, int]:
+        def _prov_key(frame: Mapping[str, Any]) -> tuple[int, int, int, int, int, int]:
             is_pro = frame.get("is_prologue")
             interval = frame.get("interval")
             src_tick = frame.get("source_tick")
             turn = frame.get("turn")
             gi = frame.get("global_index")
+            f_idx = frame.get("frame_index")
             seq = int(frame.get("sequence", 0) or 0)
             gi_i = int(gi) if type(gi) is int else seq
+            fi_i = int(f_idx) if type(f_idx) is int else gi_i
             if is_pro is True:
-                return (0, int(interval) if type(interval) is int else -1, 0, gi_i, seq)
+                return (0, int(interval) if type(interval) is int else -1, 0, fi_i, gi_i, seq)
             if type(src_tick) is int:
                 return (
                     1,
                     src_tick,
                     int(interval) if type(interval) is int else 10**9,
+                    fi_i,
                     gi_i,
                     seq,
                 )
             turn_i = int(turn) if type(turn) is int else 10**9
-            return (1, turn_i, int(interval) if type(interval) is int else -1, gi_i, seq)
+            return (1, turn_i, int(interval) if type(interval) is int else -1, fi_i, gi_i, seq)
 
         return sorted(values, key=_prov_key)
     return sorted(

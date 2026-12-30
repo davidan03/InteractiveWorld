@@ -4250,6 +4250,356 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
                 f"expected recheck turn recorded in IOCapture: {[t.get('heard') for t in cap.turns]}",
             )
 
+    def test_v2_second_audit_fixes_recheck_iocapture_watch_deferred_queue_zeroframe(
+        self,
+    ) -> None:
+        import base64
+        import io
+        import tempfile
+        from PIL import Image
+        from simulator.interaction.episode_loop import run_episode
+        from simulator.interaction.io_capture import IOCapture
+
+        def _mk_png(rgb: tuple[int, int, int]) -> str:
+            b = io.BytesIO()
+            Image.new("RGB", (32, 32), rgb).save(b, format="PNG")
+            return base64.b64encode(b.getvalue()).decode("ascii")
+
+        p0 = _mk_png((10, 20, 30))
+        p1a, p1b = _mk_png((40, 50, 60)), _mk_png((70, 80, 90))
+        p2a, p2b = _mk_png((100, 110, 120)), _mk_png((130, 140, 150))
+        p3a, p3b = _mk_png((160, 170, 180)), _mk_png((190, 200, 210))
+
+        # 1 & 2: Non-aborting ($silent$) recheck gets ALL pending intervals, resets pending count,
+        # records frame_index, keeps recheck turn as silence, and attributes delivery to dispatched_at_tick.
+        with tempfile.TemporaryDirectory() as tmp:
+            cap = IOCapture(tmp, tag="silent_recheck_test")
+
+            class _CapBackend(_MockBackend):
+                def generate(self, messages: list[dict]) -> str:
+                    imgs = [
+                        ("b64", f)
+                        for m in messages
+                        for f in (m.get("images") or ())
+                    ]
+                    saved = cap.save_images(imgs)
+                    cap.record_request("mock", {"messages": []}, saved)
+                    out = super().generate(messages)
+                    cap.record_response(out, latency_s=0.1)
+                    return out
+
+            class _SeqEnv(_MockEnv):
+                def __init__(self) -> None:
+                    super().__init__(frames_per_step=2)
+                    self._batches = [[p1a, p1b], [p2a, p2b], [p3a, p3b]]
+                    self._i = 0
+
+                def step(self, cmd: str) -> dict:
+                    del cmd
+                    fr = self._batches[min(self._i, len(self._batches) - 1)]
+                    self._i += 1
+                    return {"frames": list(fr), "held": [], "score": {"success": False}}
+
+            class _SeqProto(_MockProto):
+                def _assistant_messages(
+                    self, view: dict, *, first: bool, frames: list, heard: str
+                ) -> list[dict]:
+                    del view, first
+                    return [{"role": "user", "content": f"heard={heard}", "images": list(frames)}]
+
+                def _human_command(self, obs, say, frames):
+                    del obs, frames
+                    return "[Forward]" if not say else None
+
+            args_s = _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=0.6,
+                tts_mode="estimated",
+                tts_words_per_second=1.5,
+                tts_base_overhead_s=0.0,
+                barge_in=True,
+                assistant_self_abort=True,
+                assistant_abort_min_frames=2,
+                assistant_poll_interval_s=0.2,
+            )
+            backend_s = _CapBackend(
+                [
+                    "$interrupt$Walk slowly toward the silver shelf across the room.",
+                    "$silent$",
+                    "$done$",
+                ]
+            )
+            backend_s.io_capture = cap
+            run_episode(
+                _SeqEnv(),
+                _SeqProto(max_ticks=8),
+                backend_s,
+                _DummyLogger(),
+                args_s,
+                {"frames": [p0], "held": [], "score": {"success": False}},
+            )
+            self.assertEqual(cap.errors, [])
+            recheck_turns = [t for t in cap.turns if t.get("heard") == "[in-flight recheck]"]
+            self.assertEqual(len(recheck_turns), 1, f"turns={[t.get('turn') for t in cap.turns]}")
+            rc_t = recheck_turns[0]
+            # Recheck must see ALL 2 pending intervals (4 frames) with frame_index provenance
+            rc_intervals = sorted({f.get("interval") for f in rc_t.get("frames_new") or ()})
+            self.assertEqual(len(rc_intervals), 2, f"recheck missed intervals: {rc_t.get('frames_new')}")
+            self.assertTrue(
+                all(type(f.get("frame_index")) is int for f in rc_t.get("frames_new") or ()),
+                f"missing frame_index in provenance: {rc_t.get('frames_new')}",
+            )
+            # Recheck stayed $silent$ and must NOT inherit tick 0's interrupt delivery
+            self.assertEqual(rc_t.get("parsed_mode"), "silence")
+            self.assertEqual(rc_t.get("recheck_aborted"), False)
+            self.assertNotIn("latency", rc_t)
+            # Tick 0 (dispatched_at_tick=0) MUST receive its own interrupt parse + latency
+            t0_rec = next(t for t in cap.turns if t.get("turn") == 0)
+            self.assertEqual(t0_rec.get("parsed_mode"), "interrupt")
+            self.assertEqual(t0_rec.get("latency", {}).get("dispatched_at_tick"), 0)
+            # Next normal turn after recheck must NOT re-deliver any interval from rc_intervals
+            after_rc = [t for t in cap.turns if t.get("turn", -1) > rc_t["turn"]]
+            self.assertTrue(after_rc)
+            after_intervals = {
+                f.get("interval")
+                for t in after_rc
+                for f in (t.get("frames_new") or ())
+            }
+            self.assertTrue(
+                after_intervals.isdisjoint(set(rc_intervals)),
+                f"re-delivered recheck intervals {rc_intervals} in later turns: {after_intervals}",
+            )
+
+        # 3: Pre-queued actions (from_queue=True) must NOT be counted as streaming_early_reaction
+        class _QueueProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=8)
+                self._called = 0
+
+            def _human_command(self, obs, say, frames):
+                del obs, frames
+                self._called += 1
+                self._last_human_say = ""
+                if self._called == 1:
+                    self._pending_cmds = ["[TurnLeft]", "[Forward]"]
+                    return "[TurnLeft]"
+                return None
+
+        args_q = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.1,
+            streaming_speech=True,
+            tts_mode="estimated",
+            tts_words_per_second=1.0,
+            tts_base_overhead_s=0.0,
+            assistant_poll_interval_s=0.1,
+        )
+        proto_q = _QueueProto()
+        run_episode(
+            _MockEnv(frames_per_step=6),  # 0.5s per step
+            proto_q,
+            _MockBackend(
+                [
+                    "$silent$",
+                    "$interrupt$Please place the tan bread slices on the wooden table.",
+                    "$done$",
+                ]
+            ),
+            _DummyLogger(),
+            args_q,
+            {"frames": [p0], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(proto_q._n.get("streaming_early_reactions", 0), 0)
+
+        # 4: Zero-frame failed env_step must NOT re-deliver previous interval to assistant
+        class _ZeroFrameFailEnv(_MockEnv):
+            def __init__(self) -> None:
+                super().__init__(frames_per_step=2)
+                self._step_i = 0
+
+            def step(self, cmd: str) -> dict:
+                del cmd
+                self._step_i += 1
+                if self._step_i == 1:
+                    return {"frames": [p1a, p1b], "held": [], "score": {"success": False}}
+                # Step 2 fails with 0 rendered frames
+                return {
+                    "frames": [],
+                    "failures": ["command_failed: empty hand"],
+                    "held": [],
+                    "score": {"success": False},
+                }
+
+        seen_batches: list[list[str]] = []
+
+        class _SpyProto(_MockProto):
+            def _assistant_messages(self, view, *, first, frames, heard):
+                del view, first, heard
+                seen_batches.append(list(frames))
+                return [{"role": "user", "content": "obs"}]
+
+        run_episode(
+            _ZeroFrameFailEnv(),
+            _SpyProto(max_ticks=3, human_responses=["[Forward]", "[Pour] <a> (1) <b> (1)", None]),
+            _MockBackend(["$interrupt$Step forward.", "$interrupt$Now pour.", "$done$"]),
+            _DummyLogger(),
+            _make_args(latency_mode="off"),
+            {"frames": [p0], "held": [], "score": {"success": False}},
+        )
+        # Turn 0: [p0]; Turn 1: [p1a, p1b]; Turn 2 (after 0-frame failed step): [] (NOT [p1a, p1b]!)
+        self.assertEqual(len(seen_batches), 3)
+        self.assertEqual(seen_batches[1], [p1a, p1b])
+        self.assertEqual(seen_batches[2], [])
+
+        # 5: WATCH speech-only turn clears stale proto._last_cmd_error (real TaskPackInteractionSession)
+        spec_w, session_w, _ = ScriptedOracleTaskPackIntegrationTest._load_taskpack_session(
+            "benchmark/tasks/taskpacks/prevention/WATCH-103004.taskpack.json"
+        )
+        self.assertIsNotNone(session_w)
+        # Skip past any watch_opening so model human handles commands & speech
+        session_w._watch_override_started = True
+        session_w._watch_assistant_ever_spoken = True
+        watch_errors_seen: list[str] = []
+
+        class _WatchProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=200)
+                self._interaction_human_policy = "model"
+                self._pending_human_say = ""
+                self._last_human_audio = None
+                self._last_assistant_audio = None
+                self._turn_idx = 0
+
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                self._turn_idx += 1
+                watch_errors_seen.append(str(self._last_cmd_error))
+                if self._turn_idx == 1:
+                    self._last_human_say = ""
+                    return "[Grab] <item_1> (1)"
+                if self._turn_idx == 2:
+                    self._last_human_say = "The grab failed because my hand is empty."
+                    return None
+                self._last_human_say = ""
+                return None
+
+        class _FailOnceEnv(_MockEnv):
+            def __init__(self) -> None:
+                super().__init__(frames_per_step=1)
+                self._counters = {"motion_frames_last": 1}
+
+            def capture_score_baseline(self) -> None:
+                return None
+
+            def step(self, cmd: str) -> dict:
+                del cmd
+                return {
+                    "frames": [p1a],
+                    "outcomes": [
+                        {
+                            "ok": False,
+                            "reason": "GRASP_FAILED",
+                            "detail": "PLACE with an empty hand",
+                        }
+                    ],
+                    "held": [],
+                    "relations": [],
+                    "objects": [],
+                    "score": {"success": False},
+                }
+
+        proto_w = _WatchProto()
+        run_episode(
+            _FailOnceEnv(),
+            proto_w,
+            _MockBackend(["$interrupt$Hold on.", "$silent$", "$interrupt$Try again.", "$done$"]),
+            _DummyLogger(),
+            _make_args(latency_mode="off"),
+            {"frames": [p0], "held": [], "relations": [], "objects": [], "score": {"success": False}},
+            task_id="WATCH-103004",
+            interaction=session_w,
+        )
+        # Turn 2 saw the failure and spoke; turn 3 MUST see cleared _last_cmd_error == ""
+        self.assertGreaterEqual(len(watch_errors_seen), 3, f"watch_errors_seen={watch_errors_seen}")
+        self.assertTrue(
+            "did NOT" in watch_errors_seen[1] or "empty hand" in watch_errors_seen[1],
+            f"turn 2 should see failure: {watch_errors_seen}",
+        )
+        self.assertEqual(watch_errors_seen[2], "", f"stale WATCH error persisted: {watch_errors_seen}")
+
+        # 6: Deferred post-action human speech sets awaiting_reply_after_question=True so human
+        # waits for the in-flight assistant instead of firing a duplicate "Done what's next." on tick+1.
+        spec_g, session_g, _ = ScriptedOracleTaskPackIntegrationTest._load_taskpack_session(
+            "benchmark/tasks/taskpacks/guidance/GUIDE-14003.taskpack.json"
+        )
+        self.assertIsNotNone(session_g)
+        human_call_ticks: list[int] = []
+
+        class _DeferredProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=200)
+                self._interaction_human_policy = "model"
+                self._pending_human_say = ""
+                self._last_human_audio = None
+                self._last_assistant_audio = None
+
+            def _human_command(self, obs, say, frames):
+                del obs, frames
+                human_call_ticks.append(int(self._n.get("ticks", 0)))
+                if not say and self._n.get("human_spoke", 0) >= 1:
+                    self._last_human_say = "Done what's next."
+                    return None
+                if say and "Put the cup" in say:
+                    self._last_human_say = ""
+                    self._pending_human_say = "Done, what's next?"
+                    return "[TurnLeft]"
+                self._last_human_say = ""
+                return None
+
+        proto_def = _DeferredProto()
+        dlog_def = _DummyLogger()
+        args_def = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=1.0,
+            streaming_speech=True,
+            tts_mode="estimated",
+            tts_words_per_second=2.5,
+            tts_base_overhead_s=0.0,
+            assistant_poll_interval_s=0.5,
+        )
+        run_episode(
+            ScriptedOracleTaskPackIntegrationTest._make_taskpack_env(frames_per_step=6),
+            proto_def,
+            _MockBackend(
+                [
+                    "$interrupt$Put the cup on the table.",
+                    "$interrupt$Great, now grab the bowl.",
+                    "$done$",
+                ]
+            ),
+            dlog_def,
+            args_def,
+            {"frames": [p0], "held": [], "relations": [], "objects": [], "score": {"success": False}},
+            task_id="GUIDE-14003",
+            interaction=session_g,
+        )
+        # Immediately after deferred post-action speech at tick 2, tick 3 MUST enter
+        # latency_streaming_wait rather than invoking the human LLM while assistant is thinking.
+        deferred_idx = next(
+            i
+            for i, (kind, kw) in enumerate(dlog_def.events)
+            if kind == "utterance" and kw.get("after_action_success") is True
+        )
+        post_events = dlog_def.events[deferred_idx + 1 : deferred_idx + 5]
+        self.assertTrue(
+            any(kind == "marker" and kw.get("kind") == "latency_streaming_wait" for kind, kw in post_events),
+            f"expected latency_streaming_wait immediately after deferred speech; got {post_events}",
+        )
+        self.assertFalse(
+            any(kind == "utterance" for kind, _ in post_events),
+            f"unexpected immediate duplicate human speech right after deferred speech: {post_events}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
