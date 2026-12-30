@@ -260,7 +260,7 @@ def _run_ffmpeg(
         capture_output=True,
         text=True,
         shell=False,
-        timeout=600,
+        timeout=1200,
     )
 
 
@@ -1072,7 +1072,7 @@ def _prepare_command(
     command.extend(["-vf", vf])
     if timeline is not None:
         command.extend(["-fps_mode", "cfr", "-t", f"{timeline.total_duration_s:.3f}"])
-    command.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+    command.extend(["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"])
     if subtitle is not None:
         command.extend(["-c:s", "mov_text", "-metadata:s:s:0", "language=eng"])
     command.extend(["-movflags", "+faststart", str(destination)])
