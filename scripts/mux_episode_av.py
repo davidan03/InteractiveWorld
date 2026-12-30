@@ -300,7 +300,9 @@ def collect_timed_clip_specs(
                 frac = float(entry.get("played_fraction", 1.0) or 0.0)
                 if frac <= 0.0:
                     continue
-                trim_s = max(0.05, dur_s * frac) if frac < 1.0 else None
+                if frac < 1.0 and (dur_s * frac) < 0.12:
+                    continue
+                trim_s = (dur_s * frac) if frac < 1.0 else None
                 start_s = max(0.0, float(rt.prologue_offset_s) + float(entry["onset_s"]))
                 rt_specs.append(
                     (
@@ -562,7 +564,12 @@ def build_ffmpeg_command(
         label = f"a{idx}"
         chain: list[str] = []
         if spec.trim_duration_s is not None and spec.trim_duration_s > 0.0:
-            chain.append(f"atrim=0:{spec.trim_duration_s:.3f},asetpts=PTS-STARTPTS")
+            fade_d = min(0.03, spec.trim_duration_s * 0.25)
+            fade_st = max(0.0, spec.trim_duration_s - fade_d)
+            chain.append(
+                f"atrim=0:{spec.trim_duration_s:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=out:st={fade_st:.3f}:d={fade_d:.3f}"
+            )
             eff_dur = spec.trim_duration_s
         else:
             eff_dur = spec.duration_s

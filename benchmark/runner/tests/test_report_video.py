@@ -921,3 +921,75 @@ class VideoTest(unittest.TestCase):
             self.assertEqual(len(hum_cues), 1)
             self.assertAlmostEqual(hum_cues[0][0], 9.00, places=2)
             self.assertAlmostEqual(hum_cues[0][1], 11.00, places=2)
+
+    def test_realtime_timeline_provenance_sync_deferred_speech_watch_opening_and_overlap_flatten(
+        self,
+    ) -> None:
+        from benchmark.runner.video import (
+            _deduplicate_frames,
+            _flatten_overlapping_cues,
+            build_realtime_timeline,
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            # Subsampled frames: global_index is 0..5, while dialogue rendered frames reach 120.
+            # Also includes an unindexed early turn-5 frame that must stay before turn-50.
+            raw_frames = [
+                {"path": root / "p0.png", "global_index": 0, "turn": 0, "source": "start_state", "interval": 0, "source_tick": None, "is_prologue": True, "order": 0},
+                {"path": root / "t5_unindexed.png", "global_index": None, "turn": 5, "source": None, "interval": None, "source_tick": None, "is_prologue": None, "order": 1, "digest": "d5"},
+                {"path": root / "t50_0.png", "global_index": 1, "turn": 50, "source": "tick50:attempt1:[Walk]", "interval": 5, "source_tick": 50, "is_prologue": False, "order": 0},
+                {"path": root / "t50_1.png", "global_index": 2, "turn": 50, "source": "tick50:attempt1:[Walk]", "interval": 5, "source_tick": 50, "is_prologue": False, "order": 1},
+            ]
+            ordered = _deduplicate_frames(raw_frames)
+            self.assertEqual([Path(f["path"]).name for f in ordered], ["p0.png", "t5_unindexed.png", "t50_0.png", "t50_1.png"])
+
+            dialogue_events = [
+                {"seq": 0, "tick": None, "frame": 1, "speaker": "human", "kind": "utterance", "text": "Hi Assistant, getting drinks ready.", "meta": {"channel": "opening"}},
+                {"seq": 1, "tick": 5, "frame": 10, "speaker": "system", "kind": "marker", "marker": "env_step", "text": "[TurnLeft]"},
+                {"seq": 2, "tick": 5, "frame": 10, "speaker": "system", "kind": "marker", "marker": "walk_chunk", "ref": "sim_time_s=12.00", "text": "[TurnLeft]"},
+                {"seq": 3, "tick": 50, "frame": 100, "speaker": "system", "kind": "marker", "marker": "latency_streaming_wait", "ref": "sim_time_s=80.00", "text": "10.00s"},
+                {"seq": 4, "tick": 50, "frame": 120, "speaker": "system", "kind": "marker", "marker": "env_step", "text": "[Walk]"},
+                {"seq": 5, "tick": 50, "frame": 120, "speaker": "system", "kind": "marker", "marker": "walk_chunk", "ref": "sim_time_s=84.00", "text": "[Walk]"},
+                # Inverted legacy deferred speech order (human_speech_time before dlog.utterance)
+                {"seq": 6, "tick": 50, "frame": 120, "speaker": "system", "kind": "marker", "marker": "human_speech_time", "ref": "sim_time_s=86.00", "text": "2.00s"},
+                {"seq": 7, "tick": 50, "frame": 120, "speaker": "human", "kind": "utterance", "text": "Done, what next?", "meta": {"channel": "speech", "after_action_success": True}},
+            ]
+            eval_payload = {
+                "counters": {
+                    "latency_self_aborts": [
+                        {
+                            "dispatched_at_tick": 10,
+                            "dispatched_at_s": 20.0,
+                            "onset_latency_s": 2.0,
+                            "speech_duration_s": 5.0,
+                            "played_fraction": 0.01,  # 50ms -> must be dropped
+                            "played_prefix": "Turn",
+                        }
+                    ]
+                }
+            }
+            tl = build_realtime_timeline(ordered, dialogue_events, eval_payload, prologue_fps=4.0)
+            self.assertIsNotNone(tl)
+            assert tl is not None
+            # Only 1 prologue frame -> 0.25s; WATCH opening cue must STILL be emitted!
+            self.assertAlmostEqual(tl.prologue_offset_s, 0.25, places=3)
+            self.assertTrue(any("getting drinks ready" in c[2] for c in tl.caption_cues))
+            # tick50 frames placed at true sim_time_s 80.00..84.00 (+0.25s prologue), NOT early!
+            t50_entry = [e for e in tl.frame_entries if e[0].name == "t50_0.png"][0]
+            self.assertAlmostEqual(t50_entry[1], 80.25, places=2)
+            # Legacy deferred human speech cue preserved
+            self.assertTrue(any("Done, what next?" in c[2] for c in tl.caption_cues))
+            # Sub-120ms self-abort dropped
+            self.assertTrue(tl.assistant_clips[10][0]["dropped"])
+            self.assertFalse(any("Turn..." in c[2] for c in tl.caption_cues))
+
+            # Overlapping cues flattened cleanly without crushing long cues
+            flat = _flatten_overlapping_cues(
+                [(10.0, 16.0, "Assistant: Long sentence."), (10.3, 12.0, "Human: Wait.")]
+            )
+            self.assertEqual(len(flat), 3)
+            self.assertEqual(flat[0][2], "Assistant: Long sentence.")
+            self.assertEqual(flat[1][2], "Assistant: Long sentence.\nHuman: Wait.")
+            self.assertEqual(flat[2][2], "Assistant: Long sentence.")
+            self.assertAlmostEqual(flat[2][1], 16.0, places=2)

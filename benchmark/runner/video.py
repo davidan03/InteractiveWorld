@@ -444,6 +444,9 @@ def _human_frames(io_dir: Path, turns: Sequence[Any]) -> list[dict[str, Any]]:
     return candidates
 
 
+_PROVENANCE_TICK_RE = re.compile(r"^tick(\d+):")
+
+
 def _frame_records(
     io_dir: Path, records: Sequence[Any], turn: Any
 ) -> list[dict[str, Any]]:
@@ -455,11 +458,28 @@ def _frame_records(
         _require_within(path, io_dir)
         if not path.is_file():
             continue
+        prov = frame.get("provenance") if isinstance(frame.get("provenance"), Mapping) else {}
+        source = prov.get("source") if isinstance(prov.get("source"), str) else None
+        interval = prov.get("interval") if type(prov.get("interval")) is int else None
+        source_tick: int | None = None
+        is_prologue: bool | None = None
+        if source is not None:
+            if source == "start_state" or source.startswith("prologue:"):
+                is_prologue = True
+            else:
+                m_tick = _PROVENANCE_TICK_RE.match(source)
+                if m_tick:
+                    source_tick = int(m_tick.group(1))
+                    is_prologue = False
         frames.append(
             {
                 "path": path,
                 "turn": turn,
                 "global_index": frame.get("global_index"),
+                "source": source,
+                "interval": interval,
+                "source_tick": source_tick,
+                "is_prologue": is_prologue,
                 "digest": frame.get("sha256") or frame.get("same_as") or str(path),
                 "order": order,
             }
@@ -480,8 +500,36 @@ def _deduplicate_frames(frames: Sequence[Mapping[str, Any]]) -> list[dict[str, A
         if key not in unique:
             unique[key] = {**frame, "sequence": sequence}
             sequence += 1
+    values = list(unique.values())
+    has_provenance = any(
+        type(f.get("interval")) is int or f.get("is_prologue") is not None
+        for f in values
+    )
+    if has_provenance:
+        def _prov_key(frame: Mapping[str, Any]) -> tuple[int, int, int, int, int]:
+            is_pro = frame.get("is_prologue")
+            interval = frame.get("interval")
+            src_tick = frame.get("source_tick")
+            turn = frame.get("turn")
+            order = frame.get("order")
+            seq = int(frame.get("sequence", 0) or 0)
+            ord_i = int(order) if type(order) is int else seq
+            if is_pro is True:
+                return (0, int(interval) if type(interval) is int else -1, 0, ord_i, seq)
+            if type(src_tick) is int:
+                return (
+                    1,
+                    src_tick,
+                    int(interval) if type(interval) is int else 10**9,
+                    ord_i,
+                    seq,
+                )
+            turn_i = int(turn) if type(turn) is int else 10**9
+            return (1, turn_i, int(interval) if type(interval) is int else -1, ord_i, seq)
+
+        return sorted(values, key=_prov_key)
     return sorted(
-        unique.values(),
+        values,
         key=lambda frame: (
             0 if type(frame.get("global_index")) is int else 1,
             (
@@ -615,6 +663,8 @@ def build_realtime_timeline(
                 )
 
     frame_sim_t: dict[int, float] = {}
+    tick_sim_t: dict[int, float] = {}
+    tick_step_windows: dict[int, tuple[float, float]] = {}
     cur_sim_s = 0.0
     prev_frame = prologue_end_frame
     n_events = len(dialogue_events)
@@ -624,6 +674,7 @@ def build_realtime_timeline(
     opening_text = ""
     done_sim_s: float | None = None
     pending_human_utt: tuple[int, str] | None = None
+    consumed_deferred_utt_indices: set[int] = set()
 
     for idx, ev in enumerate(dialogue_events):
         kind = ev.get("kind")
@@ -631,8 +682,12 @@ def build_realtime_timeline(
         tick = ev.get("tick")
         fr = ev.get("frame")
         ref_sim = _parse_sim_time_ref(ev.get("ref"))
+        if isinstance(tick, int):
+            tick_sim_t.setdefault(tick, cur_sim_s)
 
         if kind == "utterance":
+            if idx in consumed_deferred_utt_indices:
+                continue
             meta = ev.get("meta") if isinstance(ev.get("meta"), Mapping) else {}
             spk = str(ev.get("speaker") or "").lower()
             text = str(ev.get("text") or "").strip()
@@ -658,9 +713,26 @@ def build_realtime_timeline(
             end_s = max(cur_sim_s, ref_sim)
             start_s = max(0.0, end_s - dur_s) if dur_s > 0.0 else cur_sim_s
             cur_sim_s = end_s
+            if isinstance(tick, int):
+                tick_sim_t[tick] = cur_sim_s
             h_tick = tick if isinstance(tick, int) else (pending_human_utt[0] if pending_human_utt else 0)
             h_text = pending_human_utt[1] if pending_human_utt else ""
             pending_human_utt = None
+            if not h_text:
+                for look_i in range(idx + 1, min(n_events, idx + 4)):
+                    look_ev = dialogue_events[look_i]
+                    if look_ev.get("tick") != tick:
+                        break
+                    if (
+                        look_ev.get("kind") == "utterance"
+                        and str(look_ev.get("speaker") or "").lower() == "human"
+                        and not _is_internal_human_action_event(look_ev)
+                    ):
+                        look_txt = str(look_ev.get("text") or "").strip()
+                        if look_txt:
+                            h_text = look_txt
+                            consumed_deferred_utt_indices.add(look_i)
+                            break
             human_clips.setdefault(h_tick, []).append(
                 {
                     "start_s": start_s,
@@ -703,12 +775,25 @@ def build_realtime_timeline(
             span = max(0.02, step_end_s - step_start_s)
             for offset in range(n_new):
                 frame_sim_t[prev_frame + offset] = step_start_s + (offset * span / n_new)
+            if isinstance(tick, int):
+                prev_win = tick_step_windows.get(tick)
+                if prev_win is None:
+                    tick_step_windows[tick] = (step_start_s, step_end_s)
+                else:
+                    tick_step_windows[tick] = (
+                        min(prev_win[0], step_start_s),
+                        max(prev_win[1], step_end_s),
+                    )
             cur_sim_s = max(cur_sim_s, step_end_s)
+            if isinstance(tick, int):
+                tick_sim_t[tick] = cur_sim_s
             prev_frame = fr
             continue
 
         if ref_sim is not None:
             cur_sim_s = max(cur_sim_s, ref_sim)
+            if isinstance(tick, int):
+                tick_sim_t[tick] = cur_sim_s
 
     assistant_clips: dict[int, list[dict[str, Any]]] = {}
     assistant_cues: list[tuple[float, float, str]] = []
@@ -783,15 +868,16 @@ def build_realtime_timeline(
             )
             onset_s = float(row.get("dispatched_at_s", 0.0) or 0.0) + onset_lat
             dur_s = float(row.get("speech_duration_s", 0.0) or 0.0)
-            end_s = onset_s + max(0.0, dur_s * frac)
-            dropped = frac <= 0.0
+            played_s = dur_s * frac
+            end_s = onset_s + max(0.0, played_s)
+            dropped = frac <= 0.0 or (dur_s > 0.0 and played_s < 0.12)
             prefix = str(row.get("played_prefix") or "").strip()
             assistant_clips.setdefault(disp_tick, []).append(
                 {
                     "onset_s": onset_s,
                     "end_s": end_s,
-                    "played_fraction": frac,
-                    "text": prefix,
+                    "played_fraction": 0.0 if dropped else frac,
+                    "text": "" if dropped else prefix,
                     "dropped": dropped,
                 }
             )
@@ -802,14 +888,21 @@ def build_realtime_timeline(
                         (onset_s, max(onset_s + 0.25, end_s), f"Assistant: {prefix}...")
                     )
 
+    has_source_provenance = any(f.get("is_prologue") is not None for f in frames)
     pre_frames: list[Mapping[str, Any]] = []
     post_frames: list[Mapping[str, Any]] = []
     for f in frames:
-        gi = f.get("global_index")
-        if type(gi) is int and gi < prologue_end_frame:
-            pre_frames.append(f)
+        if has_source_provenance:
+            if f.get("is_prologue") is True:
+                pre_frames.append(f)
+            else:
+                post_frames.append(f)
         else:
-            post_frames.append(f)
+            gi = f.get("global_index")
+            if type(gi) is int and gi < prologue_end_frame:
+                pre_frames.append(f)
+            else:
+                post_frames.append(f)
 
     pre_step = 1.0 / max(1.0, float(prologue_fps))
     prologue_offset_s = len(pre_frames) * pre_step
@@ -817,18 +910,53 @@ def build_realtime_timeline(
     episode_end_sim_s = max(cur_sim_s, max_audio_end_sim_s, done_sim_s or 0.0) + 0.5
     post_timed: list[tuple[Path, float]] = []
     last_known_sim = 0.0
-    for f in post_frames:
-        gi = f.get("global_index")
-        if type(gi) is int and gi in frame_sim_t:
-            t_sim = frame_sim_t[gi]
-        elif frame_sim_t and type(gi) is int:
-            earlier = [k for k in frame_sim_t if k <= gi]
-            t_sim = frame_sim_t[max(earlier)] if earlier else last_known_sim
-        else:
-            t_sim = last_known_sim
-        t_sim = max(last_known_sim, t_sim)
-        last_known_sim = t_sim
-        post_timed.append((Path(f["path"]), prologue_offset_s + t_sim))
+    if has_source_provenance:
+        grouped: list[tuple[int | None, list[Mapping[str, Any]]]] = []
+        for f in post_frames:
+            src_tick = f.get("source_tick")
+            if type(src_tick) is not int:
+                t_val = f.get("turn")
+                src_tick = int(t_val) if type(t_val) is int else None
+            if grouped and grouped[-1][0] == src_tick:
+                grouped[-1][1].append(f)
+            else:
+                grouped.append((src_tick, [f]))
+        for src_tick, grp in grouped:
+            if src_tick is not None and src_tick in tick_step_windows:
+                w_start, w_end = tick_step_windows[src_tick]
+            elif src_tick is not None and tick_sim_t:
+                earlier_t = [t for t in tick_sim_t if t <= src_tick]
+                base_t = tick_sim_t[max(earlier_t)] if earlier_t else last_known_sim
+                w_start, w_end = base_t, base_t
+            else:
+                w_start, w_end = last_known_sim, last_known_sim
+            w_start = max(last_known_sim, w_start)
+            w_end = max(w_start, w_end)
+            n_grp = len(grp)
+            span = max(0.0, w_end - w_start)
+            for j, f in enumerate(grp):
+                t_sim = (
+                    w_start + (j * span / n_grp)
+                    if span > 0.0 and n_grp > 1
+                    else w_start + (j * 0.02 if j > 0 else 0.0)
+                )
+                t_sim = max(last_known_sim, t_sim)
+                last_known_sim = t_sim
+                post_timed.append((Path(f["path"]), prologue_offset_s + t_sim))
+            last_known_sim = max(last_known_sim, w_end)
+    else:
+        for f in post_frames:
+            gi = f.get("global_index")
+            if type(gi) is int and gi in frame_sim_t:
+                t_sim = frame_sim_t[gi]
+            elif frame_sim_t and type(gi) is int:
+                earlier = [k for k in frame_sim_t if k <= gi]
+                t_sim = frame_sim_t[max(earlier)] if earlier else last_known_sim
+            else:
+                t_sim = last_known_sim
+            t_sim = max(last_known_sim, t_sim)
+            last_known_sim = t_sim
+            post_timed.append((Path(f["path"]), prologue_offset_s + t_sim))
 
     total_duration_s = prologue_offset_s + max(episode_end_sim_s, last_known_sim + 0.5)
     frame_entries: list[tuple[Path, float, float]] = []
@@ -848,10 +976,14 @@ def build_realtime_timeline(
             frame_entries.append((fpath, start_t, max(0.02, end_t - start_t)))
 
     caption_cues: list[tuple[float, float, str]] = []
-    if opening_text and prologue_offset_s > 0.25:
-        caption_cues.append(
-            (max(0.0, prologue_offset_s - min(5.0, prologue_offset_s)), prologue_offset_s, f"Human: {opening_text}")
-        )
+    if opening_text:
+        if prologue_offset_s > 0.25:
+            open_start = max(0.0, prologue_offset_s - min(5.0, prologue_offset_s))
+            open_end = prologue_offset_s
+        else:
+            open_start = 0.0
+            open_end = min(total_duration_s, 4.0)
+        caption_cues.append((open_start, max(open_start + 0.25, open_end), f"Human: {opening_text}"))
     for s, e, txt in assistant_cues:
         caption_cues.append((prologue_offset_s + s, prologue_offset_s + e, txt))
     for s, e, txt in human_spoken_cues:
@@ -964,6 +1096,33 @@ def _write_timed_concat(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _flatten_overlapping_cues(
+    cues: Sequence[tuple[float, float, str]],
+) -> list[tuple[float, float, str]]:
+    """Split overlapping cues into non-overlapping multi-line intervals for MP4 mov_text."""
+    valid = [(float(s), float(e), t) for s, e, t in cues if e > s + 1e-4 and t]
+    if len(valid) <= 1:
+        return valid
+    points = sorted({p for s, e, _ in valid for p in (s, e)})
+    out: list[tuple[float, float, str]] = []
+    for a, b in zip(points, points[1:]):
+        if b - a < 0.05:
+            continue
+        mid = 0.5 * (a + b)
+        lines: list[str] = []
+        for s, e, text in valid:
+            if s <= mid <= e and text not in lines:
+                lines.append(text)
+        if not lines:
+            continue
+        joined = "\n".join(lines)
+        if out and out[-1][2] == joined and abs(out[-1][1] - a) < 0.06:
+            out[-1] = (out[-1][0], b, joined)
+        else:
+            out.append((a, b, joined))
+    return out
+
+
 def _write_subtitles(
     record: Mapping[str, Any],
     destination: Path,
@@ -976,17 +1135,13 @@ def _write_subtitles(
     if config.captions == "off":
         return None
     if timeline is not None and timeline.caption_cues:
-        cues = [
-            (
-                start,
-                end,
-                _sanitize_subtitle(text)
-                if config.captions == "full"
-                else _sanitize_subtitle(text)[:160],
-            )
-            for start, end, text in timeline.caption_cues
-            if _sanitize_subtitle(text)
-        ]
+        cues = _flatten_overlapping_cues(
+            [
+                (start, end, _sanitize_subtitle(text))
+                for start, end, text in timeline.caption_cues
+                if _sanitize_subtitle(text)
+            ]
+        )
     else:
         transcript, _source = load_transcript(record)
         if not transcript:

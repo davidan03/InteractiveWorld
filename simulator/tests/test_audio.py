@@ -2152,6 +2152,31 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
             "Check the wall.",
         )
 
+    def test_prepare_text_for_tts_strips_non_latin_unicode_and_mux_fades_trimmed_clips(self) -> None:
+        from scripts.mux_episode_av import ClipSpec, build_ffmpeg_command
+        from simulator.interaction.audio import prepare_text_for_tts
+
+        self.assertEqual(
+            prepare_text_for_tts("Pick up the orange-striped can just to its right.\u057e", "raw"),
+            "Pick up the orange-striped can just to its right.",
+        )
+        self.assertEqual(
+            prepare_text_for_tts("Check AXO\u057e now.", "spell_acronyms"),
+            "Check A. X. O. now.",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            wav = p / "tick0001_assistant.wav"
+            wav.write_bytes(b"RIFF")
+            cmd = build_ffmpeg_command(
+                p / "in.mp4",
+                [ClipSpec(start_s=1.0, path=wav, duration_s=5.0, trim_duration_s=2.5)],
+                p / "out.mp4",
+            )
+            fc = cmd[cmd.index("-filter_complex") + 1]
+            self.assertIn("atrim=0:2.500", fc)
+            self.assertIn("afade=t=out:st=2.470:d=0.030", fc)
+
 
 if __name__ == "__main__":
     unittest.main()
