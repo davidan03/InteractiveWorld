@@ -713,9 +713,9 @@ class IsaacAgentLoop:
         return """Command grammar (one command per line; use exact object keys):
     [Walk] <target> (1)
     [Run] <target> (1)
-    [Forward]
-    [TurnLeft]
-    [TurnRight]
+    [Forward]                  (or [Forward] <steps>, e.g. [Forward] 2)
+    [TurnLeft]                 (90 deg; or [TurnLeft] <deg>, e.g. [TurnLeft] 30)
+    [TurnRight]                (90 deg; or [TurnRight] <deg>, e.g. [TurnRight] 30)
     [TurnAround]
     [Grab] <object> (1)
     [Flip] <object> (1)
@@ -744,7 +744,7 @@ class IsaacAgentLoop:
     [AnswerPhone] <phone> (1)
     [Attach] <child> (1) <child_point> (0) <parent> (1) <parent_point> (0)
     [Detach] <child> (1) <parent> (1)
-    [Raise] <assembly_root> (1)
+    [Raise] <assembly_root> (1)  (only for tilting a flat-assembled multi-part unit upright)
     [Wait]"""
 
     @staticmethod
@@ -1063,20 +1063,24 @@ class IsaacAgentLoop:
                 object_block = "PRIVATE ACTION-ONLY NAMES: (none yet).\n"
         else:
             object_block = self._objlist_block(objs, desc, vis_only)
+        natural_mode = (
+            str(getattr(self, "_human_policy_mode", "strict") or "strict").strip().lower()
+            == "natural"
+        )
         grammar = self._interaction_grammar()
         if interaction_family == "NARRATE":
             grammar = grammar.replace(
                 "Command grammar (one command per line; use exact object keys):",
-                "PRIVATE ACTION SYNTAX (copy at most one line and use a listed name exactly):",
+                (
+                    "PRIVATE ACTION SYNTAX (use a listed name exactly):"
+                    if natural_mode
+                    else "PRIVATE ACTION SYNTAX (copy at most one line and use a listed name exactly):"
+                ),
             )
         if obs.get("interaction_opaque_handles"):
             grammar = grammar.replace(
                 "use exact object keys", "use exact handles from the current legend"
             )
-        natural_mode = (
-            str(getattr(self, "_human_policy_mode", "strict") or "strict").strip().lower()
-            == "natural"
-        )
         if interaction_family == "GUIDE" and obs.get("interaction_opaque_handles"):
             if natural_mode:
                 action_policy = (

@@ -344,6 +344,9 @@ _DETERMINISTIC_GRASP_PRECONDITION_MARKERS: tuple[str, ...] = (
     "hands full",
     "hand is full",
 )
+_DETERMINISTIC_OUT_OF_REACH_MARKERS: tuple[str, ...] = (
+    "has no valid reach pose from the current stand",
+)
 
 
 def _is_deterministic_physical_command_failure(outcome: Mapping[str, object]) -> bool:
@@ -365,6 +368,10 @@ def _is_deterministic_physical_command_failure(outcome: Mapping[str, object]) ->
     if reason == "GRASP_FAILED":
         return any(
             marker in detail for marker in _DETERMINISTIC_GRASP_PRECONDITION_MARKERS
+        )
+    if reason == "OUT_OF_REACH":
+        return any(
+            marker in detail for marker in _DETERMINISTIC_OUT_OF_REACH_MARKERS
         )
     return False
 
@@ -3067,6 +3074,7 @@ def run_episode(  # noqa: C901
     last_preempt_dispatch_tick: int | None = None
     active_walk_triggered_by_dispatch_tick: int | None = None
     pending_delivered_say_after_walk: str = ""
+    pending_delivered_early_cmds_after_walk: list[str] = []
     awaiting_reply_after_question: bool = False
     last_barge_in_human_say: str = ""
     consecutive_self_aborts: int = 0
@@ -4031,7 +4039,19 @@ def run_episode(  # noqa: C901
                 if assistant_delivered_speech
                 else str(a_out.get("partial_prefix") or a_out.get("partial_say") or "")
             )
-            if not _is_urgent_manip_preempt(preempt_mode, preempt_text):
+            preempt_actions_elapsed = (
+                int(delivery_record.get("actions_elapsed_while_inflight", 0) or 0)
+                if assistant_delivered_speech and delivery_record is not None
+                else (
+                    int(sim_clock.in_flight.actions_elapsed_while_inflight)
+                    if sim_clock.in_flight is not None
+                    else 0
+                )
+            )
+            if (
+                preempt_actions_elapsed >= 2
+                or not _is_urgent_manip_preempt(preempt_mode, preempt_text)
+            ):
                 should_preempt_walk = False
         if active_walk_cmd is not None:
             if should_preempt_walk:
@@ -4060,6 +4080,7 @@ def run_episode(  # noqa: C901
                     ) + len(proto._pending_cmds)
                     proto._pending_cmds = []
                 proto._pending_human_say = ""
+                proto._last_cmd_error = ""
                 if active_walk_is_manip:
                     preempted_manip_cmd = active_walk_cmd
                 else:
@@ -4081,12 +4102,16 @@ def run_episode(  # noqa: C901
                         if pending_delivered_say_after_walk
                         else _carried
                     )
+                    for _ec in delivered_early_reaction_cmds:
+                        if _ec not in pending_delivered_early_cmds_after_walk:
+                            pending_delivered_early_cmds_after_walk.append(_ec)
                 cmd = active_walk_cmd
                 from_queue = False
                 interaction_turn = active_walk_turn
                 command_before_qualification = active_walk_cmd_before_qual
                 command_qualification = None
                 proto._last_human_say = ""
+        merged_pending_delivered_speech = False
         if not resuming_walk and pending_delivered_say_after_walk:
             _cur_say = str(a_out.get("say") or "").strip()
             _merged_say = (
@@ -4101,7 +4126,13 @@ def run_episode(  # noqa: C901
                 "_in_flight_wait": False,
                 "_poll_wait": False,
             }
+            if pending_delivered_early_cmds_after_walk:
+                for _ec in pending_delivered_early_cmds_after_walk:
+                    if _ec not in delivered_early_reaction_cmds:
+                        delivered_early_reaction_cmds.append(_ec)
+                pending_delivered_early_cmds_after_walk = []
             pending_delivered_say_after_walk = ""
+            merged_pending_delivered_speech = True
         if (
             sim_clock.enabled
             and sim_clock.config.speech_onset_pause
@@ -4196,7 +4227,8 @@ def run_episode(  # noqa: C901
         human_decision_wall_s: float | None = None
         streaming_executed_cmds: list[str] = (
             list(delivered_early_reaction_cmds)
-            if assistant_delivered_speech and delivered_early_reaction_cmds
+            if (assistant_delivered_speech or merged_pending_delivered_speech)
+            and delivered_early_reaction_cmds
             else (
                 list(sim_clock.in_flight.early_reaction_commands)
                 if (
@@ -4664,6 +4696,10 @@ def run_episode(  # noqa: C901
                     break
                 continue
             proto._n["human_none"] += 1
+            if current_turn_human_say and (
+                interaction is None or interaction.spec.family != "WATCH"
+            ):
+                proto._last_cmd_error = ""
             tick_accounting = recovery_budget.note_no_action()
             update_recovery_observation_context(tick_accounting)
             if interaction is not None and proto._assistant_turn_trace:
@@ -5082,7 +5118,6 @@ def run_episode(  # noqa: C901
                     proto._last_human_say = (
                         f"{prior_buffered_human_say} {proto._last_human_say}".strip()
                     )
-                _advance_human_speech(deferred_dt_s)
                 dlog.utterance(
                     "human",
                     released_human_say,
@@ -5090,6 +5125,7 @@ def run_episode(  # noqa: C901
                     acted=True,
                     after_action_success=True,
                 )
+                _advance_human_speech(deferred_dt_s)
                 if cap is not None:
                     cap.record(human_say=released_human_say)
             interaction.note_step(

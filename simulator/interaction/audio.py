@@ -79,10 +79,14 @@ _SPACE_SPELLED_RE = re.compile(r"\b([A-Z])(?:\s+([A-Z])){1,4}\b")
 _TRAILING_DOT_SPAM_RE = re.compile(r"(?:\s*\.\s*){3,}$")
 
 
+_NON_LATIN_TTS_RE = re.compile(r"[^\x09\x0a\x0d\x20-\x7e\xc0-\xff]+")
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+
+
 def _normalize_unicode_punct(text: str) -> str:
     if not text:
         return text
-    return (
+    cleaned = (
         text.replace("\u2019", "'")
         .replace("\u2018", "'")
         .replace("\u201c", '"')
@@ -90,6 +94,8 @@ def _normalize_unicode_punct(text: str) -> str:
         .replace("\u2014", " - ")
         .replace("\u2013", " - ")
     )
+    cleaned = _NON_LATIN_TTS_RE.sub("", cleaned)
+    return _MULTI_SPACE_RE.sub(" ", cleaned).strip()
 
 
 def prepare_text_for_tts(text: str, mode: str = "raw") -> str:

@@ -4009,6 +4009,148 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         # Human asked once (call 1), then waited silently for the reply instead of repeating!
         self.assertLessEqual(proto_q._n.get("human_spoke", 0), 1)
 
+    def test_v2_audit_fixes_prompts_retry_stale_preempt_and_midchunk_dedup(self) -> None:
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+        from simulator.interaction.episode_loop import (
+            _model_human_action_retry_decision,
+            run_episode,
+        )
+        from simulator.interaction.interaction_profiles import (
+            _HUMAN_BASE,
+            _NARRATE_HUMAN_BASE,
+            human_system,
+        )
+        from simulator.interaction.latency import LatencyConfig, SimulationClock
+        from simulator.transport.isaac_sim_server import serialize_observation
+
+        # 1. System prompts defer to live-streaming speech instead of asking to finish
+        self.assertIn("live-streaming", _HUMAN_BASE)
+        self.assertIn("live-streaming", _NARRATE_HUMAN_BASE)
+
+        # 2. Grammar includes optional degree/step forms and Raise precondition
+        gram = IsaacAgentLoop._interaction_grammar()
+        self.assertIn("[TurnLeft] <deg>", gram)
+        self.assertIn("[TurnRight] <deg>", gram)
+        self.assertIn("[Forward] <steps>", gram)
+        self.assertIn("flat-assembled", gram)
+
+        # 3. Natural mode FIND & NARRATE have no leftover single-command contradictions
+        find_nat = human_system(
+            "FIND", find_human_control="prompt-only", human_policy_mode="natural"
+        )
+        self.assertNotIn("One Assistant turn authorizes at most one immediate command", find_nat)
+        self.assertNotIn("contains exactly one command", find_nat)
+        nar_nat = human_system("NARRATE", human_policy_mode="natural")
+        self.assertNotIn("Never append a later", nar_nat)
+
+        # 4. OUT_OF_REACH from current stand is deterministic (no spurious 3x retry)
+        dec = _model_human_action_retry_decision(
+            {"held": ["item_1"], "score": {"n_done": 0}},
+            {
+                "held": ["item_1"],
+                "score": {"n_done": 0},
+                "outcomes": [
+                    {
+                        "ok": False,
+                        "primitive": "look_at",
+                        "reason": "OUT_OF_REACH",
+                        "detail": "PLACE 'item_1' has no valid reach pose from the current stand",
+                    }
+                ],
+            },
+        )
+        self.assertEqual(dec["kind"], "command_failure")
+        self.assertFalse(dec["retry"])
+
+        # 5. Remote sim server forwards manip_in_progress alongside walk_in_progress
+        stripped = serialize_observation(
+            {
+                "held": [],
+                "walk_in_progress": True,
+                "manip_in_progress": True,
+                "walk_progress": 0.5,
+            }
+        )
+        self.assertTrue(stripped["walk_in_progress"])
+        self.assertTrue(stripped["manip_in_progress"])
+
+        # 6. Sub-120ms self-abort/barge-in stays in thinking phase with empty prefix
+        clk = SimulationClock(LatencyConfig(mode="fixed", fixed_delay_s=1.0))
+        clk.schedule_response(
+            tick=0,
+            a_out={"mode": "interrupt", "say": "Turn left now please"},
+            measured_gen_s=1.0,
+            speech_duration_s=5.0,
+            raw="$interrupt$Turn left now please",
+            decision_raw="",
+            heard_at_dispatch="",
+            n_frames_at_dispatch=1,
+        )
+        clk.sim_time_s = 1.05  # 50ms into speech (< 120ms)
+        aborted = clk.abort_in_flight(tick=1, reason="superseded_by_newer_frames")
+        self.assertIsNotNone(aborted)
+        assert aborted is not None
+        self.assertEqual(aborted["played_fraction"], 0.0)
+        self.assertEqual(aborted["played_prefix"], "")
+        self.assertEqual(aborted["phase"], "thinking")
+
+        # 7. Mid-chunk delivery carries delivered_early_reaction_cmds across pending_delivered_say_after_walk
+        seen_executed_cmds: list[list[str]] = []
+
+        class _TwoChunkEnv(_MockEnv):
+            def __init__(self) -> None:
+                super().__init__(frames_per_step=6)
+                self._chunks = 0
+
+            def step(self, cmd: str) -> dict:
+                self._chunks += 1
+                in_prog = self._chunks == 1
+                return {
+                    "frames": [f"f_{self._chunks}_{i}" for i in range(24)],
+                    "held": [],
+                    "score": {"success": False},
+                    "walk_in_progress": in_prog,
+                }
+
+        class _EarlyReactMidChunkProto(_MockProto):
+            def _human_command(self, obs, say, frames):
+                del frames
+                seen_executed_cmds.append(
+                    list(obs.get("_interaction_streaming_executed_cmds") or [])
+                )
+                if obs.get("_interaction_barge_in_partial_say") and not say:
+                    return "[TurnAround]"
+                return None
+
+        env_mc = _TwoChunkEnv()
+        proto_mc = _EarlyReactMidChunkProto(max_ticks=6)
+        backend_mc = _MockBackend(
+            ["$interrupt$Turn around and face the blue sofa now.", "$done$"]
+        )
+        args_mc = _make_args(
+            latency_mode="fixed",
+            fixed_latency_s=0.5,
+            tts_mode="estimated",
+            tts_words_per_second=2.5,
+            tts_base_overhead_s=0.0,
+            barge_in=True,
+            streaming_speech=True,
+            streaming_words_per_step=3,
+            action_chunk_s=2.0,
+        )
+        run_episode(
+            env_mc,
+            proto_mc,
+            backend_mc,
+            _DummyLogger(),
+            args_mc,
+            {"frames": ["init_0"], "held": [], "score": {"success": False}},
+        )
+        self.assertTrue(
+            any("[TurnAround]" in cmds for cmds in seen_executed_cmds),
+            f"expected [TurnAround] carried in _interaction_streaming_executed_cmds: {seen_executed_cmds}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

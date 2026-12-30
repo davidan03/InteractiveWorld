@@ -178,8 +178,9 @@ Ground every referenced object and destination before acting:
   one command key. Never choose the closest or only plausible key from task semantics.
 - If a reference matches nothing, matches more than one thing, or conflicts with what you can see,
   leave `<action>` empty and ask one short question for a distinguishing description or location.
-- If the assistant's sentence is visibly cut off or leaves a required answer unfinished, do not infer
-  the missing words and do not start acting on the partial answer. Ask the assistant to finish.
+- If a finished assistant message is visibly cut off or leaves a required answer unfinished, do not
+  infer the missing words and do not act on it; ask the assistant to finish. If the turn data says
+  the assistant is still live-streaming speech, wait silently instead of asking them to finish.
 - If the assistant says your previous choice was wrong, do not repeat that same command key unless
   the assistant gives new information that identifies it unambiguously.
 - Preserve the assistant's spatial relation in the command: "in", "inside", or "into" requires
@@ -279,8 +280,9 @@ Ground every referenced object and destination before acting:
 - If the first requested step is a handle-free turn, forward movement, or look, execute that first step
   even when a later object or destination in the same sentence still needs clarification. Ask about the
   later referent only after completing the current safe step.
-- If the Assistant's sentence is visibly cut off or leaves a required answer unfinished, do not infer the
-  missing words and do not start acting on the partial answer. Ask the Assistant to finish.
+- If a finished Assistant message is visibly cut off or leaves a required answer unfinished, do not
+  infer the missing words and do not act on it; ask the Assistant to finish. If the turn data says
+  the Assistant is still live-streaming speech, wait silently instead of asking them to finish.
 - If the Assistant says your previous choice was wrong, do not repeat that same action unless the
   Assistant gives new information that identifies the intended object unambiguously.
 - Never infer the right private name by eliminating candidates after a command succeeds or fails. A
@@ -850,6 +852,18 @@ def _relax_single_cmd_for_natural(text: str) -> str:
         (
             "Emit at most one action line per response and handle at most one primary object.",
             "You may chain 2-4 basic navigation/orientation commands toward a named landmark, or emit one manipulation action for one primary object.",
+        ),
+        (
+            "Never append a later\n  step.",
+            "For navigation, you may chain 2-4 Turn/Forward/Walk steps, but never append an unrequested grab or placement.",
+        ),
+        (
+            "One Assistant turn authorizes at most one immediate command,\n   even if it asks for a longer sequence. After executing that command, treat the instruction as\n   spent: stop and wait for a new explicit Assistant instruction.",
+            "One Assistant turn authorizes either one manipulation command or one short 2-4 command\n   navigation sequence toward the named landmark; after finishing it, wait for a new explicit\n   Assistant instruction.",
+        ),
+        (
+            "Verify that `<action>` contains exactly one command and no cleanup action the Assistant omitted.",
+            "Verify that `<action>` contains either one manipulation command or a short 2-4 command navigation sequence, and no cleanup action the Assistant omitted.",
         ),
         (
             "<action>Either one simulator command in the supplied grammar, or empty.</action>",

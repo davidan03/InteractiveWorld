@@ -559,6 +559,8 @@ class SimulationClock:
         frac = item.played_fraction(self.sim_time_s)
         if frac >= 1.0:
             return None
+        if frac > 0.0 and item.speech_duration_s > 0.0 and (item.speech_duration_s * frac) < 0.12:
+            frac = 0.0
         self.in_flight = None
         if item.audio_utterance is not None and hasattr(
             item.audio_utterance, "delivered_text"
@@ -659,6 +661,8 @@ class SimulationClock:
         frac = item.played_fraction(self.sim_time_s)
         if frac >= 1.0:
             return None
+        if frac > 0.0 and item.speech_duration_s > 0.0 and (item.speech_duration_s * frac) < 0.12:
+            frac = 0.0
         self.in_flight = None
         if item.audio_utterance is not None and hasattr(
             item.audio_utterance, "delivered_text"

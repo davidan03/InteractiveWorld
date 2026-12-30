@@ -118,6 +118,8 @@ def serialize_observation(obs: dict, *, profile: str = "debug") -> dict:
         out["vischeck"] = obs["vischeck"]
     if "walk_in_progress" in obs:
         out["walk_in_progress"] = bool(obs["walk_in_progress"])
+    if "manip_in_progress" in obs:
+        out["manip_in_progress"] = bool(obs["manip_in_progress"])
     if "walk_progress" in obs:
         out["walk_progress"] = obs["walk_progress"]
     if "tpv_frames" in obs:
