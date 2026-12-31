@@ -242,6 +242,194 @@ class AuditV2BatchTest(unittest.TestCase):
             ]),
         )
 
+    def test_mode2_nl_id_free_prompt_leak_audit(self) -> None:
+        def _make_ep(
+            *,
+            role_mode: str,
+            iface: str,
+            requests: dict[str, dict] | None,
+            turns: list[dict],
+        ) -> dict:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                worker = root / "m2" / "01_mode2_embodied" / "workers" / "gpu_0_0"
+                worker.mkdir(parents=True)
+                tag = "IW_m2_NARRATE-12801_model_s0"
+                (worker / f"{tag}_taskpack_eval.json").write_text(
+                    json.dumps(
+                        {
+                            "tag": tag,
+                            "task_id": "NARRATE-12801",
+                            "role_mode": role_mode,
+                            "assistant_object_interface": iface,
+                            "eval_valid": True,
+                            "native_taskpack_outcome": {"strict_success": False},
+                            "counters": {
+                                "stop_reason": "assistant_done",
+                                "role_mode": role_mode,
+                                "assistant_object_interface": iface,
+                                "nl_grounding_ok": 2,
+                                "nl_grounding_fail": 1,
+                                "assistant_self_stop": 1,
+                                "latency": {"sim_time_s": 8.0, "mean_inference_latency_s": 0.5},
+                                "latency_barge_ins": [],
+                                "latency_self_aborts": [],
+                            },
+                            "human_action_trace": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (worker / "results.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "tag": tag,
+                            "episode_valid": True,
+                            "eval_valid": True,
+                            "io_capture": {"capture_errors": [], "turns": turns},
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                if requests is not None:
+                    io_dir = worker / f"{tag}_io"
+                    io_dir.mkdir(parents=True)
+                    for fname, payload in requests.items():
+                        (io_dir / fname).write_text(json.dumps(payload), encoding="utf-8")
+                report = audit_v2_batch.audit_roots([root], check_cfr=False, require_av=False)
+                return report["episodes"][0]
+
+        # 1. Clean nl_id_free episode using real IOCapture payload_as_sent envelope
+        ep_clean = _make_ep(
+            role_mode="embodied_assistant",
+            iface="nl_id_free",
+            requests={
+                "turn00_request.json": {
+                    "tag": "IW_m2_NARRATE-12801_model_s0",
+                    "turn": 0,
+                    "attempt": 1,
+                    "backend": "openai-compatible",
+                    "n_images": 1,
+                    "images": [],
+                    "payload_as_sent": {
+                        "system": "Reply with <reasoning></reasoning><action></action><speak></speak>.",
+                        "messages": [
+                            {"role": "user", "text": "You are holding: red ceramic mug."},
+                            {"role": "assistant", "text": "<action>go_to(\"<item_1>\")</action>"},
+                        ],
+                    },
+                    "notes": {},
+                }
+            },
+            turns=[{"turn": 0, "parsed_mode": "speak"}],
+        )
+        self.assertEqual(ep_clean["bug_flags"], [])
+        self.assertEqual(ep_clean["nl_prompt_leaks"], 0)
+        self.assertEqual(ep_clean["nl_grounding_ok"], 2)
+        self.assertEqual(ep_clean["nl_grounding_fail"], 1)
+        self.assertEqual(ep_clean["assistant_self_stop"], 1)
+
+        # 2. Leaks inside real payload_as_sent envelope (system + user; assistant history ignored)
+        ep_leak = _make_ep(
+            role_mode="embodied_assistant",
+            iface="nl_id_free",
+            requests={
+                "turn00_request.json": {
+                    "tag": "IW_m2_NARRATE-12801_model_s0",
+                    "turn": 0,
+                    "attempt": 1,
+                    "backend": "openai-compatible",
+                    "payload_as_sent": {
+                        "system": "Target is fridge_dszchb_0.",
+                        "messages": [{"role": "user", "text": "Pick up <item_1> now."}],
+                    },
+                }
+            },
+            turns=[{"turn": 0, "parsed_mode": "speak"}],
+        )
+        self.assertIn("nl_prompt_leaks(3)", ep_leak["bug_flags"])
+        self.assertEqual(ep_leak["nl_prompt_leaks"], 3)
+        self.assertEqual(len(ep_leak["nl_prompt_leak_samples"]), 3)
+
+        # 2b. Non-HTTP-JSON 'user' field + truthy non-list 'messages' handled safely
+        ep_user = _make_ep(
+            role_mode="embodied_assistant",
+            iface="nl_id_free",
+            requests={
+                "turn00_request.json": {
+                    "payload_as_sent": {
+                        "system": "Clean system.",
+                        "user": "Look at item_1.",
+                        "messages": "not-a-list",
+                    }
+                }
+            },
+            turns=[{"turn": 0, "parsed_mode": "speak"}],
+        )
+        self.assertIn("nl_prompt_leaks(1)", ep_user["bug_flags"])
+
+        # 3. Missing turn*_request*.json (empty io_dir OR missing io_dir) -> nl_requests_missing
+        ep_miss = _make_ep(
+            role_mode="embodied_assistant",
+            iface="nl_id_free",
+            requests={},
+            turns=[{"turn": 0, "parsed_mode": "speak"}],
+        )
+        self.assertIn("nl_requests_missing", ep_miss["bug_flags"])
+        ep_nodir = _make_ep(
+            role_mode="embodied_assistant",
+            iface="nl_id_free",
+            requests=None,
+            turns=[{"turn": 0, "parsed_mode": "speak"}],
+        )
+        self.assertIn("nl_requests_missing", ep_nodir["bug_flags"])
+
+        # 3b. Corrupt request JSON flags nl_request_corrupt(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "m2" / "01_mode2_embodied" / "workers" / "gpu_0_0"
+            tag = "IW_m2_NARRATE-12801_model_s0"
+            io_dir = worker / f"{tag}_io"
+            io_dir.mkdir(parents=True)
+            (io_dir / "turn00_request.json").write_bytes(b"\xff\xfe{bad")
+            (worker / f"{tag}_taskpack_eval.json").write_text(
+                json.dumps(
+                    {
+                        "tag": tag,
+                        "task_id": "NARRATE-12801",
+                        "role_mode": "embodied_assistant",
+                        "assistant_object_interface": "nl_id_free",
+                        "eval_valid": True,
+                        "counters": {"stop_reason": "assistant_done", "latency": {}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (worker / "results.jsonl").write_text(
+                json.dumps({"tag": tag, "episode_valid": True, "eval_valid": True, "io_capture": {"turns": [{"turn": 0, "parsed_mode": "speak"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            ep_corrupt = audit_v2_batch.audit_roots([root], check_cfr=False, require_av=False)["episodes"][0]
+            self.assertIn("nl_request_corrupt(1)", ep_corrupt["bug_flags"])
+
+        # 4. Mode-1 / full_ids episode with <item_1> is NOT flagged
+        ep_m1 = _make_ep(
+            role_mode="wearable_assistant",
+            iface="full_ids",
+            requests={
+                "turn00_request.json": {
+                    "payload_as_sent": {
+                        "system": "Full IDs allowed: fridge_dszchb_0.",
+                        "messages": [{"role": "user", "text": "Pick up <item_1>."}],
+                    }
+                }
+            },
+            turns=[{"turn": 0, "parsed_mode": "speak"}],
+        )
+        self.assertEqual(ep_m1["bug_flags"], [])
+        self.assertEqual(ep_m1["nl_prompt_leaks"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

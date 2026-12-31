@@ -12,12 +12,24 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from simulator.interaction.nl_grounding import find_sim_id_leaks
+
 _SIM_TIME_RE = re.compile(r"sim_time_s=([0-9]+(?:\.[0-9]+)?)")
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_XML_TAG_RE = re.compile(r"</?(?:reasoning|action|speak)>", re.IGNORECASE)
 _DEFAULT_FFMPEG = "/mmfs1/gscratch/krishna/dan29/bin/ffmpeg"
+
+
+def _strip_xml_tags(text: str) -> str:
+    return _XML_TAG_RE.sub("", str(text or ""))
 
 
 def find_ffmpeg() -> str:
@@ -363,6 +375,67 @@ def audit_episode(
     if you_halluc:
         flags.append(f"you_halluc({you_halluc})")
 
+    role_mode = str(ev.get("role_mode") or counters.get("role_mode") or "wearable_assistant")
+    assistant_object_interface = str(
+        ev.get("assistant_object_interface")
+        or counters.get("assistant_object_interface")
+        or "full_ids"
+    )
+    nl_prompt_leaks = 0
+    nl_prompt_leak_samples: list[str] = []
+    nl_corrupt_requests = 0
+    if assistant_object_interface == "nl_id_free":
+        io_dir = worker_dir / f"{tag}_io"
+        req_files = sorted(io_dir.glob("turn*_request*.json")) if io_dir.is_dir() else []
+        if not req_files and len(io_turns) > 0:
+            flags.append("nl_requests_missing")
+        for rf in req_files:
+            try:
+                outer = json.loads(rf.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                nl_corrupt_requests += 1
+                continue
+            if not isinstance(outer, dict):
+                nl_corrupt_requests += 1
+                continue
+            inner = (
+                outer["payload_as_sent"]
+                if isinstance(outer.get("payload_as_sent"), dict)
+                else outer
+            )
+            sys_hits = find_sim_id_leaks(_strip_xml_tags(str(inner.get("system") or "")))
+            if sys_hits:
+                nl_prompt_leaks += len(sys_hits)
+                for h in sys_hits:
+                    if len(nl_prompt_leak_samples) < 5:
+                        nl_prompt_leak_samples.append(f"{rf.name}:system:{h}")
+            user_str = inner.get("user")
+            if isinstance(user_str, str) and user_str:
+                u_hits = find_sim_id_leaks(_strip_xml_tags(user_str))
+                if u_hits:
+                    nl_prompt_leaks += len(u_hits)
+                    for h in u_hits:
+                        if len(nl_prompt_leak_samples) < 5:
+                            nl_prompt_leak_samples.append(f"{rf.name}:user:{h}")
+            msgs = inner.get("messages")
+            if isinstance(msgs, list):
+                for msg in msgs:
+                    if not isinstance(msg, dict):
+                        continue
+                    role_s = str(msg.get("role") or "user").lower()
+                    if role_s == "assistant":
+                        continue
+                    m_hits = find_sim_id_leaks(_strip_xml_tags(str(msg.get("text") or "")))
+                    if m_hits:
+                        nl_prompt_leaks += len(m_hits)
+                        for h in m_hits:
+                            if len(nl_prompt_leak_samples) < 5:
+                                nl_prompt_leak_samples.append(f"{rf.name}:{role_s}:{h}")
+        if nl_corrupt_requests > 0:
+            flags.append(f"nl_request_corrupt({nl_corrupt_requests})")
+        if nl_prompt_leaks > 0:
+            flags.append(f"nl_prompt_leaks({nl_prompt_leaks})")
+
     av_candidates = sorted((arm_dir / "videos_av").glob(f"*{tag}*_av.mp4")) if (arm_dir / "videos_av").is_dir() else []
     if not av_candidates and (arm_dir / "videos_av").is_dir() and task_id:
         av_candidates = sorted((arm_dir / "videos_av").glob(f"*{task_id}*_av.mp4"))
@@ -415,6 +488,13 @@ def audit_episode(
         "from_queue_early_reactions": from_queue_er,
         "parse_errs": parse_errs,
         "you_halluc": you_halluc,
+        "role_mode": role_mode,
+        "assistant_object_interface": assistant_object_interface,
+        "nl_prompt_leaks": nl_prompt_leaks,
+        "nl_prompt_leak_samples": nl_prompt_leak_samples,
+        "nl_grounding_ok": int(counters.get("nl_grounding_ok") or 0),
+        "nl_grounding_fail": int(counters.get("nl_grounding_fail") or 0),
+        "assistant_self_stop": int(counters.get("assistant_self_stop") or 0),
         "av": av_info,
         "bug_flags": flags,
         "path": str(ev_path),
