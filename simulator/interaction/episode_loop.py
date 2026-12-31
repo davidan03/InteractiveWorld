@@ -1539,14 +1539,27 @@ def _is_urgent_manip_preempt(mode: str, text: str) -> bool:
 _UNSPOKEN_YIELD_PROBLEM_RE = re.compile(
     r"\b(?:blocked|blocking|can['\u2019]t|cannot|couldn['\u2019]t|could\s+not|didn['\u2019]t"
     r"|did\s+not|failed|unable|don['\u2019]t\s+see|do\s+not\s+see|not\s+here|isn['\u2019]t\s+here"
+    r"|out\s+of\s+view|not\s+in\s+view"
     r"|already\s+(?:done|there|holding)|stuck|wrong|impossible|too\s+small|no\s+space"
     r"|nothing\s+there|in\s+my\s+way)\b",
     re.IGNORECASE,
 )
 _UNSPOKEN_YIELD_QUESTION_RE = re.compile(
-    r"\b(?:which|where|who|how|should\s+i(?!\s+do\s+next\b)|can\s+i|could\s+i"
+    r"\b(?:which|where|who|how|should\s+i(?!\s+do\s+next\b)|can\s+(?:i|you)|could\s+(?:i|you)"
     r"|do\s+you\s+mean|is\s+it|is\s+that|is\s+there|are\s+you|do\s+you\s+want"
     r"|would\s+you\s+like\s+me\s+to\s+(?!do\s+next\b))\b",
+    re.IGNORECASE,
+)
+_UNSPOKEN_YIELD_AUX_QUESTION_RE = re.compile(
+    r"\b(?:should\s+i(?!\s+do\s+next\b)|can\s+(?:i|you)|could\s+(?:i|you)"
+    r"|do\s+you\s+(?:mean|want)|is\s+(?:it|that|there)\b|are\s+you\b"
+    r"|would\s+you\s+like\s+me\s+to\s+(?!do\s+next\b))\b",
+    re.IGNORECASE,
+)
+_STREAMING_CUTOFF_PROMPT_RE = re.compile(
+    r"\b(?:finish\s+(?:that|your|the)\s+(?:instruction|sentence|thought|direction)"
+    r"|cut(?:s|ting)?\s+off|stopped\s+mid|didn['\u2019]t\s+finish|did\s+not\s+finish"
+    r"|go\s+ahead\s+and\s+finish|please\s+finish\s+(?:saying|telling))\b",
     re.IGNORECASE,
 )
 
@@ -1558,6 +1571,13 @@ def _is_generic_next_prompt(text: str) -> bool:
     return bool(_GENERIC_NEXT_PROMPT_RE.fullmatch(cleaned))
 
 
+def _is_streaming_cutoff_prompt(text: str) -> bool:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    return bool(_STREAMING_CUTOFF_PROMPT_RE.search(cleaned))
+
+
 def _requires_unspoken_draft_yield(text: str) -> bool:
     """True only when human speech reports a problem/obstacle or asks a specific clarification."""
     cleaned = str(text or "").strip()
@@ -1566,6 +1586,8 @@ def _requires_unspoken_draft_yield(text: str) -> bool:
     if _is_generic_next_prompt(cleaned):
         return False
     if _UNSPOKEN_YIELD_PROBLEM_RE.search(cleaned):
+        return True
+    if _UNSPOKEN_YIELD_AUX_QUESTION_RE.search(cleaned):
         return True
     if "?" in cleaned and _UNSPOKEN_YIELD_QUESTION_RE.search(cleaned):
         return True
@@ -3063,14 +3085,19 @@ def run_episode(  # noqa: C901
             )
         return ov_rec
 
-    def _should_yield_unspoken_inflight(cur_tick: int, raw_say: str) -> bool:
+    def _should_yield_unspoken_inflight(
+        cur_tick: int, raw_say: str, pre_asr_say: str = ""
+    ) -> bool:
         if not (
             sim_clock.enabled
             and sim_clock.config.barge_in
             and sim_clock.in_flight is not None
         ):
             return False
-        if not _requires_unspoken_draft_yield(raw_say):
+        if not (
+            _requires_unspoken_draft_yield(raw_say)
+            or (bool(pre_asr_say) and _requires_unspoken_draft_yield(pre_asr_say))
+        ):
             return False
         item = sim_clock.in_flight
         if (
@@ -4520,6 +4547,30 @@ def run_episode(  # noqa: C901
                 human_decision_wall_s = human_wall_s
         if (
             sim_clock.enabled
+            and sim_clock.config.streaming_speech
+            and assistant_in_flight_wait
+            and a_out.get("_streaming_speech")
+            and not cmd
+            and proto._last_human_say
+            and (
+                _is_generic_next_prompt(proto._last_human_say)
+                or _is_streaming_cutoff_prompt(proto._last_human_say)
+            )
+        ):
+            _suppressed_say = str(proto._last_human_say)
+            proto._last_human_say = ""
+            if hasattr(proto, "_last_human_say_unredacted"):
+                proto._last_human_say_unredacted = ""
+            proto._n["streaming_artifact_speech_suppressed"] = (
+                proto._n.get("streaming_artifact_speech_suppressed", 0) + 1
+            )
+            if proto._transcript:
+                proto._transcript[-1]["human_say_suppressed_streaming_artifact"] = (
+                    _suppressed_say
+                )
+                proto._transcript[-1]["human_say"] = ""
+        if (
+            sim_clock.enabled
             and sim_clock.config.human_reaction_mode != "off"
             and not resuming_walk
             and not from_queue
@@ -4567,7 +4618,9 @@ def run_episode(  # noqa: C901
         pending_human_speech_dt_s = 0.0
         human_spoke_this_turn = False
         current_turn_human_say = ""
+        pre_asr_human_say = ""
         if proto._last_human_say:
+            pre_asr_human_say = str(proto._last_human_say).strip()
             human_spoke_this_turn = True
             proto._n["human_spoke"] = proto._n.get("human_spoke", 0) + 1
             if audio_channel.enabled and audio_channel.config.human_tts:
@@ -4715,7 +4768,9 @@ def run_episode(  # noqa: C901
                 proto._last_cmd_error = ""
             if (
                 current_turn_human_say
-                and _should_yield_unspoken_inflight(tick, current_turn_human_say)
+                and _should_yield_unspoken_inflight(
+                    tick, current_turn_human_say, pre_asr_human_say
+                )
             ):
                 if _apply_barge_in(
                     tick,
@@ -4844,7 +4899,9 @@ def run_episode(  # noqa: C901
         # reflects the speech timestamp rather than post-action time.
         if (
             current_turn_human_say
-            and _should_yield_unspoken_inflight(tick, current_turn_human_say)
+            and _should_yield_unspoken_inflight(
+                tick, current_turn_human_say, pre_asr_human_say
+            )
         ):
             _apply_barge_in(
                 tick,
@@ -5208,6 +5265,7 @@ def run_episode(  # noqa: C901
                 proto, succeeded=not bad
             )
             if released_human_say:
+                pre_asr_released_human_say = str(released_human_say).strip()
                 proto._n["human_spoke"] = proto._n.get("human_spoke", 0) + 1
                 deferred_dt_s = 0.0
                 if audio_channel.enabled and audio_channel.config.human_tts:
@@ -5229,7 +5287,9 @@ def run_episode(  # noqa: C901
                 raw_human_say_for_interaction = released_human_say
                 if (
                     (released_human_say or deferred_dt_s > 0.0)
-                    and _should_yield_unspoken_inflight(tick, released_human_say)
+                    and _should_yield_unspoken_inflight(
+                        tick, released_human_say, pre_asr_released_human_say
+                    )
                 ):
                     _apply_barge_in(
                         tick,

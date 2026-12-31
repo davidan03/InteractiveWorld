@@ -585,13 +585,13 @@ def build_ffmpeg_command(
     if video_duration_s is not None and video_duration_s > 0.0:
         if max_audio_end_s <= video_duration_s:
             filter_parts.append(
-                f"{mix_expr},apad=whole_dur={video_duration_s:.3f},asetpts=N/SR/TB[aout]"
+                f"{mix_expr},apad=whole_dur={video_duration_s:.3f},asetpts=N[aout]"
             )
         else:
             pad_video_s = max_audio_end_s - video_duration_s + 0.25
-            filter_parts.append(f"{mix_expr},asetpts=N/SR/TB[aout]")
+            filter_parts.append(f"{mix_expr},asetpts=N[aout]")
     else:
-        filter_parts.append(f"{mix_expr},asetpts=N/SR/TB[aout]")
+        filter_parts.append(f"{mix_expr},asetpts=N[aout]")
 
     cmd.extend(["-filter_complex", ";".join(filter_parts)])
     if pad_video_s > 0.0:

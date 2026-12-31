@@ -4920,6 +4920,93 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             ["[LookAt] <stock_cart> (1)"],
         )
 
+    def test_v2_fourth_audit_fixes_unspoken_yield_asr_and_streaming_artifact_suppression(
+        self,
+    ) -> None:
+        from simulator.interaction.episode_loop import (
+            _is_streaming_cutoff_prompt,
+            _requires_unspoken_draft_yield,
+            run_episode,
+        )
+
+        # 1. _requires_unspoken_draft_yield catches 'Can you...?', 'out of view', and ASR-dropped '?'
+        for must_yield in (
+            "Can you point out the cart you want me to focus on?",
+            "Could you tell me which shelf?",
+            "I turned away from the windows, but the router boxes are out of view now should I turn back.",
+            "The shelf is not in view from here.",
+            "Can you repeat the brand name.",
+        ):
+            self.assertTrue(
+                _requires_unspoken_draft_yield(must_yield),
+                f"must yield unspoken draft: {must_yield!r}",
+            )
+        # Declarative status echoes must still NOT yield
+        for must_not_yield in (
+            "Done, what's next?",
+            "I moved to where you said.",
+            "I've turned left. What would you like me to do next?",
+            "I see the yellow table now.",
+        ):
+            self.assertFalse(
+                _requires_unspoken_draft_yield(must_not_yield),
+                f"status echo must not yield: {must_not_yield!r}",
+            )
+        self.assertTrue(_is_streaming_cutoff_prompt("Could you finish that instruction?"))
+        self.assertTrue(_is_streaming_cutoff_prompt("It cut off, please finish saying that."))
+        self.assertFalse(_is_streaming_cutoff_prompt("Which shelf should I walk to?"))
+
+        # 2. Mid-stream 'Could you finish that instruction?' and 'Done—what’s next?' are suppressed
+        # during active live streaming (zero spurious talk-over audio/events).
+        class _CutoffProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=6)
+                self._called = 0
+
+            def _human_command(self, obs, say, frames):
+                del say, frames
+                self._called += 1
+                if self._called == 1:
+                    self._last_human_say = ""
+                    return "[TurnLeft]"
+                if obs.get("_interaction_streaming_speech"):
+                    self._last_human_say = (
+                        "Could you finish that instruction?"
+                        if self._called == 2
+                        else "Done—what’s next?"
+                    )
+                    return ""
+                self._last_human_say = ""
+                return ""
+
+        proto_co = _CutoffProto()
+        run_episode(
+            _MockEnv(frames_per_step=4),
+            proto_co,
+            _MockBackend(
+                [
+                    "$interrupt$Turn toward the gray trolley behind you, then step back to see the full tray.",
+                    "$done$",
+                ]
+            ),
+            _DummyLogger(),
+            _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=0.1,
+                streaming_speech=True,
+                simultaneous_talk_over=True,
+                barge_in=True,
+                tts_mode="estimated",
+                tts_words_per_second=1.5,
+                tts_base_overhead_s=0.0,
+                human_tts=True,
+                assistant_poll_interval_s=0.5,
+            ),
+            {"frames": ["f0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(proto_co._sim_clock.summary().get("simultaneous_talk_over_count", 0), 0)
+        self.assertGreaterEqual(proto_co._n.get("streaming_artifact_speech_suppressed", 0), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

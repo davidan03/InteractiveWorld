@@ -1221,3 +1221,78 @@ class VideoTest(unittest.TestCase):
             self.assertAlmostEqual(t10_entries[3][1], 0.25 + 3 * (16.25 / 4.0), places=3)
             # total_duration_s floors episode_end_sim_s with counters.latency.sim_time_s (20.5 + 0.5).
             self.assertAlmostEqual(tl.total_duration_s, 0.25 + 21.0, places=3)
+
+    def test_assistant_srt_end_uses_audio_duration_not_late_delivered_at_s(self) -> None:
+        from benchmark.runner.video import build_realtime_timeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            img = p / "p0.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            frames = [
+                {
+                    "path": img,
+                    "global_index": 0,
+                    "turn": 0,
+                    "source": "start_state",
+                    "interval": 0,
+                    "source_tick": None,
+                    "is_prologue": True,
+                    "order": 0,
+                }
+            ]
+            dlg = {
+                "events": [
+                    {
+                        "seq": 0,
+                        "tick": 5,
+                        "frame": 1,
+                        "speaker": "system",
+                        "kind": "marker",
+                        "marker": "latency_streaming_wait",
+                        "ref": "sim_time_s=16.50",
+                        "text": "3.50s",
+                    },
+                    {
+                        "seq": 1,
+                        "tick": 5,
+                        "frame": 1,
+                        "speaker": "assistant",
+                        "kind": "utterance",
+                        "text": "Turn right toward the table.",
+                        "meta": {"channel": "speech", "sim_time_s": 16.5},
+                    },
+                    {
+                        "seq": 2,
+                        "tick": 5,
+                        "frame": 1,
+                        "speaker": "human",
+                        "kind": "utterance",
+                        "text": "Okay turning right.",
+                        "meta": {"channel": "speech", "sim_time_s": 14.0},
+                    },
+                ]
+            }
+            ev = {
+                "counters": {
+                    "latency_deliveries": [
+                        {
+                            "dispatched_at_tick": 0,
+                            "delivered_at_tick": 5,
+                            "dispatched_at_s": 5.0,
+                            "speech_onset_s": 8.0,
+                            "speech_duration_s": 5.0,
+                            "delivered_at_s": 16.5,  # +3.5s after audio ended at 13.0s
+                            "spoken": True,
+                        }
+                    ],
+                }
+            }
+            tl = build_realtime_timeline(frames, dlg["events"], ev, prologue_fps=4.0, render_fps=12.0)
+            self.assertIsNotNone(tl)
+            assert tl is not None
+            asst_cues = [c for c in tl.caption_cues if "Assistant:" in c[2]]
+            self.assertEqual(len(asst_cues), 1)
+            # prologue_offset_s = 0.25 -> audio plays 8.25..13.25s, must NOT linger to 16.75s!
+            self.assertAlmostEqual(asst_cues[0][0], 8.25, places=2)
+            self.assertAlmostEqual(asst_cues[0][1], 13.25, places=2)

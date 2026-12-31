@@ -924,7 +924,11 @@ def build_realtime_timeline(
                 + float(row.get("inference_latency_s", 0.0) or 0.0)
             )
             dur_s = float(row.get("speech_duration_s", 0.0) or 0.0)
-            end_s = float(row.get("delivered_at_s") or (onset_s + dur_s))
+            end_s = (
+                (onset_s + dur_s)
+                if dur_s > 0.0
+                else float(row.get("delivered_at_s") or onset_s)
+            )
             del_tick = int(row.get("delivered_at_tick", disp_tick) or disp_tick)
             texts = assistant_utterance_texts.get(del_tick) or []
             u_idx = used_utt_by_tick.get(del_tick, 0)
