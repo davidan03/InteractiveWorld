@@ -16,7 +16,7 @@ Train an **embodied, full-duplex, interruptible assistant policy** via **SFT →
 | **1** | **Primary Direction (Mode 1 vs Mode 2)** | **Pivot main direction to Mode 2** (embodied robot assistant + voice-only human supervisor) once Mode 1 certifies the shared v2 duplex engine. | In Mode 1, half the debugging burden was the fragile embodied human simulator (`qwen35-9b-v6pd`). In Mode 2, *our trained policy IS the embodied agent*, so every improvement directly moves physical task success, preemption latency, and safety with clean credit assignment. |
 | **2** | **Voice-Only Human vs Two-Body Embodied Human** | **Keep the Mode-2 human voice-only** for core v2; defer a lightweight **kinematic/scripted human avatar** (rendered bystander/obstacle, no second manipulating agent) until after RL beats baselines in sim. | Full two-body co-manipulation requires rewriting Isaac Sim's single-body physics, IK, nav-grid, dual RTX rendering (2× cost), and all TaskPack evaluators — too large in scope and confounds assistant evaluation. A kinematic avatar later closes the "person-in-frame is OOD" visual/obstacle shift at ~10% of the cost. |
 | **3** | **Sim-to-Real Observation & Action Interface** | **Pure egocentric RGB + live voice + ID-free natural-language skills** (`pick("red mug")`, `place("on counter")`, `go_to("silver cart")`, `turn(...)`, `look_at(...)`, `stop`, `speak(...)`, `done`). **Zero** simulator object lists or `<item_N> (1)` handles in policy prompt/output. | Hardware access is currently TBD. An embodiment-agnostic natural-language skill "waist" lets any real robot (Stretch, Franka/UR, Spot, Unitree) plug in a ~50-line adapter (open-vocab detector + Nav2/grasp primitives) zero-shot. Training on `<item_N> (1)` causes simulator-ID memorization and kills zero-shot transfer. |
-| **4** | **Policy Backbone & Voice Boundary** | **Student policy:** `Qwen3.5-9B` with **frozen vision encoder + LoRA** on a streaming ASR/TTS boundary (preserving raw WAV hooks for a future native-omni swap). **Teacher:** Frontier/larger models for SFT/DAgger distillation. **Human supervisor:** Off-the-shelf local VLMs across diverse personas (NO human LoRA unless GAUGE fidelity calibration fails). | In full-duplex embodied control, **latency IS policy quality**: `9B` runs at ~150–400ms TTFT on a single L40S/robot GPU for real-time safety stops. Larger Tinker models (e.g., 27B/Qwen4) add 1–3s+ latency, multiply RL cost, and won't fit locally on robot hardware; only scale the student backbone if `9B` saturates *after* RL rewards and loop are proven. Frozen vision encoder preserves zero-shot real-world camera/lighting generalization. Mode-2 human only speaks natural language (no `<action>` grammar), so off-the-shelf VLMs + diverse personas avoid overfitting to one human style. |
+| **4** | **Policy Backbone & Voice Boundary** | **Student policy:** `Qwen3.5-9B` with **frozen vision encoder + LoRA** on a streaming ASR/TTS boundary (preserving raw WAV hooks for a future native-omni swap). **Teacher:** Frontier/larger models (e.g., `GPT 6.3 Astra`) for SFT/DAgger distillation and initial supervisor calibration. **Human supervisor:** Off-the-shelf local VLMs across diverse personas (NO human LoRA unless GAUGE fidelity calibration fails). | In full-duplex embodied control, **latency IS policy quality**: `9B` runs at ~150–400ms TTFT on a single L40S/robot GPU for real-time safety stops. Larger Tinker models (e.g., 27B/Qwen4) add 1–3s+ latency, multiply RL cost, and won't fit locally on robot hardware; only scale the student backbone if `9B` saturates *after* RL rewards and loop are proven. Frozen vision encoder preserves zero-shot real-world camera/lighting generalization. Mode-2 human only speaks natural language (no `<action>` grammar), so off-the-shelf VLMs + diverse personas avoid overfitting to one human style. |
 | **5** | **Task Suite & Train/Eval Split** | **Train (SFT/DAgger/RL):** Existing 59 short-horizon TaskPacks (`NARRATE`: 20, `FIND`: 17, `WATCH`: 22) run **headless** with a fast local vLLM supervisor (no 3–5s API RTT or video encoding during rollouts). **Held-out OOD Eval:** `ORCHESTRATE` (16), `GUIDE` (26), `ASK` (19), plus unseen personas & unseen supervisor models. | `benchmark/tasks/manifest.json` already contains 120 TaskPacks — no new task generator is needed to start. Short-horizon families keep RL rollout time tractable (~2–5 min/ep headless vs 30–90 min on `ASK`). Custom tabletop tasks are added only later if target real hardware is a fixed tabletop arm. |
 | **6** | **Training Loop & Realism Sequencing** | **Batched Iterative RL:** Frontier-teacher SFT → DAgger on student rollouts → Iterative batched GRPO/DPO (`K=4–8` parallel Slurm rollouts/task scored with verifiable duplex rewards, 2–4 outer rounds). **Realism gate:** (1) Harden ID-free Mode 2 & prove baseline gap on clean audio first → (2) add multi-voice + background noise + streaming ASR-error augmentation before SFT/RL → (3) defer kinematic human avatar until RL beats sim baselines. | Asynchronous Slurm rollout batches match Isaac Sim's multi-minute episodes cleanly without brittle live-sim-inside-trainer coupling. Gating realism upgrades avoids Trap #3 (spending weeks on sim polish before proving the core research signal). |
 
@@ -39,13 +39,14 @@ Train an **embodied, full-duplex, interruptible assistant policy** via **SFT →
 
 We **never assume** an off-the-box local VLM ranks assistants the way real humans do. Fidelity is enforced through a 4-pillar empirical protocol using `scripts/evaluate_human_fidelity.py`:
 
-1. **Pillar 1 — Real-Human Reference Anchor:**
-   - Collect a compact real-human calibration set (**15–25 short Mode-2 episodes** via the `interactive_human` live gateway) across **3–4 assistants of clearly spaced quality** (e.g., strong frontier duplex, untuned `Qwen3.5-9B`, slow/high-latency duplex, and turn-based baseline).
-   - Record ground-truth real-human assistant rankings, task completion, mid-action barge-in timing, utterance length, and safety-stop rates.
+1. **Pillar 1 — Frontier-Teacher-First Reference Anchor (Unblocks Phase 3) + Async Real-Human Anchor:**
+   - **Immediate anchor (no pause):** Run a frontier API teacher supervisor (e.g., `GPT 6.3 Astra`) across the **3–4 assistants of clearly spaced quality** (strong frontier duplex, untuned `Qwen3.5-9B`, slow/high-latency duplex, and turn-based baseline) so Phase 3 SFT/DAgger/RL can proceed without waiting on human availability.
+   - **Async real-human anchor (runs in parallel):** Prepare a ready `interactive_human` session for **15–25 short Mode-2 episodes** (~1–2 min each, ~30 min total) across the same 3–4 reference assistants, and explicitly offer it to the user to run whenever convenient without stalling Phase 3.
+   - Record reference assistant rankings, task completion, mid-action barge-in timing, utterance length, and safety-stop rates for both anchors.
 2. **Pillar 2 — Quantitative Fidelity Gate (`scripts/evaluate_human_fidelity.py`):**
-   Evaluate candidate local supervisor VLMs (e.g., `Qwen3.5-9B`, `Qwen3.5-27B`, `Qwen2.5-VL-32B`) + persona prompts on the exact same 3–4 reference assistants:
-   - **Rank-order preservation (GAUGE):** Spearman ρ / Kendall τ vs real humans (`ρ ≥ 0.85`, zero rank inversions between strong vs broken/slow assistants).
-   - **Outcome calibration:** ΔMCR and safety-violation rate MAE tightly aligned with real humans (rejects overly passive "yes-man" supervisors and overly harsh ones).
+   Evaluate candidate local supervisor VLMs (e.g., `Qwen3.5-9B`, `Qwen3.5-27B`, `Qwen2.5-VL-32B`) + persona prompts on the exact same 3–4 reference assistants against the frontier teacher first (`GPT 6.3 Astra`), then re-verify against the real-human anchor once collected:
+   - **Rank-order preservation (GAUGE):** Spearman ρ / Kendall τ vs reference (`ρ ≥ 0.85`, zero rank inversions between strong vs broken/slow assistants).
+   - **Outcome calibration:** ΔMCR and safety-violation rate MAE tightly aligned with the reference (rejects overly passive "yes-man" supervisors and overly harsh ones).
    - **Duplex behavioral dynamics:** Mid-action barge-in rate & latency (does it interrupt *before* a mistake completes, rather than politely waiting until after?), words/utterance, speech/silence ratio.
    - **Protocol & observability hygiene:** `_KEY_LEAK_RE == 0` (zero simulator ID / private-goal leaks), zero out-of-view hallucinations.
 3. **Pillar 3 — Anti-Reward-Hacking Diversity:**
@@ -73,6 +74,21 @@ We **never assume** an off-the-box local VLM ranks assistants the way real human
      3. Re-pass Gate A (host + `isaac-python-5.1` + real `ffmpeg`), commit & push.
      4. **Rerun fresh live outputs (Gate B)** and **restart BOTH independent audits from scratch (Gate C)**.
    - Advance to the next sub-step **ONLY** after **two consecutive independent audits on the freshest batch report 0 genuine bugs**. Never advance prematurely.
+
+---
+
+## 4.1 Mandatory Step-by-Step User Reporting Protocol
+
+At **every step and sub-step transition** (start, major audit result, bug-loop rerun, and completion), post a **precise, concise, at-a-glance update** (3–5 lines max — no walls of text, no filler) in this format:
+
+```text
+[Sub-step X.Y — <Short Title>] <STATUS: IN_PROGRESS | AUDITING | FIXING | DONE>
+- Done/Verified: <1 crisp line: key result, test counts, or audit verdict>
+- Issues/Bugs: <"None" or concise count + 1-line root cause>
+- Next: <exact next action / sub-step>
+```
+
+Keep each line scannable so the user can tell immediately where we are, whether a gate passed or looped, and what is running next.
 
 ---
 
@@ -125,9 +141,9 @@ We **never assume** an off-the-box local VLM ranks assistants the way real human
     4. Untuned `Qwen3.5-9B` — **turn-based**
   - **Metrics (report n & variance across seeds):** Task completion, safety-stop compliance rate, mid-action preemption latency (s), forbidden-action rate, redundant talk-over rate, valid NL-grounding rate.
   - **Two-Pass Gate:** Two independent audits confirming fair apples-to-apples configs, zero eval-leak bugs, and a clear, measurable gap justifying SFT+DAgger+RL.
-- **Sub-step 2.4 — Real-Human Reference Anchor & Local Supervisor GAUGE Calibration**
-  - **Scope:** Collect 15–25 real-human Mode-2 episodes via `interactive_human` across the 3–4 reference assistants from 2.3; benchmark candidate local VLM supervisors (`Qwen3.5-9B`, `Qwen3.5-27B`, `Qwen2.5-VL-32B`) using `scripts/evaluate_human_fidelity.py` (Spearman ρ / Kendall τ, ΔMCR, mid-action barge-in latency, `_KEY_LEAK_RE == 0`). Execute Pillar 4 escalation ladder only if out-of-the-box VLMs fail the fidelity bar. Lock the **train supervisor pool (≥2 models + personas)** and **held-out eval supervisor + personas**.
-  - **Two-Pass Gate:** Two independent audits of calibration scripts, split hygiene (zero train/eval leakage), and GAUGE/fidelity metrics.
+- **Sub-step 2.4 — Frontier-Teacher-First Supervisor Calibration (`GPT 6.3 Astra`) + Async Real-Human Anchor**
+  - **Scope:** Calibrate candidate local VLM supervisors (`Qwen3.5-9B`, `Qwen3.5-27B`, `Qwen2.5-VL-32B`) first against a **frontier API teacher supervisor (e.g., `GPT 6.3 Astra`)** across the 3–4 reference assistants from 2.3 using `scripts/evaluate_human_fidelity.py` (Spearman ρ / Kendall τ, ΔMCR, mid-action barge-in latency, `_KEY_LEAK_RE == 0`). Execute Pillar 4 escalation ladder only if out-of-the-box VLMs fail the fidelity bar. Lock the **train supervisor pool (≥2 models + personas)** and **held-out eval supervisor + personas** so **Phase 3 proceeds without a hard stop**. Simultaneously prepare the ready `interactive_human` session (15–25 short Mode-2 episodes, ~30 min total) and offer it to the user as an async real-human anchor to re-verify GAUGE fidelity whenever convenient.
+  - **Two-Pass Gate:** Two independent audits of calibration scripts, split hygiene (zero train/eval leakage), and frontier-calibrated GAUGE/fidelity metrics (and re-run the same 2-pass audit once the async real-human anchor episodes are collected).
 
 ---
 
