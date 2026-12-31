@@ -119,6 +119,8 @@ def build_dataset(
     excluded_assistant_models: set[str] | None = None,
     drop_failed_actions: bool,
     drop_stub_reasoning: bool = False,
+    require_v2_duplex: bool = False,
+    export_tinker_jsonl: bool = False,
     max_images: int,
     val_fraction: float,
     max_turns_per_task: int,
@@ -144,9 +146,13 @@ def build_dataset(
         "by_family": collections.Counter(),
         "by_persona": collections.Counter(),
         "by_task": collections.Counter(),
+        "by_human_model": collections.Counter(),
+        "by_assistant_model": collections.Counter(),
         "train_by_family": collections.Counter(),
         "train_by_persona": collections.Counter(),
         "train_by_task": collections.Counter(),
+        "train_by_human_model": collections.Counter(),
+        "train_by_assistant_model": collections.Counter(),
         "holdout_tasks": sorted(holdout_tasks),
         "holdout_personas": sorted(holdout_personas),
     }
@@ -186,6 +192,14 @@ def build_dataset(
         if excluded_assistant_models and assistant_model in excluded_assistant_models:
             stats["dropped_reasons"][f"assistant_model:{assistant_model}"] += 1
             continue
+        if require_v2_duplex:
+            lat_cfg = (ev.get("counters") or {}).get("latency") or {}
+            if (
+                str(lat_cfg.get("latency_mode") or "") != "measured"
+                or lat_cfg.get("streaming_speech_enabled") is not True
+            ):
+                stats["dropped_reasons"]["non_v2_duplex"] += 1
+                continue
 
         io_dir = eval_path.replace("_eval.json", "_io")
         idx_path = os.path.join(io_dir, "index.json")
@@ -337,6 +351,7 @@ def build_dataset(
                         "persona": persona,
                         "arm": arm,
                         "human_model": human_model,
+                        "assistant_model": assistant_model,
                         "has_action": bool(act),
                         "has_speak": bool(spk),
                         "n_images": len(abs_imgs),
@@ -349,6 +364,8 @@ def build_dataset(
                 stats["by_family"][family] += 1
                 stats["by_persona"][persona] += 1
                 stats["by_task"][task_id] += 1
+                stats["by_human_model"][human_model] += 1
+                stats["by_assistant_model"][assistant_model] += 1
 
     # Optional per-task cap on train split to prevent single dominant task over-representation
     rng = random.Random(seed)
@@ -380,6 +397,8 @@ def build_dataset(
         stats["train_by_family"][rec["meta"]["family"]] += 1
         stats["train_by_persona"][rec["meta"]["persona"]] += 1
         stats["train_by_task"][rec["meta"]["task_id"]] += 1
+        stats["train_by_human_model"][rec["meta"]["human_model"]] += 1
+        stats["train_by_assistant_model"][rec["meta"]["assistant_model"]] += 1
 
     extra_train_added = 0
     extra_train_paths: list[str] = []
@@ -447,6 +466,29 @@ def build_dataset(
         json.dumps(dataset_info, indent=2) + "\n", encoding="utf-8"
     )
 
+    tinker_files: dict[str, str] = {}
+    if export_tinker_jsonl:
+        for split_name in ("train", "val_in_dist", "val_unseen_personas"):
+            rows = buckets.get(split_name) or []
+            out_tinker = output_dir / f"{split_name}_tinker.jsonl"
+            with out_tinker.open("w", encoding="utf-8") as fh:
+                for r in rows:
+                    msgs_out: list[dict[str, Any]] = []
+                    imgs = list(r.get("images") or ())
+                    for m in r["messages"]:
+                        role = m["role"]
+                        content = str(m["content"])
+                        if role == "user" and imgs:
+                            text_part = content.replace("<image>", "").rstrip()
+                            parts: list[dict[str, Any]] = [{"type": "text", "text": text_part}]
+                            for img_path in imgs:
+                                parts.append({"type": "image", "path": img_path})
+                            msgs_out.append({"role": role, "content": parts})
+                        else:
+                            msgs_out.append({"role": role, "content": content})
+                    fh.write(json.dumps({"messages": msgs_out}, ensure_ascii=False) + "\n")
+            tinker_files[split_name] = str(out_tinker)
+
     manifest = {
         **{
             k: (dict(v) if isinstance(v, collections.Counter) else v)
@@ -456,6 +498,9 @@ def build_dataset(
         "run_globs": run_globs,
         "drop_failed_actions": drop_failed_actions,
         "drop_stub_reasoning": drop_stub_reasoning,
+        "require_v2_duplex": require_v2_duplex,
+        "export_tinker_jsonl": export_tinker_jsonl,
+        "tinker_files": tinker_files,
         "max_images": max_images,
         "max_turns_per_task": max_turns_per_task,
         "extra_train_jsons": extra_train_paths,
@@ -516,6 +561,18 @@ def main() -> None:
         help="Drop turns with empty or placeholder <reasoning> (e.g., 'Not provided.', '—', 'Withheld.')",
     )
     parser.add_argument(
+        "--require-v2-duplex",
+        action="store_true",
+        default=False,
+        help="Keep only native v2 full-duplex episodes (latency_mode=measured and streaming_speech_enabled=True)",
+    )
+    parser.add_argument(
+        "--export-tinker-jsonl",
+        action="store_true",
+        default=False,
+        help="Also emit Tinker/OpenAI-compatible multimodal JSONL files alongside ShareGPT JSON",
+    )
+    parser.add_argument(
         "--max-images",
         type=int,
         default=8,
@@ -561,6 +618,8 @@ def main() -> None:
         ),
         drop_failed_actions=not args.keep_failed_actions,
         drop_stub_reasoning=args.drop_stub_reasoning,
+        require_v2_duplex=args.require_v2_duplex,
+        export_tinker_jsonl=args.export_tinker_jsonl,
         max_images=args.max_images,
         val_fraction=args.val_fraction,
         max_turns_per_task=args.max_turns_per_task,
