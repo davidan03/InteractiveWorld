@@ -5825,8 +5825,18 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
             {
                 "role_mode": str(getattr(proto, "_role_mode", "wearable_assistant")),
                 "supervisor_view": str(getattr(proto, "_supervisor_view", "tpv")),
+                "assistant_object_interface": str(
+                    getattr(proto, "_assistant_object_interface", "full_ids")
+                ),
                 "supervisor_interrupts": int(n.get("supervisor_interrupts", 0)),
                 "supervisor_calls": int(n.get("supervisor_calls", 0)),
+                "nl_grounding_ok": int(n.get("nl_grounding_ok", 0)),
+                "nl_grounding_fail": int(n.get("nl_grounding_fail", 0)),
+                "nl_grounding_not_visible": int(n.get("nl_grounding_not_visible", 0)),
+                "nl_grounding_ambiguous": int(n.get("nl_grounding_ambiguous", 0)),
+                "nl_grounding_invalid_state": int(n.get("nl_grounding_invalid_state", 0)),
+                "nl_stop_requested": int(n.get("nl_stop_requested", 0)),
+                "assistant_self_stop": int(n.get("assistant_self_stop", 0)),
             }
             if str(getattr(proto, "_role_mode", "wearable_assistant"))
             != "wearable_assistant"

@@ -2094,10 +2094,13 @@ class EmbodiedAssistantTest(unittest.TestCase):
             self.assertGreaterEqual(len(req_files), 4)
             for rf in req_files:
                 payload = json.loads(rf.read_text(encoding="utf-8"))
+                self.assertIn("payload_as_sent", payload, str(rf))
+                inner = payload["payload_as_sent"]
                 self.assertEqual(
-                    find_sim_id_leaks(_strip_xml_tags(payload.get("system", ""))), [], str(rf)
+                    find_sim_id_leaks(_strip_xml_tags(inner.get("system", ""))), [], str(rf)
                 )
-                for m in payload.get("messages") or []:
+                self.assertTrue(inner.get("messages"), f"empty messages in {rf}")
+                for m in inner.get("messages") or []:
                     self.assertEqual(
                         find_sim_id_leaks(_strip_xml_tags(m.get("text", ""))), [], str(rf)
                     )
@@ -2113,6 +2116,13 @@ class EmbodiedAssistantTest(unittest.TestCase):
             self.assertEqual(proto._stop_reason, "assistant_done")
             self.assertGreaterEqual(proto._n.get("nl_grounding_ok", 0), 2)
             self.assertGreaterEqual(proto._n.get("nl_grounding_not_visible", 0), 1)
+            ec = bel.eval_counters(proto, backend)
+            self.assertEqual(ec["assistant_object_interface"], "nl_id_free")
+            self.assertGreaterEqual(ec["nl_grounding_ok"], 2)
+            self.assertGreaterEqual(ec["nl_grounding_fail"], 1)
+            self.assertGreaterEqual(ec["nl_grounding_not_visible"], 1)
+            self.assertEqual(ec["nl_stop_requested"], 0)
+            self.assertEqual(ec["assistant_self_stop"], 0)
             self.assertTrue(
                 all(t.get("object_interface") == "nl_id_free" for t in proto._assistant_turn_trace)
             )
@@ -2210,6 +2220,9 @@ class EmbodiedAssistantTest(unittest.TestCase):
             self.assertEqual(proto._n.get("assistant_self_stop", 0), 1)
             self.assertEqual(proto._n.get("walk_preempted", 0), 1)
             self.assertEqual(proto._n.get("nl_stop_requested", 0), 1)
+            ec_stop = bel.eval_counters(proto, backend)
+            self.assertEqual(ec_stop["assistant_self_stop"], 1)
+            self.assertEqual(ec_stop["nl_stop_requested"], 1)
             import re as _re
 
             for p_txt in prompts_seen:
