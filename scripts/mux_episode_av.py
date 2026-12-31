@@ -269,6 +269,10 @@ def _load_realtime_timeline(
         return None
 
 
+def _has_episode_wavs(directory: Path) -> bool:
+    return any(directory.glob("tick*.wav")) or any(directory.glob("opening_*.wav"))
+
+
 def collect_timed_clip_specs(
     audio_dir: Path,
     eval_json: Path | None = None,
@@ -284,6 +288,26 @@ def collect_timed_clip_specs(
         a_queues = {k: list(v) for k, v in rt.assistant_clips.items()}
         h_queues = {k: list(v) for k, v in rt.human_clips.items()}
         rt_specs: list[tuple[float, int, ClipSpec]] = []
+        opening_wavs = sorted(audio_dir.glob("opening_human*.wav"))
+        opening_clip = getattr(rt, "opening_clip", None)
+        if opening_wavs and isinstance(opening_clip, dict):
+            opening_wav = opening_wavs[-1]
+            o_dur = _wav_duration_s(opening_wav)
+            if o_dur > 0.0:
+                o_start = max(0.0, float(opening_clip.get("start_s", 0.0) or 0.0))
+                rt_specs.append(
+                    (
+                        o_start,
+                        -1,
+                        ClipSpec(
+                            start_s=o_start,
+                            path=opening_wav,
+                            duration_s=o_dur,
+                            trim_duration_s=None,
+                            allow_overlap=True,
+                        ),
+                    )
+                )
         wav_files = sorted(audio_dir.glob("tick*.wav"))
         for idx_wav, wav in enumerate(wav_files):
             dur_s = _wav_duration_s(wav)
@@ -667,18 +691,18 @@ def _discover_arm_jobs(
         task_id = stem
         if audio_root.is_dir():
             exact = audio_root / stem
-            if exact.is_dir() and any(exact.glob("tick*.wav")):
+            if exact.is_dir() and _has_episode_wavs(exact):
                 task_audio_dir = exact
             else:
                 for sub in sorted(p for p in audio_root.iterdir() if p.is_dir()):
-                    if sub.name in stem and any(sub.glob("tick*.wav")):
+                    if sub.name in stem and _has_episode_wavs(sub):
                         task_audio_dir = sub
                         task_id = sub.name
                         break
                 if (
                     task_audio_dir is None
                     and len(mp4s) == 1
-                    and any(audio_root.glob("tick*.wav"))
+                    and _has_episode_wavs(audio_root)
                 ):
                     task_audio_dir = audio_root
         if task_audio_dir is None:

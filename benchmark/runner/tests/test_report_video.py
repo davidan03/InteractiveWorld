@@ -1296,3 +1296,75 @@ class VideoTest(unittest.TestCase):
             # prologue_offset_s = 0.25 -> audio plays 8.25..13.25s, must NOT linger to 16.75s!
             self.assertAlmostEqual(asst_cues[0][0], 8.25, places=2)
             self.assertAlmostEqual(asst_cues[0][1], 13.25, places=2)
+
+    def test_realtime_timeline_extends_prologue_for_opening_speech_duration(self) -> None:
+        from benchmark.runner.video import build_realtime_timeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            f0 = p / "f0.png"
+            f1 = p / "f1.png"
+            f0.write_bytes(b"png")
+            f1.write_bytes(b"png")
+            frames = [
+                {"path": str(f0), "global_index": 0, "is_prologue": True, "source_tick": None},
+                {"path": str(f1), "global_index": 1, "is_prologue": False, "source_tick": 0},
+            ]
+            # With opening speech_duration_s=3.5 and 1 pre_frame (0.25s), prologue extends to 3.5s
+            events_with_dur = [
+                {
+                    "seq": 0,
+                    "tick": None,
+                    "frame": 0,
+                    "speaker": "human",
+                    "kind": "utterance",
+                    "text": "Keep an eye on the drinks.",
+                    "meta": {"channel": "opening", "speech_duration_s": 3.5},
+                },
+                {
+                    "seq": 1,
+                    "tick": 0,
+                    "frame": 1,
+                    "speaker": "system",
+                    "kind": "marker",
+                    "marker": "env_step",
+                    "ref": "sim_time_s=5.00",
+                },
+            ]
+            tl = build_realtime_timeline(frames, events_with_dur, {"counters": {}}, prologue_fps=4.0)
+            self.assertIsNotNone(tl)
+            assert tl is not None
+            self.assertAlmostEqual(tl.prologue_offset_s, 3.5, places=2)
+            self.assertIsNotNone(tl.opening_clip)
+            assert tl.opening_clip is not None
+            self.assertAlmostEqual(tl.opening_clip["start_s"], 0.0, places=2)
+            self.assertAlmostEqual(tl.opening_clip["end_s"], 3.5, places=2)
+            self.assertAlmostEqual(tl.caption_cues[0][0], 0.0, places=2)
+            self.assertAlmostEqual(tl.caption_cues[0][1], 3.5, places=2)
+
+            # Without speech_duration_s -> exact legacy behavior (prologue_offset_s=0.25, opening_clip=None)
+            events_legacy = [
+                {
+                    "seq": 0,
+                    "tick": None,
+                    "frame": 0,
+                    "speaker": "human",
+                    "kind": "utterance",
+                    "text": "Keep an eye on the drinks.",
+                    "meta": {"channel": "opening"},
+                },
+                {
+                    "seq": 1,
+                    "tick": 0,
+                    "frame": 1,
+                    "speaker": "system",
+                    "kind": "marker",
+                    "marker": "env_step",
+                    "ref": "sim_time_s=5.00",
+                },
+            ]
+            tl_leg = build_realtime_timeline(frames, events_legacy, {"counters": {}}, prologue_fps=4.0)
+            self.assertIsNotNone(tl_leg)
+            assert tl_leg is not None
+            self.assertAlmostEqual(tl_leg.prologue_offset_s, 0.25, places=2)
+            self.assertIsNone(tl_leg.opening_clip)

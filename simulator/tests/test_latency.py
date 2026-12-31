@@ -5006,6 +5006,17 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(proto_co._sim_clock.summary().get("simultaneous_talk_over_count", 0), 0)
         self.assertGreaterEqual(proto_co._n.get("streaming_artifact_speech_suppressed", 0), 1)
+        from simulator.interaction.episode_loop import eval_counters
+
+        class _StubBackend:
+            def stats(self) -> dict:
+                return {}
+
+        exported = eval_counters(proto_co, _StubBackend())
+        self.assertEqual(
+            exported.get("streaming_artifact_speech_suppressed"),
+            int(proto_co._n.get("streaming_artifact_speech_suppressed", 0)),
+        )
 
 
 if __name__ == "__main__":

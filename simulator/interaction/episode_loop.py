@@ -2556,6 +2556,36 @@ def _wrong_placement_pairs(
 # ---------------------------------------------------------------------------------------------------
 #  one episode
 # ---------------------------------------------------------------------------------------------------
+def _synthesize_opening_audio(dlog: Any, audio_channel: AudioChannel | None) -> None:
+    if audio_channel is None or not audio_channel.enabled:
+        return
+    events = getattr(dlog, "events", None)
+    if not isinstance(events, list):
+        return
+    opening_ev: dict[str, Any] | None = None
+    for ev in reversed(events):
+        if not isinstance(ev, dict):
+            continue
+        meta = ev.get("meta")
+        if (
+            ev.get("kind") == "utterance"
+            and str(ev.get("speaker") or "").lower() == "human"
+            and isinstance(meta, dict)
+            and meta.get("channel") == "opening"
+            and str(ev.get("text") or "").strip()
+        ):
+            opening_ev = ev
+            break
+    if opening_ev is None:
+        return
+    text = str(opening_ev.get("text") or "").strip()
+    utt = audio_channel.process_utterance(text, speaker="human", tick=-1, opening=True)
+    if utt is not None and float(utt.duration_s or 0.0) > 0.0:
+        opening_ev["meta"]["speech_duration_s"] = round(float(utt.duration_s), 3)
+        if getattr(dlog, "autoflush", False) and hasattr(dlog, "flush"):
+            dlog.flush()
+
+
 def run_episode(  # noqa: C901
     env: Any,
     proto: IsaacAgentLoop,
@@ -2953,6 +2983,7 @@ def run_episode(  # noqa: C901
         )
     audio_channel = AudioChannel(audio_cfg, task_id=task_id)
     proto._audio_channel = audio_channel
+    _synthesize_opening_audio(dlog, audio_channel)
     proto._last_assistant_audio = None
     proto._last_human_audio = None
     proto._pending_human_audios = []
@@ -5673,6 +5704,9 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
         "n_idle_textonly_turns": int(n.get("idle_textonly_turns", 0)),
         "speech_onset_pauses": int(n.get("speech_onset_pauses", 0)),
         "streaming_early_reactions": int(n.get("streaming_early_reactions", 0)),
+        "streaming_artifact_speech_suppressed": int(
+            n.get("streaming_artifact_speech_suppressed", 0)
+        ),
         "n_human_mute_idle": int(n.get("human_mute_idle", 0)),
         "n_human_none": int(n.get("human_none", 0)),
         "n_bad_command": int(n.get("bad_command", 0)),
@@ -6082,6 +6116,8 @@ def _run_embodied_assistant_episode(
         score_baseline_captured = True
         proto._n["score_baseline_captured"] = 1
         proto._n["score_baseline_tick"] = 0
+
+    _synthesize_opening_audio(dlog, audio_channel)
 
     max_loop_ticks = (
         proto.max_ticks

@@ -172,6 +172,76 @@ class AuditV2BatchTest(unittest.TestCase):
             self.assertEqual(report["n_flagged"], 0)
             self.assertEqual(report["n_pass"], 1)
 
+    def test_consec_done_next_resets_on_intervening_assistant_or_env_step(self) -> None:
+        def _run_events(events: list[dict]) -> list[str]:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                worker = root / "sw01" / "03_full_duplex" / "workers" / "gpu_0_0"
+                worker.mkdir(parents=True)
+                tag = "IW_test_GUIDE-14003_model_s0"
+                (worker / f"{tag}_taskpack_eval.json").write_text(
+                    json.dumps(
+                        {
+                            "tag": tag,
+                            "task_id": "GUIDE-14003",
+                            "eval_valid": True,
+                            "native_taskpack_outcome": {"strict_success": False},
+                            "counters": {
+                                "stop_reason": "max_ticks",
+                                "latency": {"sim_time_s": 10.0, "mean_inference_latency_s": 1.0},
+                                "latency_barge_ins": [],
+                                "latency_self_aborts": [],
+                            },
+                            "human_action_trace": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (worker / f"{tag}_dialogue.json").write_text(
+                    json.dumps({"events": events}), encoding="utf-8"
+                )
+                (worker / "results.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "tag": tag,
+                            "episode_valid": True,
+                            "eval_valid": True,
+                            "io_capture": {"capture_errors": [], "turns": []},
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                report = audit_v2_batch.audit_roots([root], check_cfr=False, require_av=False)
+                return report["episodes"][0]["bug_flags"]
+
+        # Separated by assistant utterance -> NOT flagged
+        self.assertNotIn(
+            "consec_done_next(1)",
+            _run_events([
+                {"kind": "utterance", "speaker": "human", "text": "Done—what's next?"},
+                {"kind": "utterance", "speaker": "assistant", "text": "Turn left and check the shelf."},
+                {"kind": "utterance", "speaker": "human", "text": "Done—what's next?"},
+            ]),
+        )
+        # Separated by env_step marker -> NOT flagged
+        self.assertNotIn(
+            "consec_done_next(1)",
+            _run_events([
+                {"kind": "utterance", "speaker": "human", "text": "Done—what's next?"},
+                {"kind": "marker", "marker": "env_step", "ref": "sim_time_s=3.00"},
+                {"kind": "utterance", "speaker": "human", "text": "Done—what's next?"},
+            ]),
+        )
+        # Truly consecutive -> FLAGGED
+        self.assertIn(
+            "consec_done_next(1)",
+            _run_events([
+                {"kind": "utterance", "speaker": "human", "text": "Done—what's next?"},
+                {"kind": "utterance", "speaker": "human", "text": "Done, what's next?"},
+            ]),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

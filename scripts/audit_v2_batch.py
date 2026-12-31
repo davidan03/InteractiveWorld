@@ -281,6 +281,8 @@ def audit_episode(
     hum_utts: list[str] = []
     asst_utts: list[str] = []
     from_queue_er = 0
+    last_human_was_done_next = False
+    consec_done_next = 0
     for e in dlg_events:
         ref = e.get("ref")
         if isinstance(ref, str):
@@ -289,20 +291,25 @@ def audit_episode(
                 sim_ts.append(float(m.group(1)))
         if e.get("marker") == "streaming_early_reaction" and (e.get("meta") or {}).get("from_queue"):
             from_queue_er += 1
-        if e.get("kind") == "utterance":
+        if e.get("kind") == "marker" and e.get("marker") == "env_step":
+            last_human_was_done_next = False
+        elif e.get("kind") == "utterance":
             spk = str(e.get("speaker") or "").lower()
             txt = str(e.get("text") or "").strip()
-            if spk == "human" and not _is_internal_human_event(e) and txt:
-                hum_utts.append(txt)
+            if spk == "human":
+                if _is_internal_human_event(e):
+                    last_human_was_done_next = False
+                elif txt:
+                    hum_utts.append(txt)
+                    is_dn = "done" in txt.lower() and "next" in txt.lower()
+                    if is_dn and last_human_was_done_next:
+                        consec_done_next += 1
+                    last_human_was_done_next = is_dn
             elif spk == "assistant" and txt:
                 asst_utts.append(txt)
+                last_human_was_done_next = False
 
     backward_jumps = sum(1 for a, b in zip(sim_ts, sim_ts[1:]) if b + 1e-3 < a)
-    consec_done_next = sum(
-        1
-        for a, b in zip(hum_utts, hum_utts[1:])
-        if "done" in a.lower() and "next" in a.lower() and "done" in b.lower() and "next" in b.lower()
-    )
     you_halluc = sum(1 for u in hum_utts + asst_utts if u in ("You", "You."))
 
     trace = ev.get("human_action_trace") or []

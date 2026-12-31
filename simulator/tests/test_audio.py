@@ -2186,6 +2186,113 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
             fc_pad = cmd_pad[cmd_pad.index("-filter_complex") + 1]
             self.assertIn("apad=whole_dur=12.000,asetpts=N[aout]", fc_pad)
 
+    def test_opening_utterance_wav_isolated_and_muxes_nonzero_audio(self) -> None:
+        import math
+        import shutil
+        import struct
+        import subprocess
+        import wave
+        import json
+        from scripts.mux_episode_av import build_ffmpeg_command, collect_timed_clip_specs
+        from simulator.interaction.audio import AudioChannel, AudioConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            cfg = AudioConfig(tts_mode="estimated", human_tts=True, save_audio_dir=str(p / "audio"))
+            ch = AudioChannel(cfg, task_id="WATCH-14014")
+            utt = ch.process_utterance("Hi Assistant keep an eye on this.", speaker="human", tick=-1, opening=True)
+            self.assertIsNotNone(utt)
+            assert utt is not None
+            wav_path = p / "audio" / "WATCH-14014" / "opening_human.wav"
+            self.assertTrue(wav_path.is_file())
+            self.assertEqual(ch.records[0]["tick"], -1)
+            self.assertEqual(ch.records[0]["channel"], "opening")
+            ch.note_barge_in_truncation(tick=0, speaker="human", played_fraction=0.5)
+            self.assertNotIn("played_fraction", ch.records[0])
+
+            ffmpeg = shutil.which("ffmpeg") or "/mmfs1/gscratch/krishna/dan29/bin/ffmpeg"
+            if not Path(ffmpeg).is_file():
+                self.skipTest("ffmpeg unavailable")
+
+            # Overwrite opening_human.wav with a real 1.5s 440Hz tone at 24kHz mono
+            sr = 24000
+            n_samp = int(sr * 1.5)
+            samples = [int(16000 * math.sin(2.0 * math.pi * 440.0 * i / sr)) for i in range(n_samp)]
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(struct.pack(f"<{n_samp}h", *samples))
+
+            in_mp4 = p / "in.mp4"
+            subprocess.run(
+                [ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=160x120:r=12:d=4", "-c:v", "libx264", str(in_mp4)],
+                check=True,
+            )
+            dlg = p / "WATCH-14014_dialogue.json"
+            dlg.write_text(
+                json.dumps(
+                    {
+                        "events": [
+                            {
+                                "seq": 0,
+                                "tick": None,
+                                "frame": 0,
+                                "speaker": "human",
+                                "kind": "utterance",
+                                "text": "Hi Assistant keep an eye on this.",
+                                "meta": {"channel": "opening", "speech_duration_s": 1.5},
+                            },
+                            {
+                                "seq": 1,
+                                "tick": 0,
+                                "frame": 1,
+                                "speaker": "system",
+                                "kind": "marker",
+                                "marker": "env_step",
+                                "ref": "sim_time_s=2.50",
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            clips = collect_timed_clip_specs(wav_path.parent, dialogue_json=dlg, video_fps=4.0)
+            self.assertEqual(len(clips), 1)
+            self.assertEqual(clips[0].path, wav_path)
+            self.assertAlmostEqual(clips[0].start_s, 0.0, places=2)
+
+            out_mp4 = p / "out.mp4"
+            cmd = build_ffmpeg_command(
+                in_mp4,
+                clips,
+                out_mp4,
+                ffmpeg_bin=ffmpeg,
+                video_duration_s=4.0,
+            )
+            subprocess.run(cmd, check=True, capture_output=True)
+
+            vol = subprocess.run(
+                [ffmpeg, "-i", str(out_mp4), "-t", "1.5", "-af", "volumedetect", "-f", "null", "-"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stderr
+            m_mean = __import__("re").search(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", vol)
+            self.assertIsNotNone(m_mean)
+            assert m_mean is not None
+            self.assertGreater(float(m_mean.group(1)), -40.0)
+
+            crc = subprocess.run(
+                [ffmpeg, "-v", "error", "-i", str(out_mp4), "-map", "0:a:0", "-c", "copy", "-f", "framecrc", "-"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            pts = [int(l.split(",")[2].strip()) for l in crc.splitlines() if l and not l.startswith("#") and l.split(",")[0].strip().isdigit()]
+            diffs = {b - a for a, b in zip(pts, pts[1:])}
+            self.assertEqual(diffs, {1024})
+
 
 if __name__ == "__main__":
     unittest.main()

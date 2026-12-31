@@ -620,6 +620,7 @@ class RealtimeTimeline:
     human_clips: dict[int, list[dict[str, Any]]]
     caption_cues: list[tuple[float, float, str]]
     output_fps: float = 12.0
+    opening_clip: dict[str, Any] | None = None
 
 
 def _parse_sim_time_ref(ref: Any) -> float | None:
@@ -756,6 +757,7 @@ def build_realtime_timeline(
     human_spoken_cues: list[tuple[float, float, str]] = []
     assistant_utterance_texts: dict[int, list[str]] = {}
     opening_text = ""
+    opening_duration_s: float | None = None
     done_sim_s: float | None = None
     pending_human_utt: tuple[int, str] | None = None
     consumed_deferred_utt_indices: set[int] = set()
@@ -777,6 +779,16 @@ def build_realtime_timeline(
             text = str(ev.get("text") or "").strip()
             if spk == "human" and meta.get("channel") == "opening" and text:
                 opening_text = text
+                raw_open_dur = meta.get("speech_duration_s")
+                if (
+                    isinstance(raw_open_dur, (int, float))
+                    and not isinstance(raw_open_dur, bool)
+                    and math.isfinite(float(raw_open_dur))
+                    and float(raw_open_dur) > 0.0
+                ):
+                    opening_duration_s = float(raw_open_dur)
+                else:
+                    opening_duration_s = None
             elif spk == "human" and not _is_internal_human_action_event(ev) and text:
                 if isinstance(tick, int):
                     pending_human_utt = (tick, text)
@@ -994,6 +1006,8 @@ def build_realtime_timeline(
 
     pre_step = 1.0 / max(1.0, float(prologue_fps))
     prologue_offset_s = len(pre_frames) * pre_step
+    if opening_text and opening_duration_s is not None and pre_frames:
+        prologue_offset_s = max(prologue_offset_s, opening_duration_s)
 
     lat_summary = (
         counters.get("latency")
@@ -1078,14 +1092,32 @@ def build_realtime_timeline(
             frame_entries.append((fpath, start_t, max(0.02, end_t - start_t)))
 
     caption_cues: list[tuple[float, float, str]] = []
+    opening_clip: dict[str, Any] | None = None
     if opening_text:
-        if prologue_offset_s > 0.25:
-            open_start = max(0.0, prologue_offset_s - min(5.0, prologue_offset_s))
-            open_end = prologue_offset_s
+        if opening_duration_s is not None:
+            open_end = (
+                prologue_offset_s
+                if prologue_offset_s >= opening_duration_s
+                else min(total_duration_s, opening_duration_s)
+            )
+            open_start = max(0.0, open_end - opening_duration_s)
+            opening_clip = {
+                "start_s": open_start,
+                "end_s": open_end,
+                "duration_s": opening_duration_s,
+                "text": opening_text,
+            }
+            caption_cues.append(
+                (open_start, max(open_start + 0.25, open_end), f"Human: {opening_text}")
+            )
         else:
-            open_start = 0.0
-            open_end = min(total_duration_s, 4.0)
-        caption_cues.append((open_start, max(open_start + 0.25, open_end), f"Human: {opening_text}"))
+            if prologue_offset_s > 0.25:
+                open_start = max(0.0, prologue_offset_s - min(5.0, prologue_offset_s))
+                open_end = prologue_offset_s
+            else:
+                open_start = 0.0
+                open_end = min(total_duration_s, 4.0)
+            caption_cues.append((open_start, max(open_start + 0.25, open_end), f"Human: {opening_text}"))
     for s, e, txt in assistant_cues:
         caption_cues.append((prologue_offset_s + s, prologue_offset_s + e, txt))
     for s, e, txt in human_spoken_cues:
@@ -1108,6 +1140,7 @@ def build_realtime_timeline(
         human_clips=human_clips,
         caption_cues=caption_cues,
         output_fps=output_fps,
+        opening_clip=opening_clip,
     )
 
 

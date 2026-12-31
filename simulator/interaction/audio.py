@@ -1033,6 +1033,7 @@ class AudioChannel:
         *,
         speaker: str,
         tick: int,
+        opening: bool = False,
     ) -> AudioUtterance | None:
         """Synthesize and optionally tokenize a spoken utterance."""
         if not self.enabled or not (text or "").strip():
@@ -1041,20 +1042,30 @@ class AudioChannel:
             return None
         utt = self.tts.synthesize(text, speaker=speaker)
         utt = self.tokenizer.encode(utt)
+        rec_tick = -1 if opening else int(tick)
         wav_path_str = ""
         if self._save_dir is not None and utt.pcm_bytes:
-            key = (int(tick), speaker)
+            key = (rec_tick, speaker)
             n = self._written_counts.get(key, 0) + 1
             self._written_counts[key] = n
-            filename = (
-                f"tick{int(tick):04d}_{speaker}.wav"
-                if n == 1
-                else f"tick{int(tick):04d}_{speaker}_{n}.wav"
-            )
+            if opening:
+                filename = (
+                    f"opening_{speaker}.wav"
+                    if n == 1
+                    else f"opening_{speaker}_{n}.wav"
+                )
+            else:
+                filename = (
+                    f"tick{rec_tick:04d}_{speaker}.wav"
+                    if n == 1
+                    else f"tick{rec_tick:04d}_{speaker}_{n}.wav"
+                )
             out_file = self._save_dir / filename
             utt.write_wav(out_file)
             wav_path_str = str(out_file)
-        record = {"tick": int(tick), **utt.summary_dict()}
+        record = {"tick": rec_tick, **utt.summary_dict()}
+        if opening:
+            record["channel"] = "opening"
         if utt.asr_text is not None:
             record["asr_wer"] = round(
                 compute_word_error_rate(utt.text, utt.asr_text), 4
