@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""Reusable Audit #1 (traces/harness/IOCapture) and Audit #2 (A/V CFR/subtitles/sync)
+checker for InteractiveWorld v2 batch run directories.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import re
+import shutil
+import statistics
+import subprocess
+from pathlib import Path
+from typing import Any
+
+_SIM_TIME_RE = re.compile(r"sim_time_s=([0-9]+(?:\.[0-9]+)?)")
+_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_DEFAULT_FFMPEG = "/mmfs1/gscratch/krishna/dan29/bin/ffmpeg"
+
+
+def find_ffmpeg() -> str:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    if Path(_DEFAULT_FFMPEG).is_file():
+        return _DEFAULT_FFMPEG
+    return ""
+
+
+def _parse_duration_s(stderr: str) -> float | None:
+    m = _DURATION_RE.search(stderr or "")
+    if not m:
+        return None
+    h, mi, s = int(m.group(1)), int(m.group(2)), float(m.group(3))
+    return h * 3600.0 + mi * 60.0 + s
+
+
+def _delta_mcr(payload: dict[str, Any]) -> float:
+    rel = payload.get("release_rubric_outcome") or {}
+    if isinstance(rel, dict) and isinstance(rel.get("delta_mcr"), (int, float)):
+        return float(rel["delta_mcr"])
+    tg = payload.get("task_goal") or {}
+    shared = tg.get("shared_score")
+    if isinstance(shared, dict) and isinstance(shared.get("progress"), (int, float)):
+        return float(shared["progress"])
+    n_ok = payload.get("n_sub_goals_ok")
+    n_tot = payload.get("n_sub_goals")
+    if isinstance(n_ok, (int, float)) and isinstance(n_tot, (int, float)) and n_tot > 0:
+        return float(n_ok) / float(n_tot)
+    subgoals = (
+        tg.get("sub_goals")
+        or tg.get("subgoals")
+        or (payload.get("native_taskpack_outcome") or {}).get("subgoals")
+        or []
+    )
+    eligible = [s for s in subgoals if isinstance(s, dict) and not s.get("baseline_excluded")]
+    if eligible:
+        met = sum(1 for s in eligible if (s.get("ok") is True or s.get("met") is True))
+        return met / len(eligible)
+    return 0.0
+
+
+def _is_internal_human_event(ev: dict[str, Any]) -> bool:
+    meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+    if meta.get("channel") == "action":
+        return True
+    if "ok" in meta and "channel" not in meta:
+        return True
+    txt = str(ev.get("text") or "").lstrip()
+    return txt.startswith("<reasoning>") or txt.startswith("<action>")
+
+
+def _subtitle_text_lines(raw: str, *, skip_webvtt: bool = False) -> list[str]:
+    out: list[str] = []
+    for line in (raw or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if skip_webvtt and s == "WEBVTT":
+            continue
+        if s.isdigit() or "-->" in s:
+            continue
+        out.append(s)
+    return out
+
+
+def _read_results_map(results_path: Path) -> dict[str, dict[str, Any]]:
+    by_tag: dict[str, dict[str, Any]] = {}
+    if not results_path.is_file():
+        return by_tag
+    for line in results_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            row = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        tag = row.get("tag")
+        if isinstance(tag, str) and tag:
+            by_tag[tag] = row
+    return by_tag
+
+
+def _audit_av(
+    av_path: Path | None,
+    srt_path: Path | None,
+    *,
+    sim_time_s: float,
+    ffmpeg_bin: str,
+    check_cfr: bool,
+) -> tuple[dict[str, Any], list[str]]:
+    flags: list[str] = []
+    info: dict[str, Any] = {
+        "av_present": av_path is not None and av_path.is_file(),
+        "av_path": str(av_path) if av_path else "",
+        "av_bytes": av_path.stat().st_size if av_path and av_path.is_file() else 0,
+        "av_duration_s": None,
+        "has_1280x720": False,
+        "has_12fps": False,
+        "has_audio": False,
+        "has_subtitle": False,
+        "cfr_ok": None,
+        "n_frames": None,
+        "first_pts": None,
+        "pts_diffs": None,
+        "subtitle_match": None,
+    }
+    if not info["av_present"]:
+        flags.append("missing_av_mp4")
+        return info, flags
+    assert av_path is not None
+    if not ffmpeg_bin:
+        flags.append("ffmpeg_missing")
+        return info, flags
+
+    probe = subprocess.run(
+        [ffmpeg_bin, "-nostdin", "-i", str(av_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    ).stderr
+    dur = _parse_duration_s(probe)
+    info["av_duration_s"] = dur
+    info["has_1280x720"] = "1280x720" in probe
+    info["has_12fps"] = bool(re.search(r"\b12(?:\.0+)?\s+fps\b", probe))
+    info["has_audio"] = "Audio:" in probe
+    info["has_subtitle"] = "Subtitle:" in probe
+    if not info["has_1280x720"]:
+        flags.append("av_not_1280x720")
+    if not info["has_12fps"]:
+        flags.append("av_not_12fps")
+    if not info["has_audio"]:
+        flags.append("av_missing_audio")
+    if not info["has_subtitle"]:
+        flags.append("av_missing_subtitle")
+    if dur is not None and sim_time_s > 0.0 and dur + 0.25 < sim_time_s:
+        flags.append(f"av_clipped({dur:.2f}s<{sim_time_s:.2f}s)")
+
+    if check_cfr:
+        crc = subprocess.run(
+            [ffmpeg_bin, "-nostdin", "-i", str(av_path), "-map", "0:v:0", "-f", "framecrc", "-"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        ).stdout
+        pts = [int(l.split(",")[2].strip()) for l in crc.splitlines() if l.startswith("0,")]
+        diffs = sorted({b - a for a, b in zip(pts, pts[1:])}) if len(pts) > 1 else []
+        info["n_frames"] = len(pts)
+        info["first_pts"] = pts[0] if pts else None
+        info["pts_diffs"] = diffs
+        cfr_ok = bool(pts) and pts[0] == 0 and (len(pts) == 1 or diffs == [1])
+        info["cfr_ok"] = cfr_ok
+        if not cfr_ok:
+            flags.append(f"av_non_cfr(first={info['first_pts']},diffs={diffs[:5]})")
+
+    if srt_path is not None and srt_path.is_file() and info["has_subtitle"]:
+        vtt = subprocess.run(
+            [ffmpeg_bin, "-nostdin", "-i", str(av_path), "-map", "0:s:0", "-f", "webvtt", "-"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout
+        srt_lines = _subtitle_text_lines(srt_path.read_text(encoding="utf-8", errors="ignore"))
+        vtt_lines = _subtitle_text_lines(vtt, skip_webvtt=True)
+        match = srt_lines == vtt_lines
+        info["subtitle_match"] = match
+        if not match:
+            flags.append(f"subtitle_mismatch(srt={len(srt_lines)},vtt={len(vtt_lines)})")
+    elif info["has_subtitle"] and (srt_path is None or not srt_path.is_file()):
+        flags.append("missing_external_srt")
+
+    return info, flags
+
+
+def audit_episode(
+    ev_path: Path,
+    *,
+    ffmpeg_bin: str = "",
+    check_cfr: bool = True,
+    require_av: bool = False,
+) -> dict[str, Any]:
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    tag = str(ev.get("tag") or ev_path.name.removesuffix("_taskpack_eval.json"))
+    worker_dir = ev_path.parent
+    arm_dir = worker_dir.parent.parent if worker_dir.parent.name == "workers" else worker_dir
+    res_row = _read_results_map(worker_dir / "results.jsonl").get(tag) or {}
+    dlg_path = worker_dir / f"{tag}_dialogue.json"
+    dlg_events: list[dict[str, Any]] = []
+    if dlg_path.is_file():
+        dlg_data = json.loads(dlg_path.read_text(encoding="utf-8"))
+        if isinstance(dlg_data, dict) and isinstance(dlg_data.get("events"), list):
+            dlg_events = [e for e in dlg_data["events"] if isinstance(e, dict)]
+
+    counters = ev.get("counters") or {}
+    lat = counters.get("latency") or {}
+    sim_time_s = float(lat.get("sim_time_s") or 0.0)
+    io_blob = res_row.get("io_capture") or {}
+    io_turns: list[dict[str, Any]] = list(io_blob.get("turns") or [])
+    cap_errs: list[Any] = list(io_blob.get("capture_errors") or [])
+
+    rechecks = 0
+    turn_mismatch = 0
+    unexplained_null_mode: list[int] = []
+    interval_redeliveries = 0
+    seen_iv: set[Any] = set()
+    last_turn_num = max((int(t.get("turn", -1)) for t in io_turns if type(t.get("turn")) is int), default=-1)
+    aborted_ticks_from_counters: set[int] = set()
+    for row in (counters.get("latency_barge_ins") or []) + (counters.get("latency_self_aborts") or []):
+        if isinstance(row, dict) and type(row.get("dispatched_at_tick")) is int:
+            aborted_ticks_from_counters.add(int(row["dispatched_at_tick"]))
+
+    for t in io_turns:
+        t_num = t.get("turn")
+        if t.get("heard") == "[in-flight recheck]":
+            rechecks += 1
+        lat_t = t.get("latency")
+        if isinstance(lat_t, dict) and lat_t.get("dispatched_at_tick") is not None:
+            if lat_t["dispatched_at_tick"] != t_num:
+                turn_mismatch += 1
+        cur_ivs = {
+            f.get("interval")
+            for f in (t.get("frames_new") or ())
+            if isinstance(f, dict) and f.get("interval") is not None
+        }
+        if seen_iv & cur_ivs:
+            interval_redeliveries += 1
+        seen_iv |= cur_ivs
+        if t.get("parsed_mode") is None and t.get("aborted_at_tick") is None:
+            # Allow a single final turn left in-flight when episode hit max_ticks/timeout
+            is_final_inflight = (
+                t_num == last_turn_num
+                and str(counters.get("stop_reason") or "") != "assistant_done"
+            )
+            if not is_final_inflight and isinstance(t_num, int):
+                unexplained_null_mode.append(t_num)
+
+    barge_list = [b for b in (counters.get("latency_barge_ins") or []) if isinstance(b, dict)]
+    abort_list = [a for a in (counters.get("latency_self_aborts") or []) if isinstance(a, dict)]
+    short_barge = sum(
+        1
+        for b in barge_list
+        if float(b.get("played_fraction", 0.0) or 0.0) > 0.0
+        and float(b.get("speech_duration_s", 0.0) or 0.0) * float(b.get("played_fraction", 0.0) or 0.0) < 0.12
+    )
+    short_abort = sum(
+        1
+        for a in abort_list
+        if float(a.get("played_fraction", 0.0) or 0.0) > 0.0
+        and float(a.get("speech_duration_s", 0.0) or 0.0) * float(a.get("played_fraction", 0.0) or 0.0) < 0.12
+    )
+    barge_under_2s = sum(
+        1
+        for b in barge_list
+        if float(b.get("onset_latency_s", 99.0) or 99.0) < 2.0
+    )
+
+    sim_ts: list[float] = []
+    hum_utts: list[str] = []
+    asst_utts: list[str] = []
+    from_queue_er = 0
+    for e in dlg_events:
+        ref = e.get("ref")
+        if isinstance(ref, str):
+            m = _SIM_TIME_RE.search(ref)
+            if m:
+                sim_ts.append(float(m.group(1)))
+        if e.get("marker") == "streaming_early_reaction" and (e.get("meta") or {}).get("from_queue"):
+            from_queue_er += 1
+        if e.get("kind") == "utterance":
+            spk = str(e.get("speaker") or "").lower()
+            txt = str(e.get("text") or "").strip()
+            if spk == "human" and not _is_internal_human_event(e) and txt:
+                hum_utts.append(txt)
+            elif spk == "assistant" and txt:
+                asst_utts.append(txt)
+
+    backward_jumps = sum(1 for a, b in zip(sim_ts, sim_ts[1:]) if b + 1e-3 < a)
+    consec_done_next = sum(
+        1
+        for a, b in zip(hum_utts, hum_utts[1:])
+        if "done" in a.lower() and "next" in a.lower() and "done" in b.lower() and "next" in b.lower()
+    )
+    you_halluc = sum(1 for u in hum_utts + asst_utts if u in ("You", "You."))
+
+    trace = ev.get("human_action_trace") or []
+    parse_errs = sum(
+        1
+        for r in trace
+        if "parse" in str(r.get("result", "")).lower()
+        or "invalid" in str(r.get("retry_disposition", "")).lower()
+    )
+
+    task_id = str(ev.get("task_id") or res_row.get("task_id") or "")
+    family = task_id.split("-")[0] if "-" in task_id else "UNKNOWN"
+    n_ok = res_row.get("n_sub_goals_ok")
+    n_tot = res_row.get("n_sub_goals")
+    native = ev.get("native_taskpack_outcome") or res_row.get("native_taskpack_outcome") or {}
+    strict_success = bool(native.get("strict_success"))
+    ep_valid = bool(res_row.get("episode_valid", True))
+    ev_valid = bool(ev.get("eval_valid", res_row.get("eval_valid", False)))
+
+    flags: list[str] = []
+    if not ep_valid:
+        flags.append("episode_invalid")
+    if not ev_valid:
+        flags.append("eval_invalid")
+    if cap_errs:
+        flags.append(f"capture_errors({len(cap_errs)})")
+    if turn_mismatch:
+        flags.append(f"turn_mismatch({turn_mismatch})")
+    if unexplained_null_mode:
+        # Distinguish ticks known from counters (pre-ac3e892 unannotated aborts) from truly unknown
+        unknown = [t for t in unexplained_null_mode if t not in aborted_ticks_from_counters]
+        known_ab = [t for t in unexplained_null_mode if t in aborted_ticks_from_counters]
+        if unknown:
+            flags.append(f"null_mode_turns({len(unknown)}:{unknown[:5]})")
+        if known_ab:
+            flags.append(f"unannotated_aborted_turns({len(known_ab)}:{known_ab[:5]})")
+    if interval_redeliveries:
+        flags.append(f"interval_redeliveries({interval_redeliveries})")
+    if backward_jumps:
+        flags.append(f"backward_jumps({backward_jumps})")
+    if consec_done_next:
+        flags.append(f"consec_done_next({consec_done_next})")
+    if short_barge:
+        flags.append(f"short_barge_lt120ms({short_barge})")
+    if short_abort:
+        flags.append(f"short_abort_lt120ms({short_abort})")
+    if from_queue_er:
+        flags.append(f"from_queue_early_reaction({from_queue_er})")
+    if parse_errs:
+        flags.append(f"parse_errs({parse_errs})")
+    if you_halluc:
+        flags.append(f"you_halluc({you_halluc})")
+
+    av_candidates = sorted((arm_dir / "videos_av").glob(f"*{tag}*_av.mp4")) if (arm_dir / "videos_av").is_dir() else []
+    if not av_candidates and (arm_dir / "videos_av").is_dir() and task_id:
+        av_candidates = sorted((arm_dir / "videos_av").glob(f"*{task_id}*_av.mp4"))
+    srt_candidates = sorted((arm_dir / "videos").glob(f"*{tag}*.srt")) if (arm_dir / "videos").is_dir() else []
+    if not srt_candidates and (arm_dir / "videos").is_dir() and task_id:
+        srt_candidates = sorted((arm_dir / "videos").glob(f"*{task_id}*.srt"))
+
+    av_info: dict[str, Any] = {"av_present": False}
+    if require_av or av_candidates:
+        av_info, av_flags = _audit_av(
+            av_candidates[0] if av_candidates else None,
+            srt_candidates[0] if srt_candidates else None,
+            sim_time_s=sim_time_s,
+            ffmpeg_bin=ffmpeg_bin,
+            check_cfr=check_cfr,
+        )
+        flags.extend(av_flags)
+
+    return {
+        "tag": tag,
+        "task_id": task_id,
+        "family": family,
+        "persona": str((counters.get("persona") or {}).get("name") or "none"),
+        "assistant_model": str(ev.get("assistant_model") or ""),
+        "human_model": str(ev.get("human_model") or ""),
+        "episode_valid": ep_valid,
+        "eval_valid": ev_valid,
+        "stop_reason": str(counters.get("stop_reason") or ""),
+        "n_sub_goals_ok": n_ok,
+        "n_sub_goals": n_tot,
+        "delta_mcr": round(_delta_mcr({**ev, "n_sub_goals_ok": n_ok, "n_sub_goals": n_tot}), 4),
+        "strict_success": strict_success,
+        "wall_s": res_row.get("wall_s"),
+        "sim_time_s": sim_time_s,
+        "mean_inference_latency_s": float(lat.get("mean_inference_latency_s") or 0.0),
+        "barge_ins": len(barge_list),
+        "barge_under_2s": barge_under_2s,
+        "self_aborts": len(abort_list),
+        "talk_over_count": int(lat.get("talk_over_count") or 0),
+        "total_talk_over_s": float(lat.get("total_talk_over_s") or 0.0),
+        "rechecks": rechecks,
+        "capture_errors": len(cap_errs),
+        "turn_mismatch": turn_mismatch,
+        "unexplained_null_mode": unexplained_null_mode,
+        "interval_redeliveries": interval_redeliveries,
+        "backward_jumps": backward_jumps,
+        "consec_done_next": consec_done_next,
+        "short_barge": short_barge,
+        "short_abort": short_abort,
+        "from_queue_early_reactions": from_queue_er,
+        "parse_errs": parse_errs,
+        "you_halluc": you_halluc,
+        "av": av_info,
+        "bug_flags": flags,
+        "path": str(ev_path),
+    }
+
+
+def _sum_budgets(roots: list[Path]) -> tuple[float, int]:
+    total = 0.0
+    n_files = 0
+    seen: set[Path] = set()
+    for root in roots:
+        for bp in sorted(root.rglob("job_budget_*.json")):
+            if bp in seen:
+                continue
+            seen.add(bp)
+            try:
+                data = json.loads(bp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            n_files += 1
+            if isinstance(data, dict):
+                val = (
+                    data.get("total_spent_usd")
+                    if data.get("total_spent_usd") is not None
+                    else data.get("spent_usd")
+                )
+                if isinstance(val, (int, float)):
+                    total += float(val)
+                elif isinstance(data.get("total_usd"), (int, float)):
+                    total += float(data["total_usd"])
+    return round(total, 4), n_files
+
+
+def audit_roots(
+    roots: list[Path],
+    *,
+    check_cfr: bool = True,
+    require_av: bool = False,
+) -> dict[str, Any]:
+    ffmpeg_bin = find_ffmpeg()
+    ev_paths: list[Path] = []
+    for root in roots:
+        ev_paths.extend(sorted(root.rglob("*_taskpack_eval.json")))
+    episodes = [
+        audit_episode(p, ffmpeg_bin=ffmpeg_bin, check_cfr=check_cfr, require_av=require_av)
+        for p in ev_paths
+    ]
+    by_fam: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for ep in episodes:
+        by_fam[ep["family"]].append(ep)
+
+    family_summary: dict[str, dict[str, Any]] = {}
+    for fam in sorted(by_fam):
+        eps = by_fam[fam]
+        n = len(eps)
+        n_barge = sum(e["barge_ins"] for e in eps)
+        family_summary[fam] = {
+            "n": n,
+            "pass": sum(1 for e in eps if e["strict_success"]),
+            "mean_dmcr": round(statistics.mean(e["delta_mcr"] for e in eps), 4),
+            "mean_inf_lat_s": round(statistics.mean(e["mean_inference_latency_s"] for e in eps), 3),
+            "barge_ins": n_barge,
+            "barge_under_2s_rate": round(sum(e["barge_under_2s"] for e in eps) / n_barge, 3) if n_barge else None,
+            "talk_over_count": sum(e["talk_over_count"] for e in eps),
+            "total_talk_over_s": round(sum(e["total_talk_over_s"] for e in eps), 2),
+            "flagged": sum(1 for e in eps if e["bug_flags"]),
+        }
+
+    spend_usd, n_budget_files = _sum_budgets(roots)
+    n_barge_all = sum(e["barge_ins"] for e in episodes)
+    return {
+        "n_episodes": len(episodes),
+        "n_pass": sum(1 for e in episodes if e["strict_success"]),
+        "n_flagged": sum(1 for e in episodes if e["bug_flags"]),
+        "mean_dmcr": round(statistics.mean(e["delta_mcr"] for e in episodes), 4) if episodes else 0.0,
+        "barge_under_2s_rate": (
+            round(sum(e["barge_under_2s"] for e in episodes) / n_barge_all, 3)
+            if n_barge_all
+            else None
+        ),
+        "spend_usd": spend_usd,
+        "budget_files": n_budget_files,
+        "family_summary": family_summary,
+        "episodes": episodes,
+    }
+
+
+def _print_report(report: dict[str, Any]) -> None:
+    print(
+        f"Episodes: {report['n_episodes']} | Pass: {report['n_pass']}/{report['n_episodes']} "
+        f"| Mean dMCR: {report['mean_dmcr']*100:.1f}% | Flagged: {report['n_flagged']} "
+        f"| Spend: ${report['spend_usd']:.2f} ({report['budget_files']} ledgers)"
+    )
+    print("\n| Family | n | Pass | Mean dMCR | InfLat(s) | Barge | <2sBarge | TalkOver | Flagged |")
+    print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for fam, s in report["family_summary"].items():
+        b2 = f"{s['barge_under_2s_rate']*100:.0f}%" if s["barge_under_2s_rate"] is not None else "—"
+        print(
+            f"| {fam} | {s['n']} | {s['pass']}/{s['n']} | {s['mean_dmcr']*100:.1f}% "
+            f"| {s['mean_inf_lat_s']:.2f} | {s['barge_ins']} | {b2} "
+            f"| {s['talk_over_count']} ({s['total_talk_over_s']:.1f}s) | {s['flagged']} |"
+        )
+    print("\n| Task | Stop | SubGoals | dMCR | CapErr | Recheck | NullMode | Redeliv | BackJmp | CFR | SubMatch | Flags |")
+    print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :--- |")
+    for e in report["episodes"]:
+        sg = f"{e['n_sub_goals_ok']}/{e['n_sub_goals']}" if e["n_sub_goals"] is not None else "—"
+        av = e["av"] or {}
+        cfr = "OK" if av.get("cfr_ok") is True else ("FAIL" if av.get("cfr_ok") is False else "—")
+        sub = "OK" if av.get("subtitle_match") is True else ("FAIL" if av.get("subtitle_match") is False else "—")
+        flags = ", ".join(e["bug_flags"]) if e["bug_flags"] else "CLEAN"
+        print(
+            f"| {e['task_id']} | {e['stop_reason']} | {sg} | {e['delta_mcr']*100:.0f}% "
+            f"| {e['capture_errors']} | {e['rechecks']} | {len(e['unexplained_null_mode'])} "
+            f"| {e['interval_redeliveries']} | {e['backward_jumps']} | {cfr} | {sub} | {flags} |"
+        )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("roots", nargs="+", help="One or more batch output root directories")
+    parser.add_argument("--no-check-cfr", action="store_true", help="Skip ffmpeg framecrc CFR check")
+    parser.add_argument("--require-av", action="store_true", help="Flag missing videos_av/*_av.mp4")
+    parser.add_argument("--json-out", default="", help="Optional JSON output report path")
+    args = parser.parse_args()
+
+    report = audit_roots(
+        [Path(r) for r in args.roots],
+        check_cfr=not args.no_check_cfr,
+        require_av=args.require_av,
+    )
+    _print_report(report)
+    if args.json_out:
+        out = Path(args.json_out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
