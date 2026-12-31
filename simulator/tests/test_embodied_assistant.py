@@ -2446,6 +2446,37 @@ class EmbodiedAssistantTest(unittest.TestCase):
             )
             self.assertNotEqual(bad_proc.returncode, 0, f"expected failure for {bad_poll!r}")
 
+        # Local vLLM co-hosting dry-run requires no OPENAI_API_KEY
+        vllm_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("OPENAI_API_KEY", "ASSISTANT_PROVIDER", "ASSISTANT_MODEL", "HUMAN_PROVIDER", "HUMAN_MODEL")
+        }
+        vllm_env.update(
+            {
+                "LOCAL_VLLM_MODEL_PATH": "/fake/qwen35-9b",
+                "TASK_IDS": "NARRATE-12801",
+                "FINAL_OUT_ROOT": "/tmp/dry_m2_vllm",
+            }
+        )
+        vllm_proc = subprocess.run(
+            ["bash", str(script), "--dry-run"],
+            cwd=str(repo_root),
+            env=vllm_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(vllm_proc.returncode, 0, f"stderr={vllm_proc.stderr}\nstdout={vllm_proc.stdout}")
+        for expected in (
+            '"--assistant-provider",\n    "openai-compatible"',
+            '"--assistant-base-url",\n    "http://127.0.0.1:18200/v1"',
+            '"--assistant-api-key-env",\n    "LOCAL_VLLM_DUMMY_KEY"',
+            '"--human-provider",\n    "openai-compatible"',
+            '"--assistant-object-interface",\n        "nl_id_free"',
+        ):
+            self.assertIn(expected, vllm_proc.stdout, f"missing {expected!r} in:\n{vllm_proc.stdout}")
+
     def test_substep_1_3_audit_regressions(self) -> None:
         from simulator.interaction.nl_grounding import find_sim_id_leaks
 

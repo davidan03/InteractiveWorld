@@ -21,10 +21,28 @@ ASSETS_ENV="/mmfs1/gscratch/krishna/dan29/interactiveworld-assets/env.sh"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
 
-export ASSISTANT_PROVIDER="${ASSISTANT_PROVIDER:-openai}"
-export ASSISTANT_MODEL="${ASSISTANT_MODEL:?ASSISTANT_MODEL required}"
-export HUMAN_PROVIDER="${HUMAN_PROVIDER:-openai}"
-export HUMAN_MODEL="${HUMAN_MODEL:?HUMAN_MODEL required}"
+export LOCAL_VLLM_MODEL_PATH="${LOCAL_VLLM_MODEL_PATH:-}"
+export LOCAL_VLLM_SERVED_NAME="${LOCAL_VLLM_SERVED_NAME:-qwen35-9b}"
+export VLLM_MEM_UTIL="${VLLM_MEM_UTIL:-0.60}"
+export VLLM_ENV_DIR="${VLLM_ENV_DIR:-/mmfs1/gscratch/krishna/dan29/conda/envs/vllm}"
+export VLLM_PYTHON="${VLLM_PYTHON:-${VLLM_ENV_DIR}/bin/python}"
+if [[ -n "${LOCAL_VLLM_MODEL_PATH}" ]]; then
+  export ASSISTANT_PROVIDER="${ASSISTANT_PROVIDER:-openai-compatible}"
+  export ASSISTANT_MODEL="${ASSISTANT_MODEL:-${LOCAL_VLLM_SERVED_NAME}}"
+  export HUMAN_PROVIDER="${HUMAN_PROVIDER:-openai-compatible}"
+  export HUMAN_MODEL="${HUMAN_MODEL:-${LOCAL_VLLM_SERVED_NAME}}"
+  export ASSISTANT_TOKENS="${ASSISTANT_TOKENS:-1024}"
+  export LOCAL_VLLM_DUMMY_KEY="local-vllm-no-cost"
+  export TRANSFORMERS_OFFLINE=1
+  export VLLM_USE_FLASHINFER_SAMPLER=0
+  export INTERACTIVEWORLD_AUDIO_DEVICE="${INTERACTIVEWORLD_AUDIO_DEVICE:-cpu}"
+else
+  export ASSISTANT_PROVIDER="${ASSISTANT_PROVIDER:-openai}"
+  export ASSISTANT_MODEL="${ASSISTANT_MODEL:?ASSISTANT_MODEL required}"
+  export HUMAN_PROVIDER="${HUMAN_PROVIDER:-openai}"
+  export HUMAN_MODEL="${HUMAN_MODEL:?HUMAN_MODEL required}"
+  export ASSISTANT_TOKENS="${ASSISTANT_TOKENS:-0}"
+fi
 export SUPERVISOR_VIEW="${SUPERVISOR_VIEW:-tpv}"
 export ASSISTANT_OBJECT_INTERFACE="${ASSISTANT_OBJECT_INTERFACE:-nl_id_free}"
 export ASSISTANT_POLL_INTERVAL_S="${ASSISTANT_POLL_INTERVAL_S:-}"
@@ -57,7 +75,7 @@ for arg in "$@"; do
   fi
 done
 
-if [[ "${DRY_RUN}" != "1" && -z "${OPENAI_API_KEY:-}" ]]; then
+if [[ "${DRY_RUN}" != "1" && ( "${ASSISTANT_PROVIDER}" == "openai" || "${HUMAN_PROVIDER}" == "openai" ) && -z "${OPENAI_API_KEY:-}" ]]; then
   echo "ERROR: OPENAI_API_KEY is unset after sourcing ~/.bashrc" >&2
   exit 1
 fi
@@ -68,23 +86,37 @@ LOCAL_OUT="${LOCAL_BASE}/out"
 LOCAL_CACHE="${LOCAL_BASE}/cache"
 LOCAL_BUDGET="${LOCAL_BASE}/job_budget_${JID}.json"
 MATRIX_JSON="${LOCAL_BASE}/arm_matrix.json"
+if [[ "${DRY_RUN}" == "1" ]]; then
+  VLLM_PORT=18200
+else
+  VLLM_PORT=$(( 18200 + (${SLURM_JOB_ID:-$$} % 1000) ))
+fi
+VLLM_URL="http://127.0.0.1:${VLLM_PORT}/v1"
 
 mkdir -p "${LOCAL_OUT}"
 
+on_exit() {
+  local rc=$?
+  rm -rf "${LOCAL_BASE}" || true
+  exit "${rc}"
+}
+trap 'on_exit' EXIT
+
 /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 - \
   "${MATRIX_JSON}" "${LOCAL_OUT}" "${TASK_IDS}" "${STAMP}" \
-  "${ASSISTANT_PROVIDER}" "${ASSISTANT_MODEL}" \
+  "${ASSISTANT_PROVIDER}" "${ASSISTANT_MODEL}" "${ASSISTANT_TOKENS}" \
   "${HUMAN_PROVIDER}" "${HUMAN_MODEL}" \
   "${SUPERVISOR_VIEW}" "${ASSISTANT_OBJECT_INTERFACE}" "${ASSISTANT_POLL_INTERVAL_S}" "${PERSONA}" "${HUMAN_POLICY_MODE}" \
-  "${VIDEO_MODE}" "${SEED}" -- "${PASS_ARGS[@]}" <<'PY'
+  "${VIDEO_MODE}" "${SEED}" "${LOCAL_VLLM_MODEL_PATH}" "${VLLM_URL}" -- "${PASS_ARGS[@]}" <<'PY'
 import json, math, sys
 argv = sys.argv[1:]
 sep = argv.index("--")
 fixed, extra = argv[:sep], argv[sep + 1:]
 (
     matrix_json, out_root, task_ids_s, stamp,
-    a_prov, a_mod, h_prov, h_mod,
-    sup_view, a_obj_iface, a_poll_s, persona, h_pol, video_mode, seed
+    a_prov, a_mod, a_toks, h_prov, h_mod,
+    sup_view, a_obj_iface, a_poll_s, persona, h_pol, video_mode, seed,
+    local_vllm_model, vllm_url
 ) = fixed
 
 persona_args = ["--human-persona", persona] if persona and persona.lower() not in ("none", "off") else []
@@ -102,14 +134,23 @@ if a_poll_s != "":
     if val > 0.0:
         poll_args = ["--assistant-poll-interval-s", str(val)]
 
+a_url_args = []
+if a_prov == "openai-compatible" and local_vllm_model:
+    a_url_args = ["--assistant-base-url", vllm_url, "--assistant-api-key-env", "LOCAL_VLLM_DUMMY_KEY"]
+h_url_args = []
+if h_prov == "openai-compatible" and local_vllm_model:
+    h_url_args = ["--human-base-url", vllm_url, "--human-api-key-env", "LOCAL_VLLM_DUMMY_KEY"]
+
 common = [
     "--assistant", "model",
     "--assistant-provider", a_prov,
     "--assistant-model", a_mod,
-    "--assistant-tokens", "0",
+    *a_url_args,
+    "--assistant-tokens", str(a_toks),
     "--human-policy", "model",
     "--human-provider", h_prov,
     "--human-model", h_mod,
+    *h_url_args,
     "--human-tokens", "2048",
     "--human-frame-cap", "8",
     "--active-gpu", "0",
@@ -191,6 +232,17 @@ export INTERACTIVEWORLD_AUDIO_DEVICE="${INTERACTIVEWORLD_AUDIO_DEVICE:-auto}"
 
 SYNCED=0
 CHILD_PID=""
+VLLM_PID=""
+VLLM_LOG="${LOCAL_OUT}/vllm_server_${JID}.log"
+
+stop_vllm() {
+  if [[ -n "${VLLM_PID}" ]] && kill -0 "${VLLM_PID}" 2>/dev/null; then
+    echo "Stopping local vLLM server (pid=${VLLM_PID})..."
+    kill "${VLLM_PID}" 2>/dev/null || true
+    wait "${VLLM_PID}" 2>/dev/null || true
+  fi
+  VLLM_PID=""
+}
 
 mux_av() {
   local arm_dir="${LOCAL_OUT}/01_mode2_embodied"
@@ -230,6 +282,7 @@ on_signal() {
     kill -TERM "${CHILD_PID}" 2>/dev/null || true
     wait "${CHILD_PID}" 2>/dev/null || true
   fi
+  stop_vllm || true
   sync_back || true
   rm -rf "${LOCAL_BASE}" || true
   exit 143
@@ -239,8 +292,57 @@ trap 'on_signal' TERM INT
 
 source "${ASSETS_ENV}"
 cd "${REPO_ROOT}"
-echo "git_commit=${GIT_SHA} role_mode=embodied_assistant view=${SUPERVISOR_VIEW} assistant=${ASSISTANT_PROVIDER}/${ASSISTANT_MODEL} human=${HUMAN_PROVIDER}/${HUMAN_MODEL} persona=${PERSONA} tasks=${TASK_IDS} seed=${SEED}" \
+echo "git_commit=${GIT_SHA} role_mode=embodied_assistant view=${SUPERVISOR_VIEW} assistant_object_interface=${ASSISTANT_OBJECT_INTERFACE} assistant_poll_interval_s=${ASSISTANT_POLL_INTERVAL_S:-0} assistant=${ASSISTANT_PROVIDER}/${ASSISTANT_MODEL} human=${HUMAN_PROVIDER}/${HUMAN_MODEL} local_vllm_model=${LOCAL_VLLM_MODEL_PATH:-none} persona=${PERSONA} tasks=${TASK_IDS} seed=${SEED}" \
   > "${LOCAL_OUT}/run_metadata_${JID}.txt"
+
+if [[ -n "${LOCAL_VLLM_MODEL_PATH}" ]]; then
+  mkdir -p "${LOCAL_CACHE}/vllm" "${LOCAL_CACHE}/triton" "${LOCAL_CACHE}/inductor"
+  export VLLM_CACHE_ROOT="${LOCAL_CACHE}/vllm"
+  export TRITON_CACHE_DIR="${LOCAL_CACHE}/triton"
+  export TORCHINDUCTOR_CACHE_DIR="${LOCAL_CACHE}/inductor"
+  IFS=',' read -r -a ALLOC_GPUS <<< "${CUDA_VISIBLE_DEVICES:-0}"
+  VLLM_GPU="${VLLM_GPU:-${ALLOC_GPUS[0]}}"
+  echo "=== Starting local vLLM server on GPU=${VLLM_GPU}, port=${VLLM_PORT}, model=${LOCAL_VLLM_MODEL_PATH} ==="
+  CUDA_VISIBLE_DEVICES="${VLLM_GPU}" \
+    LD_LIBRARY_PATH="${VLLM_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+    "${VLLM_PYTHON}" -u -m vllm.entrypoints.openai.api_server \
+    --model "${LOCAL_VLLM_MODEL_PATH}" \
+    --served-model-name "${LOCAL_VLLM_SERVED_NAME}" \
+    --host 127.0.0.1 \
+    --port "${VLLM_PORT}" \
+    --dtype bfloat16 \
+    --max-model-len 16384 \
+    --gpu-memory-utilization "${VLLM_MEM_UTIL}" \
+    --enforce-eager \
+    --limit-mm-per-prompt '{"image": 16}' \
+    --default-chat-template-kwargs '{"enable_thinking": false}' \
+    --trust-remote-code \
+    > "${VLLM_LOG}" 2>&1 &
+  VLLM_PID=$!
+
+  READY=0
+  for i in $(seq 1 300); do
+    if ! kill -0 "${VLLM_PID}" 2>/dev/null; then
+      echo "ERROR: vLLM server exited prematurely. Tail of ${VLLM_LOG}:" >&2
+      tail -n 60 "${VLLM_LOG}" >&2 || true
+      sync_back || true
+      exit 1
+    fi
+    if curl -sSf "http://127.0.0.1:${VLLM_PORT}/v1/models" >/dev/null 2>&1; then
+      READY=1
+      echo "vLLM server ready after $((i*2))s"
+      break
+    fi
+    sleep 2
+  done
+  if [[ "${READY}" != "1" ]]; then
+    echo "ERROR: vLLM server timed out after 600s. Tail of ${VLLM_LOG}:" >&2
+    tail -n 60 "${VLLM_LOG}" >&2 || true
+    stop_vllm || true
+    sync_back || true
+    exit 1
+  fi
+fi
 
 RC=0
 env -u CUDA_VISIBLE_DEVICES /mmfs1/gscratch/krishna/dan29/bin/isaac-python-5.1 \
@@ -250,6 +352,7 @@ CHILD_PID=$!
 wait "${CHILD_PID}" || RC=$?
 CHILD_PID=""
 
+stop_vllm || true
 sync_back || RC=1
 rm -rf "${LOCAL_BASE}" || true
 exit "${RC}"
