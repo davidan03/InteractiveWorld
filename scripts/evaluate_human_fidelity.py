@@ -82,6 +82,76 @@ def _spearman(xs: list[float], ys: list[float]) -> float | None:
     return _pearson(_rank(xs), _rank(ys))
 
 
+def _kendall_tau(xs: list[float], ys: list[float]) -> float | None:
+    n = len(xs)
+    if n < 2 or n != len(ys):
+        return None
+    concordant = 0
+    discordant = 0
+    tx = 0
+    ty = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            dx = xs[i] - xs[j]
+            dy = ys[i] - ys[j]
+            if dx == 0 and dy == 0:
+                tx += 1
+                ty += 1
+            elif dx == 0:
+                tx += 1
+            elif dy == 0:
+                ty += 1
+            elif (dx > 0 and dy > 0) or (dx < 0 and dy < 0):
+                concordant += 1
+            else:
+                discordant += 1
+    denom = math.sqrt((concordant + discordant + tx) * (concordant + discordant + ty))
+    if denom <= 0:
+        return None
+    return (concordant - discordant) / denom
+
+
+def _gauge_pair_accuracy(
+    xs: list[float], ys: list[float], threshold: float = 0.15
+) -> dict[str, Any]:
+    close_ok = close_n = wide_ok = wide_n = 0
+    n = min(len(xs), len(ys))
+    for i in range(n):
+        for j in range(i + 1, n):
+            dy = ys[i] - ys[j]
+            if abs(dy) < 1e-9:
+                continue
+            dx = xs[i] - xs[j]
+            agree = (dx > 0 and dy > 0) or (dx < 0 and dy < 0)
+            if abs(dy) <= threshold:
+                close_n += 1
+                if agree:
+                    close_ok += 1
+            else:
+                wide_n += 1
+                if agree:
+                    wide_ok += 1
+    return {
+        "threshold": threshold,
+        "close_acc": round(close_ok / close_n, 4) if close_n else None,
+        "close_n": close_n,
+        "wide_acc": round(wide_ok / wide_n, 4) if wide_n else None,
+        "wide_n": wide_n,
+    }
+
+
+def _percentile(vals: list[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    pos = (len(s) - 1) * max(0.0, min(1.0, q))
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return float(s[lo])
+    return float(s[lo] + (s[hi] - s[lo]) * (pos - lo))
+
+
 def _delta_mcr(ev: dict[str, Any]) -> float:
     tg = ev.get("task_goal") or {}
     shared = tg.get("shared_score")
@@ -197,6 +267,27 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
             if isinstance(rel, dict) and "pass" in rel
             else (world_ok and bool(ev.get("eval_valid")))
         )
+        barge_list = [
+            b for b in (counters.get("latency_barge_ins") or []) if isinstance(b, dict)
+        ]
+        barge_count = int(
+            lat.get("barge_in_count")
+            or counters.get("barge_in_count")
+            or len(barge_list)
+        )
+        barge_thinking = sum(1 for b in barge_list if str(b.get("phase") or "") == "thinking")
+        barge_speaking = sum(1 for b in barge_list if str(b.get("phase") or "") == "speaking")
+        barge_under_2s = sum(
+            1 for b in barge_list if float(b.get("onset_latency_s", 99.0) or 99.0) < 2.0
+        )
+        talk_over_count = int(lat.get("talk_over_count") or 0)
+        total_talk_over_s = float(lat.get("total_talk_over_s") or 0.0)
+        mean_hum_react = (
+            float(lat["mean_human_reaction_s"])
+            if isinstance(lat.get("mean_human_reaction_s"), (int, float))
+            else None
+        )
+
         rows.append(
             {
                 "path": p,
@@ -220,7 +311,15 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
                 "n_key_leak": n_key_leak,
                 "n_refusal": n_refusal,
                 "mean_words": statistics.mean(spoken_words) if spoken_words else 0.0,
-                "barge_ins": int(lat.get("barge_in_count") or counters.get("barge_in_count") or 0),
+                "spoken_words": spoken_words,
+                "barge_ins": barge_count,
+                "barge_in_events": len(barge_list),
+                "barge_in_thinking": barge_thinking,
+                "barge_in_speaking": barge_speaking,
+                "barge_in_under_2s": barge_under_2s,
+                "talk_over_count": talk_over_count,
+                "total_talk_over_s": total_talk_over_s,
+                "mean_human_reaction_s": mean_hum_react,
                 "streaming_early_reactions": int(
                     lat.get("streaming_early_reactions")
                     or counters.get("streaming_early_reactions")
@@ -244,16 +343,44 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
     tot_stub = sum(r["n_stub_cot"] for r in ok_rows)
     tot_act = sum(r["n_act"] for r in ok_rows)
     tot_act_ok = sum(r["n_act_ok"] for r in ok_rows)
+    tot_act_fail = sum(r["n_act_fail"] for r in ok_rows)
     tot_rep = sum(r["n_repeat_fail_cmd"] for r in ok_rows)
     tot_spk = sum(r["n_spoken"] for r in ok_rows)
     tot_leak = sum(r["n_key_leak"] for r in ok_rows)
     tot_ref = sum(r["n_refusal"] for r in ok_rows)
+    all_words = [float(w) for r in ok_rows for w in (r.get("spoken_words") or ())]
+    tot_barge_ev = sum(r["barge_in_events"] for r in ok_rows)
+    tot_barge_th = sum(r["barge_in_thinking"] for r in ok_rows)
+    tot_barge_sp = sum(r["barge_in_speaking"] for r in ok_rows)
+    tot_barge_u2 = sum(r["barge_in_under_2s"] for r in ok_rows)
+    tot_talk_over = sum(r["talk_over_count"] for r in ok_rows)
+    tot_talk_over_s = sum(r["total_talk_over_s"] for r in ok_rows)
+    hum_reacts = [r["mean_human_reaction_s"] for r in ok_rows if r["mean_human_reaction_s"] is not None]
     lats = [r["mean_human_lat_s"] for r in ok_rows if r["mean_human_lat_s"] is not None]
 
     by_task: dict[str, list[float]] = collections.defaultdict(list)
+    by_pers_rows: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for r in ok_rows:
         by_task[r["task_id"]].append(r["delta_mcr"])
+        by_pers_rows[r["persona"]].append(r)
     task_means = {k: statistics.mean(v) for k, v in sorted(by_task.items())}
+    by_persona: dict[str, dict[str, Any]] = {}
+    for pers in sorted(by_pers_rows):
+        pr = by_pers_rows[pers]
+        pn = len(pr)
+        pt = sum(x["n_model_turns"] for x in pr)
+        pa = sum(x["n_act"] for x in pr)
+        ps = sum(x["n_spoken"] for x in pr)
+        pw = [float(w) for x in pr for w in (x.get("spoken_words") or ())]
+        by_persona[pers] = {
+            "n": pn,
+            "mean_dmcr": round(statistics.mean(x["delta_mcr"] for x in pr), 4),
+            "human_speech_turn_rate": round(ps / pt, 4) if pt else 0.0,
+            "mean_words_per_utt": round(statistics.mean(pw), 2) if pw else 0.0,
+            "action_fail_rate": round(sum(x["n_act_fail"] for x in pr) / pa, 4) if pa else 0.0,
+            "barge_in_rate_per_ep": round(statistics.mean(x["barge_ins"] for x in pr), 3),
+            "talk_over_rate_per_ep": round(statistics.mean(x["talk_over_count"] for x in pr), 3),
+        }
 
     return {
         "label": label,
@@ -267,17 +394,31 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
         "xml_valid_rate": tot_xml / tot_turns if tot_turns else 0.0,
         "stub_cot_rate": tot_stub / tot_turns if tot_turns else 0.0,
         "act_ok_rate": tot_act_ok / tot_act if tot_act else 0.0,
+        "action_fail_rate": tot_act_fail / tot_act if tot_act else 0.0,
         "repeat_fail_rate": tot_rep / tot_act if tot_act else 0.0,
+        "repeat_cmd_rate": tot_rep / tot_act if tot_act else 0.0,
         "key_leak_rate": tot_leak / tot_spk if tot_spk else 0.0,
         "refusals": tot_ref,
         "turns_per_ep": tot_turns / n,
         "acts_per_ep": tot_act / n,
         "spoken_per_ep": tot_spk / n,
+        "human_speech_turn_rate": tot_spk / tot_turns if tot_turns else 0.0,
         "mean_words": statistics.mean([r["mean_words"] for r in ok_rows]),
+        "mean_words_per_utt": statistics.mean(all_words) if all_words else 0.0,
+        "p50_words_per_utt": _percentile(all_words, 0.5),
+        "p90_words_per_utt": _percentile(all_words, 0.9),
         "barge_ins_per_ep": statistics.mean([r["barge_ins"] for r in ok_rows]),
+        "barge_in_rate_per_ep": statistics.mean([r["barge_ins"] for r in ok_rows]),
+        "barge_in_thinking_frac": tot_barge_th / tot_barge_ev if tot_barge_ev else None,
+        "barge_in_speaking_frac": tot_barge_sp / tot_barge_ev if tot_barge_ev else None,
+        "barge_in_under_2s_rate": tot_barge_u2 / tot_barge_ev if tot_barge_ev else None,
+        "talk_over_rate_per_ep": tot_talk_over / n,
+        "mean_talk_over_s": tot_talk_over_s / tot_talk_over if tot_talk_over else 0.0,
+        "mean_human_reaction_s": statistics.mean(hum_reacts) if hum_reacts else None,
         "stream_react_per_ep": statistics.mean([r["streaming_early_reactions"] for r in ok_rows]),
         "mean_stale_s": statistics.mean([r["mean_stale_s"] for r in ok_rows]),
         "mean_human_lat_s": statistics.mean(lats) if lats else None,
+        "by_persona": by_persona,
         "task_means": task_means,
         "rows": ok_rows,
     }
@@ -323,8 +464,22 @@ def main() -> None:
                 ys = [ref["task_means"][t] for t in common]
                 mae = statistics.mean(abs(x - y) for x, y in zip(xs, ys))
                 rho = _spearman(xs, ys)
+                tau = _kendall_tau(xs, ys)
+                gauge = _gauge_pair_accuracy(xs, ys)
                 rho_s = f"{rho:.2f}" if rho is not None else "n/a"
-                vs_ref = f"{mae*100:.1f}pp / {rho_s} (k={len(common)})"
+                tau_s = f"{tau:.2f}" if tau is not None else "n/a"
+                close_s = f"{gauge['close_acc']*100:.0f}%(n={gauge['close_n']})" if gauge["close_acc"] is not None else "n/a"
+                wide_s = f"{gauge['wide_acc']*100:.0f}%(n={gauge['wide_n']})" if gauge["wide_acc"] is not None else "n/a"
+                vs_ref = f"{mae*100:.1f}pp / ρ={rho_s} / τ={tau_s} / close={close_s} / wide={wide_s} (k={len(common)})"
+                r["vs_reference"] = {
+                    "reference": ref["label"],
+                    "k": len(common),
+                    "mae": round(mae, 4),
+                    "pearson_r": _pearson(xs, ys),
+                    "spearman_rho": rho,
+                    "kendall_tau": tau,
+                    "gauge": gauge,
+                }
         hl = f"{r['mean_human_lat_s']:.2f}" if r["mean_human_lat_s"] is not None else "—"
         print(
             f"| {r['label']} | {r['n']} | {r['valid_n']}/{r['n']} | {r['world_ok_n']}/{r['n']} | {r['pass_n']}/{r['n']} "
