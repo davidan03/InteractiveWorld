@@ -4600,6 +4600,143 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             f"unexpected immediate duplicate human speech right after deferred speech: {post_events}",
         )
 
+    def test_iocapture_records_popped_ready_silence_and_barge_in(self) -> None:
+        import base64
+        import io
+        import json
+        import tempfile
+        from PIL import Image
+        from simulator.interaction.episode_loop import run_episode
+        from simulator.interaction.io_capture import IOCapture
+
+        def _mk_png(rgb: tuple[int, int, int]) -> str:
+            b = io.BytesIO()
+            Image.new("RGB", (32, 32), rgb).save(b, format="PNG")
+            return base64.b64encode(b.getvalue()).decode("ascii")
+
+        p0 = _mk_png((10, 20, 30))
+        p1 = _mk_png((40, 50, 60))
+
+        class _CapBackend(_MockBackend):
+            def __init__(self, responses: list[str], cap: IOCapture) -> None:
+                super().__init__(responses)
+                self.io_capture = cap
+
+            def generate(self, messages: list[dict]) -> str:
+                imgs = [
+                    ("b64", f)
+                    for m in messages
+                    for f in (m.get("images") or ())
+                ]
+                saved = self.io_capture.save_images(imgs)
+                self.io_capture.record_request("mock", {"messages": []}, saved)
+                out = super().generate(messages)
+                self.io_capture.record_response(out, latency_s=0.1)
+                return out
+
+        class _SingleFrameEnv(_MockEnv):
+            def __init__(self) -> None:
+                super().__init__(frames_per_step=6)  # 0.5s per step
+
+            def step(self, cmd: str) -> dict:
+                del cmd
+                return {"frames": [p1], "held": [], "score": {"success": False}}
+
+        # 1. Delayed $silent$ turn resolved via popped_ready_silence fast-path.
+        with tempfile.TemporaryDirectory() as tmp:
+            cap_sil = IOCapture(tmp, tag="popped_silence_test")
+
+            class _WalkProto(_MockProto):
+                def _assistant_messages(
+                    self, view: dict, *, first: bool, frames: list, heard: str
+                ) -> list[dict]:
+                    del view, first
+                    return [{"role": "user", "content": f"heard={heard}", "images": list(frames)}]
+
+                def _human_command(self, obs, say, frames):
+                    del obs, say, frames
+                    return "[Forward]"
+
+            run_episode(
+                _SingleFrameEnv(),
+                _WalkProto(max_ticks=4),
+                _CapBackend(["$silent$", "$done$"], cap_sil),
+                _DummyLogger(),
+                _make_args(
+                    latency_mode="fixed",
+                    fixed_latency_s=0.4,
+                    tts_mode="estimated",
+                    assistant_poll_interval_s=0.1,
+                ),
+                {"frames": [p0], "held": [], "score": {"success": False}},
+            )
+            self.assertEqual(cap_sil.errors, [])
+            t0 = next(t for t in cap_sil.turns if t.get("turn") == 0)
+            self.assertEqual(t0.get("parsed_mode"), "silence")
+            self.assertEqual(t0.get("parsed_say"), "")
+            self.assertIs(t0.get("parsed_done"), False)
+            self.assertIsInstance(t0.get("latency"), dict)
+            self.assertEqual(t0["latency"].get("dispatched_at_tick"), 0)
+            json.dumps(cap_sil.turns)
+
+        # 2. Human barge-in annotates dispatched turn with JSON-safe abort fields.
+        with tempfile.TemporaryDirectory() as tmp:
+            cap_bg = IOCapture(tmp, tag="barge_in_test")
+
+            class _BargeProto(_MockProto):
+                def __init__(self) -> None:
+                    super().__init__(max_ticks=6)
+                    self._calls = 0
+
+                def _assistant_messages(
+                    self, view: dict, *, first: bool, frames: list, heard: str
+                ) -> list[dict]:
+                    del view, first
+                    return [{"role": "user", "content": f"heard={heard}", "images": list(frames)}]
+
+                def _human_command(self, obs, say, frames):
+                    del obs, say, frames
+                    self._calls += 1
+                    if self._calls == 1:
+                        self._last_human_say = ""
+                        return "[Forward]"
+                    if self._calls == 2:
+                        self._last_human_say = "Hold on, wait!"
+                        return "[Forward]"
+                    self._last_human_say = ""
+                    return None
+
+            proto_bg = _BargeProto()
+            run_episode(
+                _SingleFrameEnv(),
+                proto_bg,
+                _CapBackend(
+                    [
+                        "$interrupt$Walk slowly toward the silver shelf across the room.",
+                        "$done$",
+                    ],
+                    cap_bg,
+                ),
+                _DummyLogger(),
+                _make_args(
+                    latency_mode="fixed",
+                    fixed_latency_s=0.8,
+                    tts_mode="estimated",
+                    tts_words_per_second=1.5,
+                    tts_base_overhead_s=0.0,
+                    barge_in=True,
+                ),
+                {"frames": [p0], "held": [], "score": {"success": False}},
+            )
+            self.assertEqual(cap_bg.errors, [])
+            self.assertGreaterEqual(proto_bg._n.get("barge_in_count", 0), 1)
+            t0_bg = next(t for t in cap_bg.turns if t.get("turn") == 0)
+            self.assertEqual(t0_bg.get("abort_reason"), "human_barge_in")
+            self.assertIsInstance(t0_bg.get("aborted_at_tick"), int)
+            self.assertIn(t0_bg.get("barge_in_phase"), ("thinking", "speaking"))
+            self.assertIsInstance(t0_bg.get("barge_in_played_fraction"), float)
+            json.dumps(cap_bg.turns)
+
 
 if __name__ == "__main__":
     unittest.main()

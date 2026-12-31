@@ -670,10 +670,12 @@ def _load_dialogue_and_eval_for_record(
                         ]
                 except (OSError, json.JSONDecodeError):
                     dialogue_events = None
-            if not (
-                isinstance(record.get("counters"), Mapping)
+            needs_eval_file = not (
+                isinstance(record.get("human_action_trace"), list)
+                and isinstance(record.get("counters"), Mapping)
                 and record["counters"].get("latency_deliveries") is not None
-            ):
+            )
+            if needs_eval_file:
                 for suffix in (f"{tag}_taskpack_eval.json", f"{tag}_eval.json"):
                     ev_path = (artifact_dir / suffix).resolve()
                     try:
@@ -684,7 +686,19 @@ def _load_dialogue_and_eval_for_record(
                         try:
                             loaded = json.loads(ev_path.read_text(encoding="utf-8"))
                             if isinstance(loaded, Mapping):
-                                eval_payload = loaded
+                                merged = dict(record)
+                                merged.update(loaded)
+                                rec_c = record.get("counters")
+                                load_c = loaded.get("counters")
+                                if isinstance(rec_c, Mapping) and isinstance(
+                                    load_c, Mapping
+                                ):
+                                    merged["counters"] = {**rec_c, **load_c}
+                                elif isinstance(load_c, Mapping):
+                                    merged["counters"] = dict(load_c)
+                                elif isinstance(rec_c, Mapping):
+                                    merged["counters"] = dict(rec_c)
+                                eval_payload = merged
                                 break
                         except (OSError, json.JSONDecodeError):
                             pass
@@ -977,7 +991,21 @@ def build_realtime_timeline(
     pre_step = 1.0 / max(1.0, float(prologue_fps))
     prologue_offset_s = len(pre_frames) * pre_step
 
-    episode_end_sim_s = max(cur_sim_s, max_audio_end_sim_s, done_sim_s or 0.0) + 0.5
+    lat_summary = (
+        counters.get("latency")
+        if isinstance(counters.get("latency"), Mapping)
+        else {}
+    )
+    lat_sim_s = lat_summary.get("sim_time_s")
+    reported_end_sim_s = (
+        float(lat_sim_s)
+        if type(lat_sim_s) in (int, float) and math.isfinite(float(lat_sim_s))
+        else 0.0
+    )
+    episode_end_sim_s = (
+        max(cur_sim_s, max_audio_end_sim_s, done_sim_s or 0.0, reported_end_sim_s)
+        + 0.5
+    )
     post_timed: list[tuple[Path, float]] = []
     last_known_sim = 0.0
     if has_source_provenance:

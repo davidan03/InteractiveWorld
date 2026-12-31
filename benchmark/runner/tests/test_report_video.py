@@ -1144,3 +1144,80 @@ class VideoTest(unittest.TestCase):
             upgraded = _deduplicate_frames(r_lo_first + r_hi_later)
             self.assertEqual(len(upgraded), 1)
             self.assertEqual(upgraded[0]["path"].name, "t19_1_hi.png")
+
+    def test_load_eval_merges_human_action_trace_and_floors_end_sim_time(self) -> None:
+        from benchmark.runner.video import (
+            _load_dialogue_and_eval_for_record,
+            build_realtime_timeline,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            art = Path(tmp)
+            tag = "IW_test_WATCH-14014"
+            (art / f"{tag}_dialogue.json").write_text(
+                json.dumps(
+                    {
+                        "events": [
+                            {"seq": 0, "tick": None, "frame": 1, "speaker": "human", "kind": "utterance", "text": "Hi.", "meta": {"channel": "opening"}},
+                            {"seq": 1, "tick": 0, "frame": 1, "speaker": "system", "kind": "marker", "marker": "env_step", "text": "[Wait]"},
+                            {"seq": 2, "tick": 10, "frame": 5, "speaker": "system", "kind": "marker", "marker": "env_step", "text": "[Walk]", "ref": "sim_time_s=10.00"},
+                            {"seq": 3, "tick": 11, "frame": 5, "speaker": "system", "kind": "marker", "marker": "latency_streaming_wait", "ref": "sim_time_s=16.25", "text": "0.00s"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (art / f"{tag}_taskpack_eval.json").write_text(
+                json.dumps(
+                    {
+                        "human_action_trace": [
+                            {"tick": 10, "command": "[Walk] <desk> (1)", "sim_time_s": 16.25, "action_duration_s": 6.25}
+                        ],
+                        "counters": {
+                            "latency": {"sim_time_s": 20.5},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            record = {
+                "tag": tag,
+                "artifact_dir": str(art),
+                "counters": {
+                    "latency_deliveries": [
+                        {
+                            "dispatched_at_tick": 0,
+                            "delivered_at_tick": 1,
+                            "dispatched_at_s": 0.0,
+                            "delivered_at_s": 1.0,
+                            "spoken": False,
+                        }
+                    ],
+                },
+            }
+            dlg, merged_eval = _load_dialogue_and_eval_for_record(record)
+            self.assertIsNotNone(dlg)
+            self.assertIn("human_action_trace", merged_eval)
+            self.assertEqual(merged_eval["human_action_trace"][0]["sim_time_s"], 16.25)
+            # Preserved latency_deliveries from record while merging latency summary from eval file.
+            self.assertEqual(len(merged_eval["counters"]["latency_deliveries"]), 1)
+            self.assertEqual(merged_eval["counters"]["latency"]["sim_time_s"], 20.5)
+
+            frames = [
+                {"path": art / "p0.png", "global_index": 0, "turn": 0, "source": "start_state", "interval": 0, "source_tick": None, "is_prologue": True, "order": 0},
+                {"path": art / "t10_0.png", "global_index": 1, "turn": 10, "source": "tick10:attempt1:[Walk]", "interval": 1, "source_tick": 10, "is_prologue": False, "order": 0},
+                {"path": art / "t10_1.png", "global_index": 2, "turn": 10, "source": "tick10:attempt1:[Walk]", "interval": 1, "source_tick": 10, "is_prologue": False, "order": 1},
+                {"path": art / "t10_2.png", "global_index": 3, "turn": 10, "source": "tick10:attempt1:[Walk]", "interval": 1, "source_tick": 10, "is_prologue": False, "order": 2},
+                {"path": art / "t10_3.png", "global_index": 4, "turn": 10, "source": "tick10:attempt1:[Walk]", "interval": 1, "source_tick": 10, "is_prologue": False, "order": 3},
+            ]
+            tl = build_realtime_timeline(frames, dlg, merged_eval, prologue_fps=4.0, render_fps=12.0)
+            self.assertIsNotNone(tl)
+            assert tl is not None
+            t10_entries = [e for e in tl.frame_entries if e[0].name.startswith("t10_")]
+            self.assertEqual(len(t10_entries), 4)
+            # First frame starts at 0.25s (prologue), last frame starts at 0.25 + 3*(6.25/4) = 4.9375s,
+            # proving the 6.25s non-chunked action was NOT compressed to 4/12s = 0.333s.
+            self.assertAlmostEqual(t10_entries[0][1], 0.25, places=3)
+            self.assertAlmostEqual(t10_entries[3][1], 0.25 + 3 * (16.25 / 4.0), places=3)
+            # total_duration_s floors episode_end_sim_s with counters.latency.sim_time_s (20.5 + 0.5).
+            self.assertAlmostEqual(tl.total_duration_s, 0.25 + 21.0, places=3)

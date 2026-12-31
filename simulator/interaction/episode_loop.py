@@ -2960,6 +2960,20 @@ def run_episode(  # noqa: C901
         barge_rec = sim_clock.interrupt_in_flight(cur_tick, human_say=raw_say)
         if barge_rec is None:
             return False
+        if cap is not None:
+            _bg_disp = barge_rec.get("dispatched_at_tick")
+            _bg_fields = {
+                "aborted_at_tick": int(cur_tick),
+                "abort_reason": str(barge_rec.get("reason") or "human_barge_in"),
+                "barge_in_phase": str(barge_rec.get("phase") or ""),
+                "barge_in_played_fraction": float(
+                    barge_rec.get("played_fraction", 0.0) or 0.0
+                ),
+            }
+            if hasattr(cap, "record_for_turn") and _bg_disp is not None:
+                cap.record_for_turn(int(_bg_disp), **_bg_fields)
+            else:
+                cap.record(**_bg_fields)
         last_barge_in_human_say = str(raw_say or "")
         proto._n["barge_in_count"] = proto._n.get("barge_in_count", 0) + 1
         proto._last_assistant_audio = barge_rec["truncated_audio"]
@@ -3155,6 +3169,21 @@ def run_episode(  # noqa: C901
                     popped_ready_silence = True
                     sil_deliv, sil_rec = popped_silence
                     proto._last_assistant_mode = "silence"
+                    if cap is not None:
+                        _sil_cap_fields = {
+                            "parsed_mode": "silence",
+                            "parsed_say": "",
+                            "parsed_done": False,
+                            **sil_deliv.turn_metadata,
+                            "latency": sil_rec,
+                        }
+                        if hasattr(cap, "record_for_turn"):
+                            cap.record_for_turn(
+                                int(sil_deliv.dispatched_at_tick),
+                                **_sil_cap_fields,
+                            )
+                        else:
+                            cap.record(**_sil_cap_fields)
                     if interaction is not None:
                         sil_state = interaction.assistant_state(obs)
                         interaction.note_assistant_turn(
