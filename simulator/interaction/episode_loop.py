@@ -2053,9 +2053,21 @@ def _interaction_human_command(
     frames: list,
 ) -> tuple[str | None, bool, Any]:
     """Get one free-human action while preserving per-action assistant polling."""
-    turn = interaction.prepare_human_turn(
-        str(assistant.get("say") or ""), proto._pending_cmds
+    _delivered_early_cmds = (
+        list(observation.get("_interaction_streaming_executed_cmds") or ())
+        if str(assistant.get("say") or "").strip()
+        else []
     )
+    if _delivered_early_cmds:
+        turn = interaction.prepare_human_turn(
+            str(assistant.get("say") or ""),
+            proto._pending_cmds,
+            early_reaction_commands=_delivered_early_cmds,
+        )
+    else:
+        turn = interaction.prepare_human_turn(
+            str(assistant.get("say") or ""), proto._pending_cmds
+        )
     if turn.preempt_queue:
         proto._n["queue_interrupted"] += 1
         proto._n["queue_preempted_actions"] = proto._n.get(
@@ -2114,7 +2126,7 @@ def _interaction_human_command(
         )
         proto._transcript.append(
             {
-                "turn": proto._n["ticks"],
+                "turn": proto._n["human_calls"],
                 "assistant_mode": assistant.get("mode", ""),
                 "assistant_say": assistant.get("say", ""),
                 "assistant_raw": proto._last_assistant_raw,
@@ -2309,7 +2321,7 @@ def _scripted_interaction_human_command(
         proto._last_human_scripted = True
         proto._transcript.append(
             {
-                "turn": proto._n["ticks"],
+                "turn": proto._n["human_calls"],
                 "assistant_mode": assistant.get("mode", ""),
                 "assistant_say": assistant.get("say", ""),
                 "assistant_raw": proto._last_assistant_raw,
@@ -3061,8 +3073,6 @@ def run_episode(  # noqa: C901
         if not _requires_unspoken_draft_yield(raw_say):
             return False
         item = sim_clock.in_flight
-        if cur_tick <= item.dispatched_at_tick:
-            return False
         if (
             str(item.a_out.get("mode") or "silence") in {"silence", "done"}
             or not str(item.a_out.get("say") or "").strip()
@@ -3072,6 +3082,7 @@ def run_episode(  # noqa: C901
             return False
         return (
             sim_clock.sim_time_s > item.dispatched_at_s + 1e-6
+            or cur_tick == item.dispatched_at_tick
             or item.actions_elapsed_while_inflight > 0
             or item.completed_non_wait_actions_while_inflight > 0
         )
@@ -3097,6 +3108,7 @@ def run_episode(  # noqa: C901
     pending_delivered_say_after_walk: str = ""
     pending_delivered_early_cmds_after_walk: list[str] = []
     awaiting_reply_after_question: bool = False
+    skip_zero_frame_step_poll: bool = False
     last_barge_in_human_say: str = ""
     consecutive_self_aborts: int = 0
     for tick in range(max_loop_ticks):
@@ -3656,9 +3668,20 @@ def run_episode(  # noqa: C901
         elif (
             sim_clock.enabled
             and sim_clock.config.assistant_poll_interval_s > 0.0
-            and not sim_clock.is_assistant_poll_due()
             and not str(getattr(proto, "_last_human_say", "") or "").strip()
+            and (
+                not sim_clock.is_assistant_poll_due()
+                or (
+                    skip_zero_frame_step_poll
+                    and tick != 0
+                    and not fresh_frames
+                    and assistant_pending_intervals == 0
+                    and not awaiting_reply_after_question
+                    and not getattr(proto, "_pending_human_audios", None)
+                )
+            )
         ):
+            skip_zero_frame_step_poll = False
             assistant_poll_skipped = True
             assistant_in_flight_wait = True
             sim_clock.assistant_poll_skips += 1
@@ -3695,6 +3718,7 @@ def run_episode(  # noqa: C901
             handed = []
             msgs = []
         else:
+            skip_zero_frame_step_poll = False
             assistant_has_fresh = bool(fresh_frames or assistant_pending_intervals > 0)
             a_cap = int(getattr(args, "assistant_frame_cap", 0) or 0)
             if tick != 0 and assistant_pending_intervals > 1 and hasattr(fb, "recent_frames"):
@@ -4592,6 +4616,7 @@ def run_episode(  # noqa: C901
                     proto._transcript[-1].get("human_raw") if proto._transcript else ""
                 ),
             )
+        pending_streaming_early_reaction = False
         if cmd:
             if (
                 sim_clock.enabled
@@ -4607,17 +4632,7 @@ def run_episode(  # noqa: C901
                     else ""
                 )
                 if not expected_watch_cmd or cmd.strip() != expected_watch_cmd.strip():
-                    sim_clock.streaming_early_reactions += 1
-                    if sim_clock.in_flight is not None:
-                        sim_clock.in_flight.early_reaction_commands.append(cmd)
-                    proto._n["streaming_early_reactions"] = (
-                        proto._n.get("streaming_early_reactions", 0) + 1
-                    )
-                    dlog.marker(
-                        "streaming_early_reaction",
-                        text=cmd,
-                        ref=f"prefix={str(a_out.get('partial_prefix') or '')[:60]}",
-                    )
+                    pending_streaming_early_reaction = True
             awaiting_reply_after_question = False
             if not current_turn_human_say and not getattr(
                 proto, "_pending_human_say", ""
@@ -5132,6 +5147,18 @@ def run_episode(  # noqa: C901
             raise exc
         sc = obs.get("score", {}) or {}
         _outs, bad = _step_outcomes_and_failures(obs)
+        if pending_streaming_early_reaction and not bad:
+            sim_clock.streaming_early_reactions += 1
+            if sim_clock.in_flight is not None:
+                sim_clock.in_flight.early_reaction_commands.append(cmd)
+            proto._n["streaming_early_reactions"] = (
+                proto._n.get("streaming_early_reactions", 0) + 1
+            )
+            dlog.marker(
+                "streaming_early_reaction",
+                text=cmd,
+                ref=f"prefix={str(a_out.get('partial_prefix') or '')[:60]}",
+            )
         if is_chunk_step:
             if is_manip_chunk:
                 proto._n["manip_chunks_emitted"] = (
@@ -5317,6 +5344,9 @@ def run_episode(  # noqa: C901
             )
         if step_added_frames:
             fresh_frames = True
+            skip_zero_frame_step_poll = False
+        elif not fresh_frames and assistant_pending_intervals == 0:
+            skip_zero_frame_step_poll = True
         # ⛔ NO HALT-ON-GOAL. Stopping the instant object state happens to satisfy the key would freeze
         # the episode at a guesser's luckiest moment and credit it -- see the DECLARE-DONE note above.
         # The tick is recorded because "when did it first become true" is still worth knowing; it is

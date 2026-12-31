@@ -2176,6 +2176,15 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
             fc = cmd[cmd.index("-filter_complex") + 1]
             self.assertIn("atrim=0:2.500", fc)
             self.assertIn("afade=t=out:st=2.470:d=0.030", fc)
+            self.assertIn("asetpts=N/SR/TB[aout]", fc)
+            cmd_pad = build_ffmpeg_command(
+                p / "in.mp4",
+                [ClipSpec(start_s=1.0, path=wav, duration_s=5.0)],
+                p / "out_pad.mp4",
+                video_duration_s=12.0,
+            )
+            fc_pad = cmd_pad[cmd_pad.index("-filter_complex") + 1]
+            self.assertIn("apad=whole_dur=12.000,asetpts=N/SR/TB[aout]", fc_pad)
 
 
 if __name__ == "__main__":

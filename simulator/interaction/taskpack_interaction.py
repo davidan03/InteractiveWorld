@@ -9691,7 +9691,11 @@ class TaskPackInteractionSession:
         return "", ""
 
     def prepare_human_turn(
-        self, assistant_say: str, pending_commands: Sequence[str]
+        self,
+        assistant_say: str,
+        pending_commands: Sequence[str],
+        *,
+        early_reaction_commands: Sequence[str] = (),
     ) -> HumanTurnContext:
         speech = assistant_say.strip()
         new_instruction = False
@@ -9720,6 +9724,10 @@ class TaskPackInteractionSession:
             else:
                 self.active_instruction = speech
                 self._active_instruction_successful_commands.clear()
+                for _er_cmd in early_reaction_commands:
+                    _er_s = str(_er_cmd or "").strip()
+                    if _er_s:
+                        self._active_instruction_successful_commands.append(_er_s)
             if self.spec.family == "WATCH":
                 self._watch_latest_assistant_speech = speech
             self.waiting_for_assistant = False

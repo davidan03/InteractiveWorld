@@ -4737,6 +4737,189 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             self.assertIsInstance(t0_bg.get("barge_in_played_fraction"), float)
             json.dumps(cap_bg.turns)
 
+    def test_v2_third_audit_fixes_same_tick_yield_early_reaction_and_idle_skip(
+        self,
+    ) -> None:
+        from simulator.interaction.episode_loop import run_episode
+
+        # 1. Substantive human question spoken on the SAME tick as an unspoken thinking draft
+        # yields the stale draft via barge-in instead of waiting 10+ seconds or talking over.
+        heard_by_assistant: list[str] = []
+
+        class _SameTickQProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=4)
+                self._c = 0
+
+            def _assistant_messages(self, view, *, first, frames, heard):
+                del view, first, frames
+                heard_by_assistant.append(heard)
+                return [{"role": "user", "content": f"heard={heard}"}]
+
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                self._c += 1
+                if self._c == 1:
+                    self._last_human_say = "Which sheet should I look at?"
+                    return None
+                self._last_human_say = ""
+                return None
+
+        proto_st = _SameTickQProto()
+        run_episode(
+            _MockEnv(frames_per_step=4),
+            proto_st,
+            _MockBackend(
+                [
+                    "$interrupt$Walk over to the display shelf on the left.",
+                    "$interrupt$Look at the yellow price sheet on the cart.",
+                    "$done$",
+                ]
+            ),
+            _DummyLogger(),
+            _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=3.5,
+                barge_in=True,
+                simultaneous_talk_over=True,
+                human_reaction_time_s=0.5,
+                tts_mode="estimated",
+                tts_words_per_second=3.0,
+                tts_base_overhead_s=0.0,
+                human_tts=True,
+                assistant_poll_interval_s=0.5,
+            ),
+            {"frames": ["f0"], "held": [], "score": {"success": False}},
+        )
+        self.assertGreaterEqual(proto_st._sim_clock.summary().get("barge_in_count", 0), 1)
+        self.assertTrue(
+            any("Which sheet should I look at?" in h for h in heard_by_assistant[1:]),
+            f"assistant never heard same-tick question immediately: {heard_by_assistant}",
+        )
+
+        # 2. Failed/refused action during live streaming must NOT be recorded as streaming_early_reaction
+        class _FailForwardEnv(_MockEnv):
+            def step(self, cmd: str) -> dict:
+                del cmd
+                return {
+                    "frames": [],
+                    "failures": ["forward blocked: only 0.00 m clear ahead"],
+                    "held": [],
+                    "score": {"success": False},
+                }
+
+        proto_ff = _MockProto(max_ticks=5, human_responses=["[Forward]", None, None])
+        run_episode(
+            _FailForwardEnv(),
+            proto_ff,
+            _MockBackend(
+                [
+                    "$interrupt$Walk straight toward the wooden table in the dining room.",
+                    "$done$",
+                ]
+            ),
+            _DummyLogger(),
+            _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=0.1,
+                streaming_speech=True,
+                tts_mode="estimated",
+                tts_words_per_second=1.5,
+                tts_base_overhead_s=0.0,
+                assistant_poll_interval_s=0.5,
+            ),
+            {"frames": ["f0"], "held": [], "score": {"success": False}},
+        )
+        self.assertEqual(proto_ff._n.get("streaming_early_reactions", 0), 0)
+
+        # 3. Zero-frame failed step with no human speech skips wasted assistant poll when sim_clock enabled
+        dispatches_zf: list[tuple[int, int, str]] = []
+
+        class _ZeroFailSkipEnv(_MockEnv):
+            def __init__(self) -> None:
+                super().__init__(frames_per_step=2)
+                self._n = 0
+
+            def step(self, cmd: str) -> dict:
+                del cmd
+                self._n += 1
+                if self._n == 1:
+                    return {
+                        "frames": [],
+                        "failures": ["blocked"],
+                        "held": [],
+                        "score": {"success": False},
+                    }
+                return {"frames": ["f1", "f2"], "held": [], "score": {"success": False}}
+
+        class _SkipSpyProto(_MockProto):
+            def __init__(self) -> None:
+                super().__init__(max_ticks=5)
+                self._cmds = ["[Forward]", "[TurnLeft]", ""]
+
+            def _assistant_messages(self, view, *, first, frames, heard):
+                del view, first
+                dispatches_zf.append((self._n["ticks"], len(frames), heard))
+                return [{"role": "user", "content": "obs"}]
+
+            def _human_command(self, obs, say, frames):
+                del obs, say, frames
+                self._last_human_say = ""
+                return self._cmds.pop(0) if self._cmds else ""
+
+        run_episode(
+            _ZeroFailSkipEnv(),
+            _SkipSpyProto(),
+            _MockBackend(["$silent$", "$silent$", "$done$"]),
+            _DummyLogger(),
+            _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=0.0,
+                assistant_poll_interval_s=0.1,
+                human_reaction_time_mode="fixed",
+                human_reaction_time_s=0.5,
+            ),
+            {"frames": ["f0"], "held": [], "score": {"success": False}},
+        )
+        # Tick immediately after 0-frame failed [Forward] (ticks=2) MUST be skipped;
+        # next dispatch must be after [TurnLeft] produced 2 frames.
+        self.assertEqual(
+            dispatches_zf[:2],
+            [(1, 1, ""), (3, 2, "")],
+            f"unexpected zero-frame skip dispatch sequence: {dispatches_zf}",
+        )
+
+        # 4. prepare_human_turn preserves early_reaction_commands in _active_instruction_successful_commands
+        from simulator.interaction.taskpack_interaction import TaskPackInteractionSession
+        from types import SimpleNamespace
+
+        inst = object.__new__(TaskPackInteractionSession)
+        inst.spec = SimpleNamespace(
+            family="GUIDE",
+            human_receives_frames=True,
+            opening=SimpleNamespace(continuous_watch=False, actions=()),
+            default_commands=(),
+        )
+        inst.active_instruction = ""
+        inst._active_instruction_successful_commands = []
+        inst._watch_assistant_ever_spoken = False
+        inst._watch_latest_assistant_speech = ""
+        inst._watch_interrupted_plan = ""
+        inst.opening_index = 0
+        inst.watch_index = 0
+        inst.counters = {"queue_preemptions": 0}
+        inst.waiting_for_assistant = False
+        inst._watch_pending_intervention = None
+        inst.prepare_human_turn(
+            "Please look closely at the stock cart.",
+            [],
+            early_reaction_commands=["[LookAt] <stock_cart> (1)"],
+        )
+        self.assertEqual(
+            inst._active_instruction_successful_commands,
+            ["[LookAt] <stock_cart> (1)"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
