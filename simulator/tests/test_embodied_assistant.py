@@ -1666,6 +1666,137 @@ class EmbodiedAssistantTest(unittest.TestCase):
         self.assertEqual(user_msgs[2]["images_b64"], ["img_2"])
         self.assertEqual(user_msgs[3]["images_b64"], ["img_3"])
 
+    def test_mode2_chunk1_p0_fixes_iocapture_dlog_envsteps_cancel_and_hires_latest(
+        self,
+    ) -> None:
+        from simulator.interaction.io_capture import IOCapture
+
+        fpv_a = _png_b64((10, 20, 30))
+        fpv_b = _png_b64((40, 50, 60))
+        tpv_a = _png_b64((70, 80, 90))
+
+        # 1. _embodied_assistant_messages applies assistant_latest_frame_max_side only to final frame.
+        seen_max_sides: list[int | None] = []
+        proto_hi = object.__new__(IsaacAgentLoop)
+        proto_hi.frame_max_side = 512
+        proto_hi.assistant_latest_frame_max_side = 1024
+        proto_hi._objlist_block = lambda *a, **k: "Objects: none"
+        proto_hi._interaction_grammar = lambda: "grammar"
+        proto_hi._humanize_task = lambda t: t or "tidy"
+        proto_hi._human_persona = None
+
+        def _fake_fi(fb, max_side=None):
+            seen_max_sides.append(max_side)
+            return fb
+
+        proto_hi._frame_image = _fake_fi
+        proto_hi._embodied_assistant_messages(
+            {"task": "tidy", "objects": [], "held": [], "goal": []},
+            first=True,
+            frames=[fpv_a, fpv_b],
+        )
+        self.assertEqual(seen_max_sides, [None, 1024])
+
+        # 2. Full Mode-2 loop P0 invariants: tick-0 human_inputs kept with full prompt,
+        #    parsed_mode recorded including $done$, dlog sim_time_s + env_step AFTER advance_frames,
+        #    ledger tick{tick}: prefix, env_steps counted once per chunked walk, cancel_walk on exit.
+        class _ChunkEnv(_FakeMode2Env):
+            def __init__(self) -> None:
+                super().__init__(fpv_b64=fpv_a, tpv_b64=tpv_a, walk_chunks=3, frames_per_chunk=1)
+                self._counters = {"motion_frames_last": 12}
+
+        class _SeqBackend:
+            def __init__(self, cap: IOCapture) -> None:
+                self.io_capture = cap
+                self.replies = [
+                    "<reasoning>Walking to table.</reasoning><action>[Walk] <table> (1)</action><speak>Walking now.</speak>",
+                    "<reasoning>Finished task.</reasoning><action></action><speak>$done$</speak>",
+                ]
+
+            def generate(self, msgs):
+                del msgs
+                return self.replies.pop(0) if self.replies else "<reasoning>ok</reasoning><action></action><speak>$done$</speak>"
+
+        class _Mode2P0Proto:
+            def __init__(self) -> None:
+                self.per_interval = 1
+                self.max_frames = 8
+                self.max_ticks = 6
+                self._n: dict = {}
+                self._tk: dict = {"t_gen_s": []}
+                self._transcript: list[dict] = []
+
+            def _obs_frames(self, obs):
+                return list(obs.get("frames") or [])
+
+            def _frame_b64(self, x):
+                return str(x)
+
+            def _tadd(self, k, t0):
+                del k, t0
+                return 0.1
+
+            def _supervisor_prompt(self, obs, assistant_say, **kw):
+                del obs, kw
+                return "SYS_PROMPT_FULL", f"USER_PROMPT_FULL:{assistant_say}"
+
+            def _supervisor_turn(self, obs, assistant_say, frames, **kw):
+                del obs, assistant_say, frames, kw
+                return {"mode": "silence", "say": "", "done": False, "raw": "$silent$"}
+
+            def _embodied_assistant_messages(self, obs, **kw):
+                del obs, kw
+                return [{"role": "user", "content": "obs"}]
+
+            def _parse_embodied_assistant(self, text, obs):
+                del obs
+                if "$done$" in text:
+                    return [], "", True
+                return ["[Walk] <table> (1)"], "Walking now.", False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cap = IOCapture(tmp, tag="m2_p0_test")
+            env = _ChunkEnv()
+            proto = _Mode2P0Proto()
+            dlog = DialogueLog(Path(tmp) / "d.jsonl")
+            args = _make_args(
+                latency_mode="measured",
+                tts_mode="off",
+                action_chunk_s=1.0,
+            )
+            bel.run_episode(
+                env,
+                proto,
+                _SeqBackend(cap),
+                dlog,
+                args,
+                {"frames": [fpv_a], "tpv_frames": [tpv_a], "objects": [], "held": [], "score": {"success": False}},
+                goal_text="Walk to table.",
+            )
+            self.assertEqual(cap.errors, [])
+            # Tick-0 human_inputs preserved with full prompt (NOT dropped before begin_turn!).
+            t0 = next(t for t in cap.turns if t.get("turn") == 0)
+            self.assertEqual(len(t0.get("human_inputs") or []), 1)
+            self.assertEqual(t0["human_inputs"][0]["system_prompt"], "SYS_PROMPT_FULL")
+            self.assertTrue(t0["human_inputs"][0]["user_prompt"].startswith("USER_PROMPT_FULL:"))
+            # parsed_mode recorded on assistant turns including $done$!
+            self.assertEqual(t0.get("parsed_mode"), "speak")
+            done_turns = [t for t in cap.turns if t.get("parsed_done") is True]
+            self.assertEqual(len(done_turns), 1)
+            self.assertEqual(done_turns[0].get("parsed_mode"), "done")
+            # Chunked walk of 3 chunks counts as EXACTLY 1 env_step (NOT double-counted!).
+            self.assertEqual(proto._n.get("env_steps"), 1)
+            # Ledger intervals carry tick{tick}: prefix for video.py provenance!
+            tick_sources = [iv.get("source", "") for iv in cap.meta.get("intervals") or []]
+            self.assertTrue(any(s.startswith("tick0:attempt1:[Walk]") for s in tick_sources), f"sources={tick_sources}")
+            # Dialogue log emits sim_time_s= markers and increments frame BEFORE env_step!
+            dlog.close(stop_reason=proto._stop_reason)
+            d_events = list(dlog.events)
+            self.assertTrue(any("sim_time_s=" in str(e.get("ref") or "") for e in d_events))
+            step_evs = [e for e in d_events if e.get("marker") == "env_step"]
+            self.assertGreaterEqual(len(step_evs), 3)
+            self.assertGreater(step_evs[0]["frame"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

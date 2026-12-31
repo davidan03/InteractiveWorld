@@ -2658,8 +2658,14 @@ class IsaacAgentLoop:
         )
         suppress_transcript = bool(audio_only_boundary and audio_clips)
         used_frames = frames if frames is not None else self._obs_frames(obs)
-        for fb in used_frames:
-            content.append({"type": "image", "image": self._frame_image(fb)})
+        latest_max = max(
+            int(getattr(self, "frame_max_side", 0) or 0),
+            int(getattr(self, "assistant_latest_frame_max_side", 0) or 0),
+        )
+        n_used = len(used_frames)
+        for idx, fb in enumerate(used_frames):
+            ms = latest_max if (idx == n_used - 1 and latest_max > 0) else None
+            content.append({"type": "image", "image": self._frame_image(fb, max_side=ms)})
         for clip in audio_clips:
             content.append({"type": "audio_wav_b64", "data": clip})
         objs = obs.get("objects") or []
