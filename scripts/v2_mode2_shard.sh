@@ -26,6 +26,8 @@ export ASSISTANT_MODEL="${ASSISTANT_MODEL:?ASSISTANT_MODEL required}"
 export HUMAN_PROVIDER="${HUMAN_PROVIDER:-openai}"
 export HUMAN_MODEL="${HUMAN_MODEL:?HUMAN_MODEL required}"
 export SUPERVISOR_VIEW="${SUPERVISOR_VIEW:-tpv}"
+export ASSISTANT_OBJECT_INTERFACE="${ASSISTANT_OBJECT_INTERFACE:-nl_id_free}"
+export ASSISTANT_POLL_INTERVAL_S="${ASSISTANT_POLL_INTERVAL_S:-}"
 export PERSONA="${PERSONA:-safety_stepper}"
 export HUMAN_POLICY_MODE="${HUMAN_POLICY_MODE:-persona_audit}"
 if [[ -n "${TASK_IDS_COLON:-}" ]]; then
@@ -73,20 +75,32 @@ mkdir -p "${LOCAL_OUT}"
   "${MATRIX_JSON}" "${LOCAL_OUT}" "${TASK_IDS}" "${STAMP}" \
   "${ASSISTANT_PROVIDER}" "${ASSISTANT_MODEL}" \
   "${HUMAN_PROVIDER}" "${HUMAN_MODEL}" \
-  "${SUPERVISOR_VIEW}" "${PERSONA}" "${HUMAN_POLICY_MODE}" \
+  "${SUPERVISOR_VIEW}" "${ASSISTANT_OBJECT_INTERFACE}" "${ASSISTANT_POLL_INTERVAL_S}" "${PERSONA}" "${HUMAN_POLICY_MODE}" \
   "${VIDEO_MODE}" "${SEED}" -- "${PASS_ARGS[@]}" <<'PY'
-import json, sys
+import json, math, sys
 argv = sys.argv[1:]
 sep = argv.index("--")
 fixed, extra = argv[:sep], argv[sep + 1:]
 (
     matrix_json, out_root, task_ids_s, stamp,
     a_prov, a_mod, h_prov, h_mod,
-    sup_view, persona, h_pol, video_mode, seed
+    sup_view, a_obj_iface, a_poll_s, persona, h_pol, video_mode, seed
 ) = fixed
 
 persona_args = ["--human-persona", persona] if persona and persona.lower() not in ("none", "off") else []
 policy_args = ["--human-policy-mode", h_pol] if h_pol else []
+poll_args = []
+if a_poll_s != "":
+    try:
+        val = float(a_poll_s)
+    except ValueError:
+        sys.stderr.write(f"ERROR: ASSISTANT_POLL_INTERVAL_S must be a finite number >= 0 (got {a_poll_s!r})\n")
+        sys.exit(2)
+    if not math.isfinite(val) or val < 0.0:
+        sys.stderr.write(f"ERROR: ASSISTANT_POLL_INTERVAL_S must be finite and >= 0 (got {a_poll_s!r})\n")
+        sys.exit(2)
+    if val > 0.0:
+        poll_args = ["--assistant-poll-interval-s", str(val)]
 
 common = [
     "--assistant", "model",
@@ -108,6 +122,8 @@ arms = [{
     "extra_argv": [
         "--role-mode", "embodied_assistant",
         "--supervisor-view", sup_view,
+        "--assistant-object-interface", a_obj_iface,
+        *poll_args,
         "--latency-mode", "measured",
         "--tts-mode", "kokoro",
         "--audio-tokenizer-mode", "whisper",
@@ -191,14 +207,12 @@ sync_back() {
   fi
   SYNCED=1
   mux_av || true
-  echo "=== Syncing ${LOCAL_OUT} -> ${FINAL_OUT_ROOT} (keeping videos/, videos_av/, *_io/index.json & human_turn*.png) ==="
+  echo "=== Syncing ${LOCAL_OUT} -> ${FINAL_OUT_ROOT} (keeping videos/, videos_av/, *_io/ JSON & text logs, human_turn*.png) ==="
   for attempt in $(seq 1 12); do
     if mkdir -p "${FINAL_OUT_ROOT}" \
       && rsync -a \
         --exclude='audio/' \
         --exclude='*_io/turn*_img*.png' \
-        --exclude='*_io/turn*_request*.json' \
-        --exclude='*_io/turn*_response.txt' \
         "${LOCAL_OUT}/" "${FINAL_OUT_ROOT}/" \
       && { [[ ! -f "${LOCAL_BUDGET}" ]] || cp "${LOCAL_BUDGET}" "${FINAL_OUT_ROOT}/job_budget_${JID}.json"; }; then
       echo "=== Sync succeeded on attempt ${attempt} ==="

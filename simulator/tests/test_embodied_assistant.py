@@ -1935,6 +1935,726 @@ class EmbodiedAssistantTest(unittest.TestCase):
                 f"expected assistant speech delivery recorded on sim_clock: {proto._sim_clock.deliveries}",
             )
 
+    def test_nl_id_free_full_episode_zero_leaks_and_note_step_sim_cmds(self) -> None:
+        from simulator.interaction.io_capture import IOCapture
+        from simulator.interaction.nl_grounding import find_sim_id_leaks
+
+        fpv = _png_b64((200, 30, 30))
+        tpv = _png_b64((30, 30, 200))
+        object_desc = {
+            "item_1": "carton of milk, in kitchen",
+            "fridge_dszchb_0": "silver stainless steel fridge, in kitchen",
+            "countertop_tpuwys_3": "white marble countertop, in kitchen",
+        }
+
+        class _NLSimEnv:
+            def __init__(self) -> None:
+                self.action_chunk_s = 1.0
+                self.held: list[str] = []
+                self.steps: list[str] = []
+                self.cancels = 0
+
+            def _obs(self) -> dict:
+                return {
+                    "frames": [fpv],
+                    "frame": fpv,
+                    "tpv_frames": [tpv],
+                    "tpv_frame": tpv,
+                    "frame_segs": ["idle"],
+                    "objects": list(object_desc.keys()),
+                    "object_desc": dict(object_desc),
+                    "objects_are_visible_only": False,
+                    "_visible_object_keys_full": list(object_desc.keys()),
+                    "_visible_object_spatial": {},
+                    "held": list(self.held),
+                    "put_verb": "PutInside",
+                    "task": "put milk in fridge",
+                    "goal": [{"obj": "item_1", "target": "fridge_dszchb_0", "kind": "inside"}],
+                    "score": {"success": False},
+                    "walk_in_progress": False,
+                }
+
+            def step(self, cmd: str) -> dict:
+                self.steps.append(cmd)
+                if cmd == "[Grab] <item_1> (1)":
+                    self.held = ["item_1"]
+                elif cmd == "[PutInside] <item_1> (1) <fridge_dszchb_0> (1)":
+                    self.held = []
+                return self._obs()
+
+            def capture_score_baseline(self) -> dict:
+                return {"success": False}
+
+            def cancel_walk(self) -> None:
+                self.cancels += 1
+
+        noted_steps: list[tuple[str, bool]] = []
+
+        class _FakeInteraction:
+            spec = types.SimpleNamespace(
+                container_keys=("fridge_dszchb_0",),
+                surface_keys=("countertop_tpuwys_3",),
+            )
+            opening = types.SimpleNamespace(continuous_watch=True, actions=())
+            answer_key = ()
+            instruction_text = "Put the milk in the fridge."
+
+            def handoff_text(self) -> str:
+                return "Put the milk in the fridge."
+
+            def note_assistant_turn(self, **kwargs) -> None:
+                return None
+
+            def note_step(self, ctx, cmd, *, succeeded, **kwargs) -> None:
+                noted_steps.append((str(cmd), bool(succeeded)))
+
+        class _CapturingBackend(_FakeAssistantBackend):
+            def __init__(self, replies: list[str], capture: IOCapture) -> None:
+                super().__init__(replies)
+                self.io_capture = capture
+                self.seen_system_and_text: list[str] = []
+
+            def generate(self, messages: list[dict]) -> str:
+                for msg in messages:
+                    c = msg.get("content")
+                    if isinstance(c, str):
+                        self.seen_system_and_text.append(c)
+                    elif isinstance(c, list):
+                        for part in c:
+                            if isinstance(part, dict) and part.get("type") == "text":
+                                self.seen_system_and_text.append(str(part.get("text") or ""))
+                wire_msgs = []
+                system_text = ""
+                for msg in messages:
+                    if msg.get("role") == "system":
+                        system_text = str(msg.get("content") or "")
+                    else:
+                        parts = msg.get("content") or []
+                        txt = "\n".join(
+                            str(p.get("text") or "")
+                            for p in parts
+                            if isinstance(p, dict) and p.get("type") == "text"
+                        )
+                        wire_msgs.append({"role": msg.get("role", "user"), "text": txt})
+                self.io_capture.record_request(
+                    "nl_test",
+                    {"system": system_text, "messages": wire_msgs},
+                    [],
+                    {"test": True},
+                )
+                resp = super().generate(messages)
+                self.io_capture.record_response(resp, 0.01, "")
+                return resp
+
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(["$silent$", "$silent$", "$silent$"]) as sup:
+            cap = IOCapture(tmp, "nl_ep")
+            env = _NLSimEnv()
+            proto = _make_proto(sup.url, max_ticks=6)
+            backend = _CapturingBackend(
+                [
+                    '<reasoning>Pick the milk carton.</reasoning><action>pick("carton of milk")</action><speak>Grabbing the milk.</speak>',
+                    '<reasoning>Trigger bad target to verify sanitized error.</reasoning><action>place("golden apple")</action><speak></speak>',
+                    '<reasoning>Place milk in the fridge.</reasoning><action>place("in the fridge")</action><speak>Putting it in the fridge.</speak>',
+                    "<reasoning>All done.</reasoning><action>done()</action><speak>Finished.</speak>",
+                ],
+                cap,
+            )
+            args = _make_args(latency_mode="off", action_chunk_s=0.0)
+            args.assistant_object_interface = "nl_id_free"
+            args.human_persona = ""
+            dlog = DialogueLog(Path(tmp) / "nl.jsonl")
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    env,
+                    proto,
+                    backend,
+                    dlog,
+                    args,
+                    env._obs(),
+                    interaction=_FakeInteraction(),
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+            cap.close()
+
+            # Zero sim-ID leaks in every system/user prompt in memory (ignoring XML output tags)
+            import re as _re
+
+            def _strip_xml_tags(s: str) -> str:
+                return _re.sub(r"</?(?:reasoning|action|speak)>", "", s, flags=_re.IGNORECASE)
+
+            self.assertGreaterEqual(len(backend.seen_system_and_text), 4)
+            for txt in backend.seen_system_and_text:
+                self.assertEqual(find_sim_id_leaks(_strip_xml_tags(txt)), [], f"leak in prompt: {txt!r}")
+                self.assertNotIn("MOTOR-AVAILABLE OBJECTS", txt)
+                self.assertNotIn("object keys", txt.lower())
+                self.assertNotIn("bracketed commands", txt.lower())
+
+            # Zero sim-ID leaks in every IOCapture turn*_request*.json on disk
+            req_files = sorted(Path(tmp).rglob("turn*_request*.json"))
+            self.assertGreaterEqual(len(req_files), 4)
+            for rf in req_files:
+                payload = json.loads(rf.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    find_sim_id_leaks(_strip_xml_tags(payload.get("system", ""))), [], str(rf)
+                )
+                for m in payload.get("messages") or []:
+                    self.assertEqual(
+                        find_sim_id_leaks(_strip_xml_tags(m.get("text", ""))), [], str(rf)
+                    )
+
+            # interaction.note_step received resolved bracketed sim commands only
+            self.assertEqual(
+                noted_steps,
+                [
+                    ("[Grab] <item_1> (1)", True),
+                    ("[PutInside] <item_1> (1) <fridge_dszchb_0> (1)", True),
+                ],
+            )
+            self.assertEqual(proto._stop_reason, "assistant_done")
+            self.assertGreaterEqual(proto._n.get("nl_grounding_ok", 0), 2)
+            self.assertGreaterEqual(proto._n.get("nl_grounding_not_visible", 0), 1)
+            self.assertTrue(
+                all(t.get("object_interface") == "nl_id_free" for t in proto._assistant_turn_trace)
+            )
+            self.assertTrue(any(t.get("nl_actions") for t in proto._assistant_turn_trace))
+            self.assertEqual(cap.errors, [])
+
+    def test_nl_id_free_mid_walk_poll_stop_and_replan(self) -> None:
+        from simulator.interaction.nl_grounding import find_sim_id_leaks
+
+        fpv = _png_b64((180, 40, 40))
+        tpv = _png_b64((40, 40, 180))
+        object_desc = {
+            "fridge_dszchb_0": "silver fridge, in kitchen",
+            "countertop_tpuwys_3": "white countertop, in kitchen",
+        }
+
+        class _WalkEnv:
+            def __init__(self) -> None:
+                self.action_chunk_s = 1.0
+                self.steps: list[str] = []
+                self.resumes = 0
+                self.cancels = 0
+                self._walking = False
+
+            def _obs(self, walking: bool = False) -> dict:
+                n = 12 if walking else 1
+                return {
+                    "frames": [fpv] * n,
+                    "frame": fpv,
+                    "tpv_frames": [tpv] * n,
+                    "tpv_frame": tpv,
+                    "frame_segs": ["walk" if walking else "idle"] * n,
+                    "objects": list(object_desc.keys()),
+                    "object_desc": dict(object_desc),
+                    "objects_are_visible_only": False,
+                    "_visible_object_keys_full": list(object_desc.keys()),
+                    "_visible_object_spatial": {},
+                    "held": [],
+                    "put_verb": "PutInside",
+                    "task": "check kitchen",
+                    "goal": [],
+                    "score": {"success": False},
+                    "walk_in_progress": walking,
+                }
+
+            def step(self, cmd: str) -> dict:
+                self.steps.append(cmd)
+                self._walking = cmd.startswith("[Walk]")
+                return self._obs(walking=self._walking)
+
+            def resume_walk(self) -> dict:
+                self.resumes += 1
+                return self._obs(walking=self._walking)
+
+            def cancel_walk(self) -> None:
+                self.cancels += 1
+                self._walking = False
+
+        # Sub-case A: mid-walk stop() cancels active walk and skips resume_walk
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(["$silent$"] * 4) as sup:
+            env = _WalkEnv()
+            proto = _make_proto(sup.url, max_ticks=6)
+            prompts_seen: list[str] = []
+
+            class _StopBackend(_FakeAssistantBackend):
+                def generate(self, messages: list[dict]) -> str:
+                    for m in messages:
+                        c = m.get("content")
+                        if isinstance(c, list):
+                            for p in c:
+                                if isinstance(p, dict) and p.get("type") == "text":
+                                    prompts_seen.append(str(p.get("text") or ""))
+                    return super().generate(messages)
+
+            backend = _StopBackend(
+                [
+                    '<reasoning>Walk to fridge.</reasoning><action>go_to("silver fridge")</action><speak></speak>',
+                    "<reasoning>Need to halt now.</reasoning><action>stop()</action><speak>Stopping.</speak>",
+                    "<reasoning>Done.</reasoning><action>done()</action><speak></speak>",
+                ]
+            )
+            args = _make_args(latency_mode="fixed", fixed_latency_s=0.0, action_chunk_s=1.0)
+            args.assistant_object_interface = "nl_id_free"
+            args.assistant_poll_interval_s = 0.5
+            args.human_persona = ""
+            dlog = DialogueLog(Path(tmp) / "stop.jsonl")
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    env, proto, backend, dlog, args, env._obs(), goal_text="Inspect the kitchen."
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+            self.assertEqual(env.steps, ["[Walk] <fridge_dszchb_0> (1)"])
+            self.assertEqual(env.resumes, 0)
+            self.assertGreaterEqual(env.cancels, 1)
+            self.assertEqual(proto._n.get("assistant_self_stop", 0), 1)
+            self.assertEqual(proto._n.get("walk_preempted", 0), 1)
+            self.assertEqual(proto._n.get("nl_stop_requested", 0), 1)
+            import re as _re
+
+            for p_txt in prompts_seen:
+                p_clean = _re.sub(r"</?(?:reasoning|action|speak)>", "", p_txt, flags=_re.IGNORECASE)
+                self.assertEqual(find_sim_id_leaks(p_clean), [], p_txt)
+                self.assertNotIn("interrupted mid-way by the human supervisor", p_txt)
+
+        # Sub-case B: mid-walk replan cancels active walk and immediately executes new target
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(["$silent$"] * 4) as sup:
+            env = _WalkEnv()
+            proto = _make_proto(sup.url, max_ticks=6)
+            backend = _FakeAssistantBackend(
+                [
+                    '<reasoning>Walk to fridge.</reasoning><action>go_to("silver fridge")</action><speak></speak>',
+                    '<reasoning>Replan to countertop.</reasoning><action>go_to("countertop")</action><speak></speak>',
+                    "<reasoning>Done.</reasoning><action>done()</action><speak></speak>",
+                ]
+            )
+            args = _make_args(latency_mode="fixed", fixed_latency_s=0.0, action_chunk_s=1.0)
+            args.assistant_object_interface = "nl_id_free"
+            args.assistant_poll_interval_s = 0.5
+            args.human_persona = ""
+            dlog = DialogueLog(Path(tmp) / "replan.jsonl")
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    env, proto, backend, dlog, args, env._obs(), goal_text="Inspect the kitchen."
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+            self.assertEqual(
+                env.steps,
+                ["[Walk] <fridge_dszchb_0> (1)", "[Walk] <countertop_tpuwys_3> (1)"],
+            )
+            self.assertEqual(env.resumes, 0)
+            self.assertGreaterEqual(env.cancels, 1)
+            self.assertEqual(proto._n.get("walk_preempted", 0), 1)
+
+    def test_mode2_resume_walk_no_motion_sanitized(self) -> None:
+        from simulator.interaction.nl_grounding import find_sim_id_leaks
+
+        fpv = _png_b64((120, 120, 40))
+        tpv = _png_b64((40, 120, 120))
+        object_desc = {"fridge_dszchb_0": "silver fridge, in kitchen"}
+
+        class _NoMotionEnv:
+            def __init__(self) -> None:
+                self.action_chunk_s = 1.0
+                self.cancels = 0
+                self.resumes = 0
+
+            def _obs(self, *, walking: bool = False, no_motion: dict | None = None) -> dict:
+                return {
+                    "frames": [fpv],
+                    "frame": fpv,
+                    "tpv_frames": [tpv],
+                    "tpv_frame": tpv,
+                    "frame_segs": ["walk" if walking else "idle"],
+                    "objects": list(object_desc.keys()),
+                    "object_desc": dict(object_desc),
+                    "objects_are_visible_only": False,
+                    "_visible_object_keys_full": list(object_desc.keys()),
+                    "_visible_object_spatial": {},
+                    "held": [],
+                    "put_verb": "PutInside",
+                    "task": "check fridge",
+                    "goal": [],
+                    "score": {"success": False},
+                    "walk_in_progress": walking,
+                    "walk_no_motion": no_motion,
+                }
+
+            def step(self, cmd: str) -> dict:
+                return self._obs(walking=True, no_motion=None)
+
+            def resume_walk(self) -> dict:
+                self.resumes += 1
+                return self._obs(
+                    walking=True,
+                    no_motion={"keys": ["fridge_dszchb_0"], "distance": 0.0},
+                )
+
+            def cancel_walk(self) -> None:
+                self.cancels += 1
+
+        prompts_seen: list[str] = []
+
+        class _RecBackend(_FakeAssistantBackend):
+            def generate(self, messages: list[dict]) -> str:
+                for m in messages:
+                    c = m.get("content")
+                    if isinstance(c, list):
+                        for p in c:
+                            if isinstance(p, dict) and p.get("type") == "text":
+                                prompts_seen.append(str(p.get("text") or ""))
+                return super().generate(messages)
+
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(["$silent$"] * 4) as sup:
+            env = _NoMotionEnv()
+            proto = _make_proto(sup.url, max_ticks=6)
+            backend = _RecBackend(
+                [
+                    '<reasoning>Go to fridge.</reasoning><action>go_to("silver fridge")</action><speak></speak>',
+                    "<reasoning>Already here, finish.</reasoning><action>done()</action><speak></speak>",
+                ]
+            )
+            args = _make_args(latency_mode="off", action_chunk_s=1.0)
+            args.assistant_object_interface = "nl_id_free"
+            args.human_persona = ""
+            dlog = DialogueLog(Path(tmp) / "nomotion.jsonl")
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    env, proto, backend, dlog, args, env._obs(), goal_text="Inspect the fridge."
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+            self.assertEqual(env.resumes, 1)
+            self.assertGreaterEqual(env.cancels, 1)
+            self.assertEqual(proto._n.get("walk_no_motion", 0), 1)
+            self.assertEqual(proto._stop_reason, "assistant_done")
+            self.assertGreaterEqual(len(prompts_seen), 2)
+            import re as _re
+
+            self.assertIn("already", prompts_seen[1].lower())
+            p1_clean = _re.sub(r"</?(?:reasoning|action|speak)>", "", prompts_seen[1], flags=_re.IGNORECASE)
+            self.assertEqual(find_sim_id_leaks(p1_clean), [])
+
+    def test_assistant_object_interface_cli_config_orchestrator_passthrough(self) -> None:
+        from simulator.interaction.nl_grounding import find_sim_id_leaks
+        from simulator.interaction.supervisor_profiles import embodied_assistant_system
+
+        # Mode 1 invariance
+        parser = runner_cli.build_parser()
+        ns_m1 = parser.parse_args(
+            ["--task-id", "WATCH-103004", "--assistant-provider", "http-json"]
+        )
+        cfg_m1 = runner_config.resolve_config(ns_m1, {}, "m1")
+        self.assertEqual(cfg_m1.assistant_object_interface, "full_ids")
+        self.assertNotIn("assistant_object_interface", cfg_m1.public_dict())
+        cmd_m1 = runner_orch._worker_command(
+            Path("/repo"), cfg_m1, Path("/repo/m.json"), Path("/tmp/b.json"),
+            Path("/tmp/w"), Path("/tmp/r.jsonl"), 0, "0",
+        )
+        self.assertFalse(any(a.startswith("--assistant-object-interface") for a in cmd_m1))
+
+        # Mode 2 default -> nl_id_free
+        ns_m2 = parser.parse_args(
+            [
+                "--task-id", "WATCH-103004", "--assistant-provider", "http-json",
+                "--role-mode", "embodied_assistant",
+            ]
+        )
+        cfg_m2 = runner_config.resolve_config(ns_m2, {}, "m2")
+        self.assertEqual(cfg_m2.assistant_object_interface, "nl_id_free")
+        pub_m2 = cfg_m2.public_dict()
+        self.assertEqual(pub_m2["assistant_object_interface"], "nl_id_free")
+        cmd_m2 = runner_orch._worker_command(
+            Path("/repo"), cfg_m2, Path("/repo/m.json"), Path("/tmp/b.json"),
+            Path("/tmp/w"), Path("/tmp/r.jsonl"), 0, "0",
+        )
+        self.assertIn("--assistant-object-interface=nl_id_free", cmd_m2)
+        rt = runner_config._manifest_configuration_defaults({"configuration": pub_m2})
+        self.assertEqual(rt["runtime"]["assistant_object_interface"], "nl_id_free")
+
+        # Mode 2 explicit override -> full_ids
+        ns_m2_full = parser.parse_args(
+            [
+                "--task-id", "WATCH-103004", "--assistant-provider", "http-json",
+                "--role-mode", "embodied_assistant",
+                "--assistant-object-interface", "full_ids",
+            ]
+        )
+        cfg_m2_full = runner_config.resolve_config(ns_m2_full, {}, "m2f")
+        self.assertEqual(cfg_m2_full.assistant_object_interface, "full_ids")
+        cmd_m2_full = runner_orch._worker_command(
+            Path("/repo"), cfg_m2_full, Path("/repo/m.json"), Path("/tmp/b.json"),
+            Path("/tmp/w"), Path("/tmp/r.jsonl"), 0, "0",
+        )
+        self.assertIn("--assistant-object-interface=full_ids", cmd_m2_full)
+
+        # System prompt leak check (ignoring legitimate XML output tags)
+        import re as _re
+
+        sys_nl = embodied_assistant_system("Tidy up the kitchen.", object_interface="nl_id_free")
+        sys_nl_no_tags = _re.sub(r"</?(?:reasoning|action|speak)>", "", sys_nl, flags=_re.IGNORECASE)
+        self.assertEqual(find_sim_id_leaks(sys_nl_no_tags), [])
+        self.assertNotIn("object keys", sys_nl.lower())
+        self.assertNotIn("bracketed commands", sys_nl.lower())
+        self.assertIn("stop()", sys_nl)
+        sys_full = embodied_assistant_system("Tidy up the kitchen.", object_interface="full_ids")
+        self.assertIn("bracketed commands", sys_full.lower())
+
+    def test_v2_mode2_shard_dry_run_includes_nl_id_free_and_retains_io(self) -> None:
+        import os
+        import shutil
+        import subprocess
+
+        if shutil.which("git") is None:
+            self.skipTest("requires git CLI")
+
+        repo_root = Path(__file__).resolve().parents[2]
+        script = repo_root / "scripts" / "v2_mode2_shard.sh"
+        script_text = script.read_text(encoding="utf-8")
+        self.assertNotIn("--exclude='*_io/turn*_request*.json'", script_text)
+        self.assertNotIn("--exclude='*_io/turn*_response.txt'", script_text)
+        env = {
+            **os.environ,
+            "ASSISTANT_MODEL": "test-a",
+            "HUMAN_MODEL": "test-h",
+            "TASK_IDS": "NARRATE-12801",
+            "FINAL_OUT_ROOT": "/tmp/dry_m2",
+            "ASSISTANT_POLL_INTERVAL_S": "0.5",
+        }
+        proc = subprocess.run(
+            ["bash", str(script), "--dry-run"],
+            cwd=str(repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        self.assertIn("--assistant-object-interface", proc.stdout)
+        self.assertIn('"nl_id_free"', proc.stdout)
+        self.assertIn("--assistant-poll-interval-s", proc.stdout)
+        self.assertIn('"0.5"', proc.stdout)
+
+        # Invalid ASSISTANT_POLL_INTERVAL_S values fail fast
+        for bad_poll in ("inf", "nan", "-1", "abc", "  "):
+            bad_proc = subprocess.run(
+                ["bash", str(script), "--dry-run"],
+                cwd=str(repo_root),
+                env={**env, "ASSISTANT_POLL_INTERVAL_S": bad_poll},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0, f"expected failure for {bad_poll!r}")
+
+    def test_substep_1_3_audit_regressions(self) -> None:
+        from simulator.interaction.nl_grounding import find_sim_id_leaks
+
+        fpv = _png_b64((150, 50, 50))
+        tpv = _png_b64((50, 50, 150))
+
+        # 1. Mid-walk poll speaking while prior TTS is still in flight supersedes instead of crashing
+        class _WalkSpeakEnv:
+            def __init__(self) -> None:
+                self.action_chunk_s = 1.0
+                self._walking = False
+                self.cancels = 0
+
+            def _obs(self, walking: bool = False) -> dict:
+                n = 12 if walking else 1
+                return {
+                    "frames": [fpv] * n,
+                    "frame": fpv,
+                    "tpv_frames": [tpv] * n,
+                    "tpv_frame": tpv,
+                    "frame_segs": ["walk" if walking else "idle"] * n,
+                    "objects": ["fridge_dszchb_0"],
+                    "object_desc": {"fridge_dszchb_0": "silver fridge, in kitchen"},
+                    "objects_are_visible_only": False,
+                    "_visible_object_keys_full": ["fridge_dszchb_0"],
+                    "_visible_object_spatial": {},
+                    "held": [],
+                    "put_verb": "PutInside",
+                    "task": "check kitchen",
+                    "goal": [],
+                    "score": {"success": False},
+                    "walk_in_progress": walking,
+                }
+
+            def step(self, cmd: str) -> dict:
+                self._walking = cmd.startswith("[Walk]")
+                return self._obs(walking=self._walking)
+
+            def resume_walk(self) -> dict:
+                return self._obs(walking=self._walking)
+
+            def cancel_walk(self) -> None:
+                self.cancels += 1
+                self._walking = False
+
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(["$silent$"] * 4) as sup:
+            from simulator.interaction.io_capture import IOCapture
+
+            cap_sup = IOCapture(tmp, "sup_test")
+            env = _WalkSpeakEnv()
+            proto = _make_proto(sup.url, max_ticks=6)
+            backend = _FakeAssistantBackend(
+                [
+                    '<reasoning>Walk.</reasoning><action>go_to("silver fridge")</action><speak>I am walking slowly toward the silver fridge now.</speak>',
+                    "<reasoning>Stop and speak.</reasoning><action>stop()</action><speak>Stopping right now.</speak>",
+                    "<reasoning>Finish.</reasoning><action>done()</action><speak></speak>",
+                ]
+            )
+            backend.io_capture = cap_sup
+            args = _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=0.0,
+                action_chunk_s=1.0,
+                tts_mode="estimated",
+            )
+            args.assistant_object_interface = "nl_id_free"
+            args.assistant_poll_interval_s = 0.5
+            args.human_persona = ""
+            dlog = DialogueLog(Path(tmp) / "supersede.jsonl")
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    env, proto, backend, dlog, args, env._obs(), goal_text="Inspect the kitchen."
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+            cap_sup.close()
+            self.assertEqual(proto._stop_reason, "assistant_done")
+            self.assertGreaterEqual(env.cancels, 1)
+            self.assertEqual(proto._sim_clock.barge_ins, [])
+            self.assertEqual(proto._sim_clock.summary()["barge_in_count"], 0)
+            self.assertEqual(len(proto._sim_clock.superseded), 1)
+            t0_sup = next(t for t in cap_sup.turns if t.get("turn") == 0)
+            self.assertEqual(t0_sup.get("abort_reason"), "assistant_superseded")
+            self.assertIsInstance(t0_sup.get("aborted_at_tick"), int)
+
+        # 2. _embodied_assistant_messages checks raw obs["task"] for IDs before _humanize_task()
+        proto_leak = _make_proto("http://127.0.0.1:1/unused")
+        proto_leak._assistant_object_interface = "nl_id_free"
+        for raw_task, goal_arg in (
+            ("bt_move_item_1_to_container_a", ""),
+            ("bt_pick_item_1", "put <item_1> on counter"),
+            ("move_mug_hjjxmi_1", ""),
+        ):
+            with _frame_image_patch():
+                msgs = proto_leak._embodied_assistant_messages(
+                    {
+                        "frames": [fpv],
+                        "objects": [],
+                        "object_desc": {},
+                        "held": [],
+                        "task": raw_task,
+                        "goal": [],
+                    },
+                    first=True,
+                    goal_text=goal_arg,
+                )
+            sys_txt = str(msgs[0]["content"])
+            self.assertNotIn("item 1", sys_txt.lower(), f"raw_task={raw_task!r}")
+            self.assertNotIn("container a", sys_txt.lower(), f"raw_task={raw_task!r}")
+            self.assertNotIn("hjjxmi", sys_txt.lower(), f"raw_task={raw_task!r}")
+
+        # Scrubbed goal_text collapsing to 'object' must fall back to safe task phrase
+        with _frame_image_patch():
+            msgs_obj = proto_leak._embodied_assistant_messages(
+                {
+                    "frames": [fpv],
+                    "objects": [],
+                    "object_desc": {},
+                    "held": [],
+                    "task": "clean kitchen",
+                    "goal": [],
+                },
+                first=True,
+                goal_text="bt_move_item_1_to_container_a",
+            )
+        self.assertIn("Current high-level goal: clean kitchen.", str(msgs_obj[0]["content"]))
+
+        # 3. $done$ in <speak> short-circuits <action> grounding and preserves clean counters
+        proto_done = _make_proto("http://127.0.0.1:1/unused")
+        proto_done._assistant_object_interface = "nl_id_free"
+        proto_done._last_cmd_error = ""
+        done_obs = {
+            "objects": ["item_1"],
+            "object_desc": {"item_1": "red mug"},
+            "objects_are_visible_only": False,
+            "_visible_object_keys_full": ["item_1"],
+            "held": [],
+        }
+        cmds1, say1, d1 = proto_done._parse_embodied_assistant(
+            '<action>pick("red mug")</action><speak>Finished! $done$</speak>', done_obs
+        )
+        self.assertEqual((cmds1, say1, d1), ([], "Finished!", True))
+        self.assertEqual(proto_done._n.get("nl_grounding_ok", 0), 0)
+        cmds2, say2, d2 = proto_done._parse_embodied_assistant(
+            '<action>pick("unicorn")</action><speak>Finished! $done$</speak>', done_obs
+        )
+        self.assertEqual((cmds2, say2, d2), ([], "Finished!", True))
+        self.assertEqual(proto_done._last_cmd_error, "")
+        self.assertEqual(proto_done._n.get("nl_grounding_fail", 0), 0)
+
+        # 4. env.step walk_no_motion increments counter, logs marker text, and cancels walk_in_progress
+        class _StepNoMotionEnv:
+            def __init__(self) -> None:
+                self.action_chunk_s = 1.0
+                self.cancels = 0
+
+            def _obs(self, *, walking: bool = False, no_motion: dict | None = None) -> dict:
+                return {
+                    "frames": [fpv],
+                    "frame": fpv,
+                    "tpv_frames": [tpv],
+                    "tpv_frame": tpv,
+                    "frame_segs": ["idle"],
+                    "objects": ["fridge_dszchb_0"],
+                    "object_desc": {"fridge_dszchb_0": "silver fridge"},
+                    "objects_are_visible_only": False,
+                    "_visible_object_keys_full": ["fridge_dszchb_0"],
+                    "held": [],
+                    "task": "check fridge",
+                    "goal": [],
+                    "score": {"success": False},
+                    "walk_in_progress": walking,
+                    "walk_no_motion": no_motion,
+                }
+
+            def step(self, cmd: str) -> dict:
+                return self._obs(walking=True, no_motion={"keys": ["fridge_dszchb_0"], "distance": 0.0})
+
+            def cancel_walk(self) -> None:
+                self.cancels += 1
+
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(["$silent$"] * 3) as sup:
+            env = _StepNoMotionEnv()
+            proto = _make_proto(sup.url, max_ticks=4)
+            backend = _FakeAssistantBackend(
+                [
+                    '<reasoning>Walk.</reasoning><action>go_to("silver fridge")</action><speak></speak>',
+                    "<reasoning>Done.</reasoning><action>done()</action><speak></speak>",
+                ]
+            )
+            args = _make_args(latency_mode="off", action_chunk_s=1.0)
+            args.assistant_object_interface = "nl_id_free"
+            args.human_persona = ""
+            dlog_path = Path(tmp) / "step_nm.jsonl"
+            dlog = DialogueLog(dlog_path)
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    env, proto, backend, dlog, args, env._obs(), goal_text="Inspect the fridge."
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+            self.assertEqual(proto._n.get("walk_no_motion", 0), 1)
+            self.assertGreaterEqual(env.cancels, 1)
+            dlog_blob = json.loads(dlog_path.read_text(encoding="utf-8"))
+            events = dlog_blob.get("events") or []
+            step_mk = [e for e in events if e.get("marker") == "env_step"]
+            self.assertTrue(
+                step_mk and (step_mk[0].get("meta") or {}).get("error"),
+                f"expected walk_no_motion error in marker: {step_mk}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

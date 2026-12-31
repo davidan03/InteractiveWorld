@@ -648,6 +648,13 @@ def _worker_command(
     if config.role_mode != "wearable_assistant":
         command.append(f"--role-mode={config.role_mode}")
         command.append(f"--supervisor-view={config.supervisor_view}")
+    if (
+        config.role_mode != "wearable_assistant"
+        or config.assistant_object_interface != "full_ids"
+    ):
+        command.append(
+            f"--assistant-object-interface={config.assistant_object_interface}"
+        )
     if config.tts_mode != "off":
         command.append(f"--tts-mode={config.tts_mode}")
         command.append(f"--audio-tokenizer-mode={config.audio_tokenizer_mode}")

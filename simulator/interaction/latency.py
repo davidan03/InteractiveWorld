@@ -30,6 +30,7 @@ LATENCY_MODES: tuple[str, ...] = ("off", "fixed", "measured")
 HUMAN_REACTION_MODES: tuple[str, ...] = ("off", "fixed", "measured", "persona")
 ROLE_MODES: tuple[str, ...] = ("wearable_assistant", "embodied_assistant")
 SUPERVISOR_VIEWS: tuple[str, ...] = ("tpv", "fpv", "both")
+ASSISTANT_OBJECT_INTERFACES: tuple[str, ...] = ("full_ids", "nl_id_free")
 DEFAULT_RENDER_FPS: float = 12.0
 DEFAULT_MIN_ACTION_DURATION_S: float = 0.5
 DEFAULT_FIXED_DELAY_S: float = 2.0
@@ -91,6 +92,7 @@ class LatencyConfig:
     assistant_abort_min_frames: int = 1
     role_mode: str = "wearable_assistant"
     supervisor_view: str = "tpv"
+    assistant_object_interface: str = "full_ids"
     reply_window_s: tuple[float, float] = DEFAULT_REPLY_WINDOW_S
     urgent_window_s: tuple[float, float] = DEFAULT_URGENT_WINDOW_S
 
@@ -111,6 +113,11 @@ class LatencyConfig:
         if self.supervisor_view not in SUPERVISOR_VIEWS:
             raise ValueError(
                 f"invalid supervisor_view {self.supervisor_view!r}; expected one of {SUPERVISOR_VIEWS}"
+            )
+        if self.assistant_object_interface not in ASSISTANT_OBJECT_INTERFACES:
+            raise ValueError(
+                f"invalid assistant_object_interface {self.assistant_object_interface!r}; "
+                f"expected one of {ASSISTANT_OBJECT_INTERFACES}"
             )
         for name in (
             "fixed_delay_s",
@@ -254,6 +261,11 @@ class LatencyConfig:
             supervisor_view=str(getattr(args, "supervisor_view", "tpv") or "tpv")
             .strip()
             .lower(),
+            assistant_object_interface=str(
+                getattr(args, "assistant_object_interface", None) or "full_ids"
+            )
+            .strip()
+            .lower(),
         )
 
 
@@ -330,6 +342,7 @@ class SimulationClock:
         self.deliveries: list[dict[str, Any]] = []
         self.barge_ins: list[dict[str, Any]] = []
         self.self_aborts: list[dict[str, Any]] = []
+        self.superseded: list[dict[str, Any]] = []
         self.talk_overs: list[dict[str, Any]] = []
         self.total_talk_over_s: float = 0.0
         self.streaming_early_reactions: int = 0
@@ -617,7 +630,10 @@ class SimulationClock:
             record["timeliness_score"] = round(
                 piecewise_latency_score(item.onset_latency_s, window[0], window[1]), 2
             )
-        self.barge_ins.append(record)
+        if reason == "assistant_superseded":
+            self.superseded.append(record)
+        else:
+            self.barge_ins.append(record)
         return {**record, "truncated_audio": truncated_audio}
 
     def is_assistant_poll_due(self) -> bool:
@@ -1040,6 +1056,14 @@ class SimulationClock:
                     "supervisor_view": self.config.supervisor_view,
                 }
                 if self.config.role_mode != "wearable_assistant"
+                else {}
+            ),
+            **(
+                {"assistant_object_interface": self.config.assistant_object_interface}
+                if (
+                    self.config.role_mode != "wearable_assistant"
+                    or self.config.assistant_object_interface != "full_ids"
+                )
                 else {}
             ),
         }

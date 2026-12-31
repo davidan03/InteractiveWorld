@@ -1156,11 +1156,17 @@ def _write_artifacts(
     human_policy_mode = str(getattr(args, "human_policy_mode", "strict") or "strict")
     role_mode = str(getattr(args, "role_mode", "wearable_assistant") or "wearable_assistant")
     supervisor_view = str(getattr(args, "supervisor_view", "tpv") or "tpv")
+    assistant_object_interface = str(
+        getattr(args, "assistant_object_interface", None)
+        or ("nl_id_free" if role_mode == "embodied_assistant" else "full_ids")
+    )
     if human_policy_mode != "strict":
         counters["human_policy_mode"] = human_policy_mode
     if role_mode != "wearable_assistant":
         counters["role_mode"] = role_mode
         counters["supervisor_view"] = supervisor_view
+    if role_mode != "wearable_assistant" or assistant_object_interface != "full_ids":
+        counters["assistant_object_interface"] = assistant_object_interface
     counters["eval_valid"] = _eval_valid(
         counters, backend_stats, human_policy_mode=human_policy_mode
     )
@@ -1235,6 +1241,11 @@ def _write_artifacts(
                 "supervisor_view": supervisor_view,
             }
             if role_mode != "wearable_assistant"
+            else {}
+        ),
+        **(
+            {"assistant_object_interface": assistant_object_interface}
+            if role_mode != "wearable_assistant" or assistant_object_interface != "full_ids"
             else {}
         ),
         **(
@@ -2514,6 +2525,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="camera view delivered to the Mode 2 human supervisor (default: tpv)",
     )
     parser.add_argument(
+        "--assistant-object-interface",
+        default=None,
+        choices=("full_ids", "nl_id_free"),
+        help="object/skill interface for Mode 2 embodied assistant (default: nl_id_free for Mode 2, full_ids otherwise)",
+    )
+    parser.add_argument(
         "--tts-mode",
         default="off",
         choices=("off", "estimated", "kokoro", "piper", "espeak"),
@@ -2647,6 +2664,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         hard_exit=True,
     )
     args = parser.parse_args(argv)
+    if args.assistant_object_interface is None:
+        args.assistant_object_interface = (
+            "nl_id_free" if args.role_mode == "embodied_assistant" else "full_ids"
+        )
     if args.role_mode == "embodied_assistant" and args.human_policy_mode == "strict":
         args.human_policy_mode = "persona_audit"
     if args.human_policy_mode in _RELAXED_HUMAN_POLICY_MODES:
@@ -2903,6 +2924,26 @@ def _run_one_task(
                 "supervisor_view": str(getattr(args, "supervisor_view", "tpv")),
             }
             if str(getattr(args, "role_mode", "wearable_assistant")) != "wearable_assistant"
+            else {}
+        ),
+        **(
+            {
+                "assistant_object_interface": str(
+                    getattr(args, "assistant_object_interface", None)
+                    or (
+                        "nl_id_free"
+                        if str(getattr(args, "role_mode", "wearable_assistant"))
+                        == "embodied_assistant"
+                        else "full_ids"
+                    )
+                )
+            }
+            if (
+                str(getattr(args, "role_mode", "wearable_assistant"))
+                != "wearable_assistant"
+                or str(getattr(args, "assistant_object_interface", None) or "full_ids")
+                != "full_ids"
+            )
             else {}
         ),
         "seed": int(args.seed),

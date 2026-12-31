@@ -190,6 +190,11 @@ def _add_runtime_arguments(parser: argparse.ArgumentParser) -> None:
         choices=("tpv", "fpv", "both"),
         help="camera view delivered to the Mode 2 human supervisor (default: tpv)",
     )
+    runtime.add_argument(
+        "--assistant-object-interface",
+        choices=("full_ids", "nl_id_free"),
+        help="object/skill interface for Mode 2 embodied assistant (default: nl_id_free for Mode 2, full_ids otherwise)",
+    )
     _add_boolean(
         parser,
         "barge-in",

@@ -6018,6 +6018,16 @@ def _run_embodied_assistant_episode(
 
     sim_clock = SimulationClock(LatencyConfig.from_namespace(args))
     proto._sim_clock = sim_clock
+    object_interface = sim_clock.config.assistant_object_interface
+    proto._assistant_object_interface = object_interface
+    proto._last_nl_stop_requested = False
+    proto._last_nl_resolution = None
+    proto._container_keys = tuple(
+        getattr(getattr(interaction, "spec", None), "container_keys", ()) or ()
+    )
+    proto._surface_keys = tuple(
+        getattr(getattr(interaction, "spec", None), "surface_keys", ()) or ()
+    )
     human_persona = resolve_persona(
         getattr(args, "human_persona", ""), role="human_supervisor"
     )
@@ -6312,6 +6322,257 @@ def _run_embodied_assistant_episode(
         )
         return preempted
 
+    def _nl_trace_fields() -> dict[str, Any]:
+        if object_interface != "nl_id_free":
+            return {}
+        res = getattr(proto, "_last_nl_resolution", None)
+        if res is None:
+            return {
+                "object_interface": "nl_id_free",
+                "nl_stop_requested": bool(getattr(proto, "_last_nl_stop_requested", False)),
+            }
+        return {
+            "object_interface": "nl_id_free",
+            "nl_actions": [
+                {"verb": a.verb, "arg": a.arg} for a in (getattr(res, "nl_actions", ()) or ())
+            ],
+            "nl_grounding": [
+                {
+                    "ok": bool(g.ok),
+                    "query": g.query,
+                    "error_kind": g.error_kind,
+                    "spatial_tiebreak": g.spatial_tiebreak,
+                    "score": g.score,
+                }
+                for g in (getattr(res, "grounding_results", ()) or ())
+            ],
+            "nl_stop_requested": bool(getattr(res, "stop_requested", False)),
+        }
+
+    def _query_embodied_assistant(
+        cur_tick: int,
+    ) -> tuple[list[str], str, bool, str, str, bool]:
+        nonlocal first_assistant_turn, pending_sup_say, pending_sup_audio_b64
+        nonlocal preempted_walk_cmd, fpv_pending_intervals, turn_opened_for_tick
+        nonlocal last_assistant_say, assistant_spoke_this_turn, assistant_partial_prefix
+        if first_assistant_turn:
+            a_frames = fpv_fb.fed_frames()
+        elif fpv_pending_intervals > 1 and hasattr(fpv_fb, "recent_frames"):
+            a_frames = fpv_fb.recent_frames(fpv_pending_intervals)
+            a_cap = int(getattr(args, "assistant_frame_cap", 0) or 0)
+            if a_cap > 0 and len(a_frames) > a_cap:
+                a_frames = a_frames[-a_cap:]
+        elif fpv_pending_intervals > 0:
+            a_frames = fpv_fb.delta()
+        else:
+            a_frames = []
+        fpv_pending_intervals = 0
+        if not a_frames and first_assistant_turn:
+            a_frames = proto._obs_frames(obs)
+        m2_kwargs: dict[str, Any] = {
+            "first": first_assistant_turn,
+            "frames": a_frames,
+            "heard": pending_sup_say,
+            "audio_wav_b64": pending_sup_audio_b64,
+            "preempted_walk": preempted_walk_cmd,
+            "last_cmd_error": proto._last_cmd_error,
+            "goal_text": safe_goal_text,
+        }
+        if (
+            pending_sup_audio_b64
+            and audio_channel.config.audio_boundary_mode == "audio_only"
+        ):
+            m2_kwargs["audio_only_boundary"] = True
+        msgs = proto._embodied_assistant_messages(obs, **m2_kwargs)
+        heard_for_cap = pending_sup_say
+        first_assistant_turn = False
+        pending_sup_say = ""
+        pending_sup_audio_b64 = ""
+        preempted_walk_cmd = ""
+        proto._last_cmd_error = ""
+        captured_here = False
+        if cap is not None:
+            new_prov = ledger.deliver(a_frames)
+            if not turn_opened_for_tick:
+                cap.begin_turn(cur_tick)
+                turn_opened_for_tick = True
+            captured_here = True
+            cap.set_frame_provenance(new_prov)
+            cap.record(
+                heard=heard_for_cap,
+                n_frames_new=len(a_frames),
+                frames_new=new_prov,
+                answers_visible_cumulative=ledger.answers_seen(),
+                held=sorted(obs.get("held") or []),
+            )
+        if sim_clock.enabled and sim_clock.config.assistant_poll_interval_s > 0.0:
+            sim_clock.note_assistant_polled()
+        t0 = time.perf_counter()
+        raw = backend.generate(msgs)
+        gen_s = proto._tadd("t_gen_s", t0)
+        proto._tk["t_gen_s"].append(round(gen_s, 3))
+        decision_fn = getattr(backend, "decision_text", None)
+        decision_raw = decision_fn(raw) if decision_fn is not None else raw
+        decision_raw_s = str(decision_raw or "")
+        cmds_out, say_out, done_out = proto._parse_embodied_assistant(decision_raw, obs)
+        mode_out = "done" if done_out else ("speak" if say_out else "silence")
+        if interaction is not None and hasattr(interaction, "note_assistant_turn"):
+            interaction.note_assistant_turn(
+                mode=mode_out,
+                say=say_out,
+                done=bool(done_out),
+                goal_success=bool((obs.get("score") or {}).get("success")),
+            )
+        if interaction is not None and hasattr(proto, "_assistant_turn_trace"):
+            proto._assistant_turn_trace.append(
+                {
+                    "tick": cur_tick,
+                    "mode": mode_out,
+                    "say": say_out,
+                    "raw": str(raw or ""),
+                    "decision_raw": decision_raw_s,
+                    "heard": heard_for_cap,
+                    "n_frames": len(a_frames),
+                    "commands": list(cmds_out),
+                    "done": bool(done_out),
+                    **_nl_trace_fields(),
+                }
+            )
+        if say_out:
+            a_utt = audio_channel.process_utterance(
+                say_out, speaker="assistant", tick=cur_tick
+            )
+            proto._last_assistant_audio = a_utt
+            delivered_a_say = a_utt.delivered_text() if a_utt is not None else say_out
+            if delivered_a_say.strip():
+                a_dur_s = (
+                    float(getattr(a_utt, "duration_s", 0.0) or 0.0)
+                    if a_utt is not None
+                    else 0.0
+                )
+                if sim_clock.enabled and a_utt is not None and a_dur_s > 0.0:
+                    effective_gen_s = gen_s
+                    a_turn_meta: dict[str, Any] = {}
+                    last_ttft_fn = getattr(backend, "last_ttft_s", None)
+                    ttft_s = last_ttft_fn() if callable(last_ttft_fn) else None
+                    if (
+                        bool(getattr(args, "assistant_stream_ttft", False))
+                        and isinstance(ttft_s, (int, float))
+                        and ttft_s > 0.0
+                    ):
+                        effective_gen_s = min(gen_s, float(ttft_s))
+                        a_turn_meta["ttft_s"] = round(float(ttft_s), 4)
+                        a_turn_meta["full_gen_s"] = round(gen_s, 4)
+                    if sim_clock.has_in_flight:
+                        _prev_p = sim_clock.pop_ready_response(cur_tick)
+                        if _prev_p is not None:
+                            _emit_assistant_delivery(_prev_p[0], _prev_p[1], cur_tick)
+                        elif sim_clock.in_flight is not None:
+                            _sup_rec = sim_clock.interrupt_in_flight(
+                                cur_tick,
+                                human_say="",
+                                reason="assistant_superseded",
+                            )
+                            if _sup_rec is not None:
+                                assistant_partial_prefix = ""
+                                if audio_channel.enabled:
+                                    audio_channel.note_barge_in_truncation(
+                                        tick=int(_sup_rec.get("dispatched_at_tick", cur_tick)),
+                                        speaker="assistant",
+                                        played_fraction=float(
+                                            _sup_rec.get("played_fraction", 0.0) or 0.0
+                                        ),
+                                    )
+                                if cap is not None:
+                                    _sup_disp = _sup_rec.get("dispatched_at_tick")
+                                    _sup_fields = {
+                                        "aborted_at_tick": int(cur_tick),
+                                        "abort_reason": "assistant_superseded",
+                                        "barge_in_phase": str(_sup_rec.get("phase") or ""),
+                                        "barge_in_played_fraction": float(
+                                            _sup_rec.get("played_fraction", 0.0) or 0.0
+                                        ),
+                                    }
+                                    if hasattr(cap, "record_for_turn") and _sup_disp is not None:
+                                        cap.record_for_turn(int(_sup_disp), **_sup_fields)
+                                    else:
+                                        cap.record(**_sup_fields)
+                                dlog.marker(
+                                    "assistant_superseded",
+                                    text=f"phase={_sup_rec['phase']}, played={_sup_rec['played_fraction']:.2f}",
+                                    ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                                )
+                    sim_clock.schedule_response(
+                        tick=cur_tick,
+                        a_out={
+                            "mode": mode_out,
+                            "say": delivered_a_say,
+                            "done": bool(done_out),
+                        },
+                        measured_gen_s=effective_gen_s,
+                        speech_duration_s=a_dur_s,
+                        raw=str(raw or ""),
+                        decision_raw=decision_raw_s,
+                        turn_metadata=a_turn_meta,
+                        heard_at_dispatch=heard_for_cap,
+                        n_frames_at_dispatch=len(a_frames),
+                        audio_utterance=a_utt,
+                    )
+                    if sim_clock.is_delivery_ready():
+                        popped_imm = sim_clock.pop_ready_response(cur_tick)
+                        if popped_imm is not None:
+                            _emit_assistant_delivery(popped_imm[0], popped_imm[1], cur_tick)
+                else:
+                    last_assistant_say = (
+                        f"{last_assistant_say} {delivered_a_say}".strip()
+                        if last_assistant_say
+                        else delivered_a_say
+                    )
+                    assistant_spoke_this_turn = True
+                    assistant_partial_prefix = ""
+                    dlog.utterance("assistant", delivered_a_say, channel="embodied")
+            else:
+                dlog.silence("assistant", reason="empty_after_asr")
+        return cmds_out, say_out, bool(done_out), decision_raw_s, mode_out, captured_here
+
+    def _finish_assistant_done(cur_tick: int, say_out: str, captured_here: bool) -> None:
+        if sim_clock.enabled and sim_clock.has_in_flight:
+            sim_clock.advance_for_idle_wait()
+            popped_end = sim_clock.pop_ready_response(cur_tick)
+            if popped_end is not None:
+                _emit_assistant_delivery(popped_end[0], popped_end[1], cur_tick)
+        proto._n["mode_done"] = proto._n.get("mode_done", 0) + 1
+        proto._n["declared_at_tick"] = semantic_ticks
+        proto._n["ticks"] = proto._n.get("ticks", 0) + 1
+        proto._n["n_raw_ticks"] = proto._n["ticks"]
+        proto._stop_reason = "assistant_done"
+        if cap is not None and captured_here:
+            cap.record(
+                parsed_mode="done",
+                parsed_say=say_out,
+                parsed_done=True,
+                assistant_action="",
+                assistant_say=say_out,
+                sim_time_s=round(sim_clock.sim_time_s, 3),
+                **_nl_trace_fields(),
+            )
+        proto._transcript.append(
+            {
+                "tick": cur_tick,
+                "role_mode": "embodied_assistant",
+                "assistant_action": "",
+                "assistant_say": say_out,
+                "assistant_done": True,
+                "sim_time_s": round(sim_clock.sim_time_s, 3),
+                **_nl_trace_fields(),
+            }
+        )
+        dlog.marker(
+            "assistant_done",
+            text=f"tick={cur_tick}",
+            ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+        )
+
     for tick in range(max_loop_ticks):
         dlog.set_tick(tick)
         if sim_clock.enabled and sim_clock.budget_exceeded():
@@ -6494,8 +6755,57 @@ def _run_embodied_assistant_episode(
         new_obs: dict | None = None
         a_turn_captured = False
         assistant_queried_this_turn = False
+        mid_walk_stopped = False
         pending_step_marker: tuple[str, bool, str, bool] | None = None
         step_succeeded_flag: bool | None = None
+        if (
+            active_walk_cmd is not None
+            and sim_clock.enabled
+            and sim_clock.config.assistant_poll_interval_s > 0.0
+            and sim_clock.is_assistant_poll_due()
+            and not just_interrupted
+        ):
+            (
+                p_cmds,
+                a_say,
+                a_done,
+                a_decision_raw,
+                a_mode_str,
+                a_turn_captured,
+            ) = _query_embodied_assistant(tick)
+            assistant_queried_this_turn = True
+            if a_done:
+                if hasattr(env, "cancel_walk"):
+                    env.cancel_walk()
+                active_walk_cmd = None
+                _finish_assistant_done(tick, a_say, a_turn_captured)
+                break
+            if getattr(proto, "_last_nl_stop_requested", False):
+                if hasattr(env, "cancel_walk"):
+                    env.cancel_walk()
+                active_walk_cmd = None
+                proto._pending_cmds = []
+                proto._n["assistant_self_stop"] = (
+                    proto._n.get("assistant_self_stop", 0) + 1
+                )
+                proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
+                dlog.marker(
+                    "assistant_self_stop",
+                    text=f"tick={tick}",
+                    ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                )
+                mid_walk_stopped = True
+            elif p_cmds:
+                if hasattr(env, "cancel_walk"):
+                    env.cancel_walk()
+                active_walk_cmd = None
+                proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
+                dlog.marker(
+                    "walk_preempted",
+                    text=f"tick={tick}:replan",
+                    ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                )
+                proto._pending_cmds = list(p_cmds)
         if active_walk_cmd is not None:
             try:
                 new_obs = env.resume_walk()
@@ -6582,6 +6892,40 @@ def _run_embodied_assistant_episode(
                             observation=new_obs,
                             human_command=executed_cmd,
                         )
+                elif new_obs.get("walk_no_motion"):
+                    proto._last_cmd_error = outcome_text(
+                        executed_cmd,
+                        bad_r,
+                        new_obs.get("score") or {},
+                        "",
+                        new_obs.get("walk_no_motion"),
+                    )
+                    proto._n["walk_no_motion"] = proto._n.get("walk_no_motion", 0) + 1
+                    if still_walking and hasattr(env, "cancel_walk"):
+                        env.cancel_walk()
+                    still_walking = False
+                    is_chunk_step = False
+                    active_walk_cmd = None
+                    proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
+                    step_succeeded_flag = True
+                    pending_step_marker = (executed_cmd, False, proto._last_cmd_error, False)
+                    if interaction is not None and hasattr(interaction, "note_step"):
+                        interaction.note_step(
+                            HumanTurnContext(
+                                source="queued",
+                                new_assistant_speech="",
+                                active_instruction=last_assistant_say,
+                                private_plan="",
+                                receives_frames=True,
+                                expected_watch_command="",
+                            ),
+                            executed_cmd,
+                            succeeded=True,
+                            human_say="",
+                            action_sequence_complete=not bool(proto._pending_cmds),
+                            observation=new_obs,
+                            human_command=executed_cmd,
+                        )
                 elif not still_walking:
                     proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
                     active_walk_cmd = None
@@ -6606,189 +6950,34 @@ def _run_embodied_assistant_episode(
                         )
                 else:
                     pending_step_marker = (executed_cmd, False, "", True)
-        else:
-            if not proto._pending_cmds or just_interrupted:
-                if first_assistant_turn:
-                    a_frames = fpv_fb.fed_frames()
-                elif fpv_pending_intervals > 1 and hasattr(fpv_fb, "recent_frames"):
-                    a_frames = fpv_fb.recent_frames(fpv_pending_intervals)
-                    a_cap = int(getattr(args, "assistant_frame_cap", 0) or 0)
-                    if a_cap > 0 and len(a_frames) > a_cap:
-                        a_frames = a_frames[-a_cap:]
-                elif fpv_pending_intervals > 0:
-                    a_frames = fpv_fb.delta()
-                else:
-                    a_frames = []
-                fpv_pending_intervals = 0
-                if not a_frames and first_assistant_turn:
-                    a_frames = proto._obs_frames(obs)
-                m2_kwargs: dict[str, Any] = {
-                    "first": first_assistant_turn,
-                    "frames": a_frames,
-                    "heard": pending_sup_say,
-                    "audio_wav_b64": pending_sup_audio_b64,
-                    "preempted_walk": preempted_walk_cmd,
-                    "last_cmd_error": proto._last_cmd_error,
-                    "goal_text": safe_goal_text,
-                }
-                if (
-                    pending_sup_audio_b64
-                    and audio_channel.config.audio_boundary_mode == "audio_only"
-                ):
-                    m2_kwargs["audio_only_boundary"] = True
-                msgs = proto._embodied_assistant_messages(obs, **m2_kwargs)
-                heard_for_cap = pending_sup_say
-                first_assistant_turn = False
-                pending_sup_say = ""
-                pending_sup_audio_b64 = ""
-                preempted_walk_cmd = ""
-                proto._last_cmd_error = ""
-                if cap is not None:
-                    new_prov = ledger.deliver(a_frames)
-                    if not turn_opened_for_tick:
-                        cap.begin_turn(tick)
-                        turn_opened_for_tick = True
-                    a_turn_captured = True
-                    cap.set_frame_provenance(new_prov)
-                    cap.record(
-                        heard=heard_for_cap,
-                        n_frames_new=len(a_frames),
-                        frames_new=new_prov,
-                        answers_visible_cumulative=ledger.answers_seen(),
-                        held=sorted(obs.get("held") or []),
-                    )
-                t0 = time.perf_counter()
-                raw = backend.generate(msgs)
+        elif not mid_walk_stopped:
+            if not assistant_queried_this_turn and (
+                not proto._pending_cmds or just_interrupted
+            ):
+                (
+                    cmds,
+                    a_say,
+                    a_done,
+                    a_decision_raw,
+                    a_mode_str,
+                    a_turn_captured,
+                ) = _query_embodied_assistant(tick)
                 assistant_queried_this_turn = True
-                gen_s = proto._tadd("t_gen_s", t0)
-                proto._tk["t_gen_s"].append(round(gen_s, 3))
-                decision_fn = getattr(backend, "decision_text", None)
-                decision_raw = decision_fn(raw) if decision_fn is not None else raw
-                a_decision_raw = str(decision_raw or "")
-                cmds, a_say, a_done = proto._parse_embodied_assistant(
-                    decision_raw, obs
-                )
-                a_mode_str = "done" if a_done else ("speak" if a_say else "silence")
-                if interaction is not None and hasattr(interaction, "note_assistant_turn"):
-                    interaction.note_assistant_turn(
-                        mode=a_mode_str,
-                        say=a_say,
-                        done=bool(a_done),
-                        goal_success=bool((obs.get("score") or {}).get("success")),
-                    )
-                if interaction is not None and hasattr(proto, "_assistant_turn_trace"):
-                    proto._assistant_turn_trace.append(
-                        {
-                            "tick": tick,
-                            "mode": a_mode_str,
-                            "say": a_say,
-                            "raw": str(raw or ""),
-                            "decision_raw": a_decision_raw,
-                            "heard": heard_for_cap,
-                            "n_frames": len(a_frames),
-                            "commands": list(cmds),
-                            "done": bool(a_done),
-                        }
-                    )
-                if a_say:
-                    a_utt = audio_channel.process_utterance(
-                        a_say, speaker="assistant", tick=tick
-                    )
-                    proto._last_assistant_audio = a_utt
-                    delivered_a_say = (
-                        a_utt.delivered_text() if a_utt is not None else a_say
-                    )
-                    if delivered_a_say.strip():
-                        a_dur_s = (
-                            float(getattr(a_utt, "duration_s", 0.0) or 0.0)
-                            if a_utt is not None
-                            else 0.0
-                        )
-                        if sim_clock.enabled and a_utt is not None and a_dur_s > 0.0:
-                            effective_gen_s = gen_s
-                            a_turn_meta: dict[str, Any] = {}
-                            last_ttft_fn = getattr(backend, "last_ttft_s", None)
-                            ttft_s = last_ttft_fn() if callable(last_ttft_fn) else None
-                            if (
-                                bool(getattr(args, "assistant_stream_ttft", False))
-                                and isinstance(ttft_s, (int, float))
-                                and ttft_s > 0.0
-                            ):
-                                effective_gen_s = min(gen_s, float(ttft_s))
-                                a_turn_meta["ttft_s"] = round(float(ttft_s), 4)
-                                a_turn_meta["full_gen_s"] = round(gen_s, 4)
-                            if sim_clock.has_in_flight:
-                                _prev_p = sim_clock.pop_ready_response(tick)
-                                if _prev_p is not None:
-                                    _emit_assistant_delivery(_prev_p[0], _prev_p[1], tick)
-                            sim_clock.schedule_response(
-                                tick=tick,
-                                a_out={
-                                    "mode": a_mode_str,
-                                    "say": delivered_a_say,
-                                    "done": bool(a_done),
-                                },
-                                measured_gen_s=effective_gen_s,
-                                speech_duration_s=a_dur_s,
-                                raw=str(raw or ""),
-                                decision_raw=a_decision_raw,
-                                turn_metadata=a_turn_meta,
-                                heard_at_dispatch=heard_for_cap,
-                                n_frames_at_dispatch=len(a_frames),
-                                audio_utterance=a_utt,
-                            )
-                            if sim_clock.is_delivery_ready():
-                                popped_imm = sim_clock.pop_ready_response(tick)
-                                if popped_imm is not None:
-                                    _emit_assistant_delivery(popped_imm[0], popped_imm[1], tick)
-                        else:
-                            last_assistant_say = (
-                                f"{last_assistant_say} {delivered_a_say}".strip()
-                                if last_assistant_say
-                                else delivered_a_say
-                            )
-                            assistant_spoke_this_turn = True
-                            assistant_partial_prefix = ""
-                            dlog.utterance("assistant", delivered_a_say, channel="embodied")
-                    else:
-                        dlog.silence("assistant", reason="empty_after_asr")
                 if a_done:
-                    if sim_clock.enabled and sim_clock.has_in_flight:
-                        sim_clock.advance_for_idle_wait()
-                        popped_end = sim_clock.pop_ready_response(tick)
-                        if popped_end is not None:
-                            _emit_assistant_delivery(popped_end[0], popped_end[1], tick)
-                    proto._n["mode_done"] = proto._n.get("mode_done", 0) + 1
-                    proto._n["declared_at_tick"] = semantic_ticks
-                    proto._n["ticks"] = proto._n.get("ticks", 0) + 1
-                    proto._n["n_raw_ticks"] = proto._n["ticks"]
-                    proto._stop_reason = "assistant_done"
-                    if cap is not None and a_turn_captured:
-                        cap.record(
-                            parsed_mode="done",
-                            parsed_say=a_say,
-                            parsed_done=True,
-                            assistant_action="",
-                            assistant_say=a_say,
-                            sim_time_s=round(sim_clock.sim_time_s, 3),
-                        )
-                    proto._transcript.append(
-                        {
-                            "tick": tick,
-                            "role_mode": "embodied_assistant",
-                            "assistant_action": "",
-                            "assistant_say": a_say,
-                            "assistant_done": True,
-                            "sim_time_s": round(sim_clock.sim_time_s, 3),
-                        }
+                    _finish_assistant_done(tick, a_say, a_turn_captured)
+                    break
+                if getattr(proto, "_last_nl_stop_requested", False):
+                    proto._pending_cmds = []
+                    proto._n["assistant_self_stop"] = (
+                        proto._n.get("assistant_self_stop", 0) + 1
                     )
                     dlog.marker(
-                        "assistant_done",
+                        "assistant_self_stop",
                         text=f"tick={tick}",
                         ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
                     )
-                    break
-                proto._pending_cmds = list(cmds)
+                else:
+                    proto._pending_cmds = list(cmds)
 
             if proto._pending_cmds:
                 cmd = proto._pending_cmds.pop(0)
@@ -6827,7 +7016,8 @@ def _run_embodied_assistant_episode(
                 else:
                     executed_cmd = cmd
                     _outs_s, bad_s = _step_outcomes_and_failures(new_obs)
-                    if bad_s or new_obs.get("walk_no_motion"):
+                    has_no_motion = bool(new_obs.get("walk_no_motion"))
+                    if bad_s or has_no_motion:
                         proto._last_cmd_error = outcome_text(
                             cmd,
                             bad_s,
@@ -6835,10 +7025,14 @@ def _run_embodied_assistant_episode(
                             "",
                             new_obs.get("walk_no_motion"),
                         )
+                        if has_no_motion:
+                            proto._n["walk_no_motion"] = (
+                                proto._n.get("walk_no_motion", 0) + 1
+                            )
                         if bad_s:
                             proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
                             proto._pending_cmds = []
-                    if new_obs.get("walk_in_progress"):
+                    if new_obs.get("walk_in_progress") and not has_no_motion:
                         active_walk_cmd = cmd
                         is_chunk_step = True
                         is_manip_step = bool(new_obs.get("manip_in_progress"))
@@ -6852,9 +7046,16 @@ def _run_embodied_assistant_episode(
                             )
                         pending_step_marker = (cmd, bool(bad_s), proto._last_cmd_error if bad_s else "", True)
                     else:
+                        if new_obs.get("walk_in_progress") and has_no_motion and hasattr(env, "cancel_walk"):
+                            env.cancel_walk()
                         proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
                         step_succeeded_flag = not bool(bad_s)
-                        pending_step_marker = (cmd, bool(bad_s), proto._last_cmd_error if bad_s else "", False)
+                        pending_step_marker = (
+                            cmd,
+                            bool(bad_s),
+                            proto._last_cmd_error if (bad_s or has_no_motion) else "",
+                            False,
+                        )
                         if interaction is not None and hasattr(interaction, "note_step"):
                             interaction.note_step(
                                 HumanTurnContext(
@@ -7000,6 +7201,7 @@ def _run_embodied_assistant_episode(
                 is_chunk=is_chunk_step,
                 walk_in_progress=(active_walk_cmd is not None),
                 sim_time_s=round(sim_clock.sim_time_s, 3),
+                **_nl_trace_fields(),
             )
 
     if active_walk_cmd is not None and hasattr(env, "cancel_walk"):

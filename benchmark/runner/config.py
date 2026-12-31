@@ -89,6 +89,7 @@ class BenchmarkConfig:
     human_policy_mode: str = "strict"
     role_mode: str = "wearable_assistant"
     supervisor_view: str = "tpv"
+    assistant_object_interface: str = "full_ids"
     tts_mode: str = "off"
     audio_tokenizer_mode: str = "off"
     human_tts: bool = False
@@ -184,6 +185,14 @@ class BenchmarkConfig:
                 if self.role_mode != "wearable_assistant"
                 else {}
             ),
+            **(
+                {"assistant_object_interface": self.assistant_object_interface}
+                if (
+                    self.role_mode != "wearable_assistant"
+                    or self.assistant_object_interface != "full_ids"
+                )
+                else {}
+            ),
         }
 
 
@@ -235,6 +244,7 @@ _RUNTIME_KEYS = {
     "human_policy_mode",
     "role_mode",
     "supervisor_view",
+    "assistant_object_interface",
     "tts_mode",
     "audio_tokenizer_mode",
     "human_tts",
@@ -673,6 +683,19 @@ def _runtime_fields(
         "supervisor_view": _text(
             value("supervisor_view", "tpv"), "supervisor_view"
         ),
+        "assistant_object_interface": _text(
+            (
+                value("assistant_object_interface", None)
+                if value("assistant_object_interface", None) is not None
+                else (
+                    "nl_id_free"
+                    if _text(value("role_mode", "wearable_assistant"), "role_mode")
+                    == "embodied_assistant"
+                    else "full_ids"
+                )
+            ),
+            "assistant_object_interface",
+        ),
         "tts_mode": _text(value("tts_mode", "off"), "tts_mode"),
         "audio_tokenizer_mode": _text(
             value("audio_tokenizer_mode", "off"), "audio_tokenizer_mode"
@@ -1016,6 +1039,10 @@ def _validate_runtime_types(config: BenchmarkConfig) -> None:
         )
     if config.supervisor_view not in {"tpv", "fpv", "both"}:
         raise ConfigError("supervisor_view must be 'tpv', 'fpv', or 'both'")
+    if config.assistant_object_interface not in {"full_ids", "nl_id_free"}:
+        raise ConfigError(
+            "assistant_object_interface must be 'full_ids' or 'nl_id_free'"
+        )
     if config.tts_mode not in {"off", "estimated", "kokoro", "piper", "espeak"}:
         raise ConfigError(
             "tts_mode must be one of off, estimated, kokoro, piper, espeak"

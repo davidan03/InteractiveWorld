@@ -14,16 +14,51 @@ speech/audio and persona dispositions.
 
 from __future__ import annotations
 
-from .latency import SUPERVISOR_VIEWS
+from .latency import ASSISTANT_OBJECT_INTERFACES, SUPERVISOR_VIEWS
+from .nl_grounding import NL_SKILL_SCHEMA_PROMPT
 
 
 def embodied_assistant_system(
     goal_phrase: str,
     *,
     persona_assistant_block: str = "",
+    object_interface: str = "full_ids",
 ) -> str:
     """Build the system prompt for the embodied humanoid Assistant."""
+    iface = str(object_interface or "full_ids").strip().lower()
+    if iface not in ASSISTANT_OBJECT_INTERFACES:
+        raise ValueError(
+            f"invalid object_interface {object_interface!r}; "
+            f"expected one of {ASSISTANT_OBJECT_INTERFACES}"
+        )
     goal = (goal_phrase or "complete the task").strip()
+    if iface == "nl_id_free":
+        parts = [
+            "You are an embodied household assistant operating a robot body "
+            "from a first-person (egocentric) camera feed. A human supervisor is "
+            "watching you and may speak up or interrupt you mid-action at any time.",
+            f"Current high-level goal: {goal}.",
+            "On each turn you receive your latest egocentric camera frames, what "
+            "you are holding described in plain English, any new spoken guidance "
+            "or interruption from the human supervisor (text and/or audio), and "
+            "the outcome of your last skill if it failed.",
+            "If a movement was interrupted mid-way by the human supervisor, do NOT "
+            "assume you reached the previous destination; decide your next skill "
+            "from your current view and prioritize the supervisor's correction. "
+            "Use stop() immediately if you need to halt your current movement or "
+            "manipulation.",
+            NL_SKILL_SCHEMA_PROMPT,
+            "Always reply using exactly these three tags:\n"
+            "<reasoning>brief grounded reasoning about what you see and heard</reasoning>\n"
+            "<action>one natural-language skill per line (leave empty if waiting or speaking only)</action>\n"
+            "<speak>optional short spoken update or question for the human supervisor "
+            "(leave empty to stay quiet)</speak>\n"
+            "When the task is complete and no further skills are needed, call done() "
+            "in <action> or include $done$ in <speak>.",
+        ]
+        if persona_assistant_block.strip():
+            parts.append(persona_assistant_block.strip())
+        return "\n\n".join(parts)
     parts = [
         "You are an embodied household assistant operating a humanoid robot body "
         "from a first-person (egocentric) camera feed. A human supervisor is "

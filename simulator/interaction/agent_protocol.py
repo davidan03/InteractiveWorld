@@ -29,6 +29,14 @@ from .interaction_profiles import (
     assistant_system as interaction_assistant_system,
     human_system as interaction_human_system,
 )
+from .nl_grounding import (
+    _scrub_sim_tokens,
+    find_sim_id_leaks,
+    format_held_nl,
+    format_preempted_walk_nl,
+    parse_and_resolve_nl_skills,
+    sanitize_action_error_nl,
+)
 from .prompts import assistant_goal, assistant_system, human_system
 from .supervisor_profiles import embodied_assistant_system, human_supervisor_system
 from .taskpack_interaction import enforce_human_turn_policy
@@ -2648,6 +2656,7 @@ class IsaacAgentLoop:
         preempted_walk: str = "",
         last_cmd_error: str = "",
         goal_text: str = "",
+        object_interface: str | None = None,
     ) -> list[dict]:
         """Build one Mode 2 embodied-Assistant turn (egocentric FPV + supervisor speech/audio)."""
         content: list[dict] = []
@@ -2668,11 +2677,98 @@ class IsaacAgentLoop:
             content.append({"type": "image", "image": self._frame_image(fb, max_side=ms)})
         for clip in audio_clips:
             content.append({"type": "audio_wav_b64", "data": clip})
+        iface = (
+            str(
+                object_interface
+                if object_interface is not None
+                else (getattr(self, "_assistant_object_interface", "full_ids") or "full_ids")
+            )
+            .strip()
+            .lower()
+        )
         objs = obs.get("objects") or []
         held = sorted(obs.get("held", []))
         put_verb = str(obs.get("put_verb") or "PutInside")
         vis_only = bool(obs.get("objects_are_visible_only"))
         desc = obs.get("object_desc") or {}
+        if iface == "nl_id_free":
+            lines = [f"You are holding: {format_held_nl(held, desc)}."]
+            if preempted_walk:
+                pw_nl = format_preempted_walk_nl(preempted_walk, desc)
+                lines.append(
+                    f"NOTE: Your previous movement ({pw_nl}) was interrupted mid-way "
+                    "by the human supervisor. Do not assume you reached that destination; "
+                    "plan from your current view."
+                )
+            if suppress_transcript:
+                lines.append("The human supervisor spoke (see attached audio).")
+            elif heard:
+                lines.append(f'The human supervisor says: "{heard}"')
+            else:
+                lines.append("The human supervisor has not spoken since your last action.")
+            if last_cmd_error:
+                err_nl = sanitize_action_error_nl(last_cmd_error, object_desc=desc)
+                if err_nl:
+                    lines.append(f"RESULT of your last action: {err_nl}")
+            lines.append("Reply with <reasoning>, <action>, and <speak>.")
+            content.append({"type": "text", "text": "\n".join(lines)})
+            if first:
+                raw_task = str(obs.get("task", "") or "").strip()
+
+                def _safe_task_phrase() -> str:
+                    if not raw_task:
+                        return ""
+                    if find_sim_id_leaks(raw_task):
+                        cleaned = _scrub_sim_tokens(raw_task, desc)
+                        humanized = self._humanize_task(cleaned) if cleaned else ""
+                        if (
+                            not humanized
+                            or humanized.lower() == "object"
+                            or find_sim_id_leaks(humanized)
+                        ):
+                            return ""
+                        return humanized
+                    return self._humanize_task(raw_task)
+
+                if str(goal_text or "").strip():
+                    goal_phrase = str(goal_text).strip()
+                    if find_sim_id_leaks(goal_phrase):
+                        goal_phrase = _scrub_sim_tokens(goal_phrase, desc)
+                        if (
+                            not goal_phrase
+                            or goal_phrase.lower() == "object"
+                            or find_sim_id_leaks(goal_phrase)
+                        ):
+                            goal_phrase = _safe_task_phrase() or "complete the task"
+                else:
+                    safe_task = _safe_task_phrase()
+                    goal_phrase = (
+                        assistant_goal(safe_task, obs.get("goal") or [])
+                        if safe_task
+                        else "complete the task"
+                    )
+                    if find_sim_id_leaks(goal_phrase):
+                        goal_phrase = _scrub_sim_tokens(goal_phrase, desc)
+                        if (
+                            not goal_phrase
+                            or goal_phrase.lower() == "object"
+                            or find_sim_id_leaks(goal_phrase)
+                        ):
+                            goal_phrase = "complete the task"
+                human_persona = getattr(self, "_human_persona", None)
+                persona_block = (
+                    human_persona.assistant_block() if human_persona is not None else ""
+                )
+                system = embodied_assistant_system(
+                    goal_phrase,
+                    persona_assistant_block=persona_block,
+                    object_interface="nl_id_free",
+                )
+                return [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": content},
+                ]
+            return [{"role": "user", "content": content}]
         lines = [
             self._objlist_block(objs, desc, vis_only).rstrip("\n"),
             f"You are holding: {(', '.join(held) if held else 'nothing')}.",
@@ -2723,6 +2819,8 @@ class IsaacAgentLoop:
         self, text: str, obs: dict
     ) -> tuple[list[str], str, bool]:
         """Parse <reasoning><action><speak> from the embodied Assistant."""
+        self._last_nl_stop_requested = False
+        self._last_nl_resolution = None
         raw = (text or "").strip()
         a_match = re.search(r"<action>(.*?)</action>", raw, re.I | re.S)
         s_match = re.search(r"<speak>(.*?)</speak>", raw, re.I | re.S)
@@ -2736,6 +2834,65 @@ class IsaacAgentLoop:
         )
         if done:
             say = re.sub(r"\$done\$", "", say, flags=re.I).strip()
+        iface = (
+            str(getattr(self, "_assistant_object_interface", "full_ids") or "full_ids")
+            .strip()
+            .lower()
+        )
+        if iface == "nl_id_free":
+            if done:
+                return [], say, True
+            cmds: list[str] = []
+            if scope.strip():
+                res = parse_and_resolve_nl_skills(
+                    scope,
+                    obs,
+                    obs.get("object_desc") or {},
+                    container_keys=tuple(getattr(self, "_container_keys", ()) or ()),
+                    surface_keys=tuple(getattr(self, "_surface_keys", ()) or ()),
+                )
+                self._last_nl_resolution = res
+                self._last_nl_stop_requested = bool(res.stop_requested)
+                if res.stop_requested:
+                    self._n["nl_stop_requested"] = (
+                        self._n.get("nl_stop_requested", 0) + 1
+                    )
+                had_grounding_err = False
+                for gr in res.grounding_results:
+                    if gr.ok:
+                        self._n["nl_grounding_ok"] = (
+                            self._n.get("nl_grounding_ok", 0) + 1
+                        )
+                    else:
+                        had_grounding_err = True
+                        self._n["nl_grounding_fail"] = (
+                            self._n.get("nl_grounding_fail", 0) + 1
+                        )
+                        if gr.error_kind in (
+                            "not_visible",
+                            "ambiguous",
+                            "invalid_state",
+                        ):
+                            ck = f"nl_grounding_{gr.error_kind}"
+                            self._n[ck] = self._n.get(ck, 0) + 1
+                if res.inline_speak:
+                    if not say:
+                        say = res.inline_speak
+                    elif res.inline_speak.lower() not in say.lower():
+                        say = f"{say} {res.inline_speak}".strip()
+                if res.done_requested:
+                    done = True
+                    cmds = []
+                elif res.error_message:
+                    self._last_cmd_error = res.error_message
+                    cmds = []
+                    if not had_grounding_err:
+                        self._n["nl_grounding_fail"] = (
+                            self._n.get("nl_grounding_fail", 0) + 1
+                        )
+                else:
+                    cmds = list(res.sim_commands)
+            return cmds, say, done
         objs = obs.get("objects") or []
         held_now = sorted(obs.get("held", []))
         cmds = self._extract_commands(scope, objs) if scope.strip() else []
