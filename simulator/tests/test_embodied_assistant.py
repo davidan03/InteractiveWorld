@@ -1797,6 +1797,144 @@ class EmbodiedAssistantTest(unittest.TestCase):
             self.assertGreaterEqual(len(step_evs), 3)
             self.assertGreater(step_evs[0]["frame"], 1)
 
+    def test_mode2_chunk2_assistant_simclock_partial_barge_in_and_talk_over(self) -> None:
+        import json as _json
+        from simulator.interaction.io_capture import IOCapture
+
+        fpv_a = _png_b64((15, 25, 35))
+        tpv_a = _png_b64((45, 55, 65))
+
+        def _make_m2_runner(
+            sup_replies: list[tuple[str, str]],
+            *,
+            talk_over: bool,
+            cap: IOCapture | None = None,
+        ):
+            seen_partials: list[str] = []
+            seen_heard: list[str] = []
+
+            class _Env(_FakeMode2Env):
+                def __init__(self) -> None:
+                    super().__init__(fpv_b64=fpv_a, tpv_b64=tpv_a, walk_chunks=5, frames_per_chunk=1)
+                    self._counters = {"motion_frames_last": 12}  # 1.0s per chunk
+
+            class _Backend:
+                def __init__(self) -> None:
+                    self.io_capture = cap
+                    self.i = 0
+
+                def generate(self, msgs):
+                    del msgs
+                    self.i += 1
+                    if self.i == 1:
+                        return "<reasoning>Heading over.</reasoning><action>[Walk] <table> (1)</action><speak>I am walking slowly toward the wooden kitchen table now.</speak>"
+                    return "<reasoning>Done.</reasoning><action></action><speak>$done$</speak>"
+
+            class _Proto:
+                def __init__(self) -> None:
+                    self.per_interval = 1
+                    self.max_frames = 8
+                    self.max_ticks = 8
+                    self._n: dict = {}
+                    self._tk: dict = {"t_gen_s": []}
+                    self._transcript: list[dict] = []
+                    self._s_i = 0
+
+                def _obs_frames(self, obs):
+                    return list(obs.get("frames") or [])
+
+                def _frame_b64(self, x):
+                    return str(x)
+
+                def _tadd(self, k, t0):
+                    del k, t0
+                    return 0.1
+
+                def _supervisor_prompt(self, obs, assistant_say, **kw):
+                    del obs, assistant_say, kw
+                    return "SUP_SYS", "SUP_USER"
+
+                def _supervisor_turn(self, obs, assistant_say, frames, **kw):
+                    del obs, assistant_say, frames
+                    seen_partials.append(str(kw.get("partial_prefix") or ""))
+                    mode, say = sup_replies[self._s_i] if self._s_i < len(sup_replies) else ("silence", "")
+                    self._s_i += 1
+                    return {"mode": mode, "say": say, "done": False, "raw": f"${mode}${say}"}
+
+                def _embodied_assistant_messages(self, obs, **kw):
+                    del obs
+                    seen_heard.append(str(kw.get("heard") or ""))
+                    return [{"role": "user", "content": "obs"}]
+
+                def _parse_embodied_assistant(self, text, obs):
+                    del obs
+                    if "$done$" in text:
+                        return [], "", True
+                    return ["[Walk] <table> (1)"], "I am walking slowly toward the wooden kitchen table now.", False
+
+            args = _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=0.1,
+                tts_mode="estimated",
+                human_tts=True,
+                action_chunk_s=1.0,
+                barge_in=True,
+            )
+            args.tts_words_per_second = 1.5
+            args.tts_base_overhead_s = 0.0
+            args.simultaneous_talk_over = talk_over
+            args.streaming_speech = True
+            args.assistant_stream_ttft = True
+            return _Env(), _Proto(), _Backend(), args, seen_partials, seen_heard
+
+        # Case 1: Supervisor $error$ mid-speech triggers audio barge-in + JSON-safe IOCapture annotation.
+        with tempfile.TemporaryDirectory() as tmp:
+            cap = IOCapture(tmp, tag="m2_barge_test")
+            env, proto, backend, args, seen_partials, seen_heard = _make_m2_runner(
+                [("silence", ""), ("error", "Stop wrong table!")],
+                talk_over=False,
+                cap=cap,
+            )
+            dlog = DialogueLog(Path(tmp) / "d1.jsonl")
+            bel.run_episode(
+                env, proto, backend, dlog, args,
+                {"frames": [fpv_a], "tpv_frames": [tpv_a], "objects": [], "held": [], "score": {"success": False}},
+                goal_text="Bring cup.",
+            )
+            dlog.close(stop_reason=proto._stop_reason)
+            self.assertTrue(any(seen_partials), f"expected partial_prefix during walk: {seen_partials}")
+            self.assertGreaterEqual(proto._n.get("barge_in_count", 0), 1)
+            self.assertTrue(any("Interrupted your speech after:" in h for h in seen_heard), f"heard={seen_heard}")
+            self.assertEqual(cap.errors, [])
+            t0 = next(t for t in cap.turns if t.get("turn") == 0)
+            self.assertEqual(t0.get("abort_reason"), "human_barge_in")
+            self.assertEqual(t0.get("barge_in_phase"), "speaking")
+            self.assertIsInstance(t0.get("aborted_at_tick"), int)
+            _json.dumps(cap.turns)
+
+        # Case 2: Supervisor $interrupt$ mid-speech with simultaneous_talk_over=True records talk-over
+        #         and allows assistant speech to complete in sim_clock.deliveries!
+        with tempfile.TemporaryDirectory() as tmp:
+            env, proto, backend, args, seen_partials, seen_heard = _make_m2_runner(
+                [("silence", ""), ("interrupt", "Check the left counter too.")],
+                talk_over=True,
+            )
+            dlog = DialogueLog(Path(tmp) / "d2.jsonl")
+            bel.run_episode(
+                env, proto, backend, dlog, args,
+                {"frames": [fpv_a], "tpv_frames": [tpv_a], "objects": [], "held": [], "score": {"success": False}},
+                goal_text="Bring cup.",
+            )
+            dlog.close(stop_reason=proto._stop_reason)
+            self.assertTrue(any(seen_partials), f"expected partial_prefix during walk: {seen_partials}")
+            self.assertGreaterEqual(proto._n.get("talk_over_count", 0), 1)
+            self.assertEqual(proto._n.get("barge_in_count", 0), 0)
+            self.assertTrue(any("Simultaneous talk-over" in h for h in seen_heard), f"heard={seen_heard}")
+            self.assertTrue(
+                any("walking slowly" in str(d.get("delivered_text") or "") or d.get("spoken") for d in proto._sim_clock.deliveries),
+                f"expected assistant speech delivery recorded on sim_clock: {proto._sim_clock.deliveries}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2930,6 +2930,8 @@ def run_episode(  # noqa: C901
         setattr(backend, "native_audio_out", True)
     if bool(getattr(args, "assistant_stream_ttft", False)):
         setattr(backend, "stream_ttft", True)
+    if bool(getattr(args, "assistant_stream_ttft", False)):
+        setattr(backend, "stream_ttft", True)
 
     max_loop_ticks = (
         proto.max_ticks
@@ -5898,6 +5900,8 @@ def _run_embodied_assistant_episode(
         or bool(getattr(args, "assistant_native_audio_out", False))
     ) and audio_channel.enabled:
         setattr(backend, "native_audio_out", True)
+    if bool(getattr(args, "assistant_stream_ttft", False)):
+        setattr(backend, "stream_ttft", True)
 
     fpv_fb = EgoFrameBuffer(per_interval=proto.per_interval, max_frames=proto.max_frames)
     supervisor_fb = EgoFrameBuffer(
@@ -6008,11 +6012,32 @@ def _run_embodied_assistant_episode(
     last_assistant_say = ""
     assistant_spoke_this_turn = False
     assistant_partial_prefix = ""
+    sup_in_flight: dict[str, Any] | None = None
+
+    def _emit_assistant_delivery(deliv_item: Any, deliv_rec: dict[str, Any] | None, cur_tick: int) -> None:
+        nonlocal last_assistant_say, assistant_spoke_this_turn, assistant_partial_prefix
+        del cur_tick
+        d_text = str(deliv_item.a_out.get("say") or "").strip()
+        if cap is not None and deliv_rec is not None:
+            _dl_disp = int(deliv_item.dispatched_at_tick)
+            if hasattr(cap, "record_for_turn"):
+                cap.record_for_turn(_dl_disp, latency=deliv_rec)
+            else:
+                cap.record(latency=deliv_rec)
+        if d_text:
+            last_assistant_say = (
+                f"{last_assistant_say} {d_text}".strip()
+                if last_assistant_say
+                else d_text
+            )
+            assistant_spoke_this_turn = True
+            dlog.utterance("assistant", d_text, channel="embodied")
+        assistant_partial_prefix = ""
 
     def _deliver_supervisor_interrupt(
         sup_out: Mapping[str, object], sup_utt: Any, cur_tick: int
     ) -> bool:
-        nonlocal active_walk_cmd, preempted_walk_cmd, pending_sup_say, pending_sup_audio_b64
+        nonlocal active_walk_cmd, preempted_walk_cmd, pending_sup_say, pending_sup_audio_b64, assistant_partial_prefix
         delivered_text = (
             sup_utt.delivered_text()
             if sup_utt is not None
@@ -6022,15 +6047,92 @@ def _run_embodied_assistant_episode(
             # Empty ASR on a short clip should not silently cancel an active walk
             dlog.silence("human", channel="supervisor")
             return False
-        if sim_clock.enabled and sup_utt is not None and float(getattr(sup_utt, "duration_s", 0.0) or 0.0) > 0.0:
-            sup_dur_s = float(sup_utt.duration_s)
+        sup_mode_d = str(sup_out.get("mode") or "interrupt")
+        sup_dur_s = (
+            float(getattr(sup_utt, "duration_s", 0.0) or 0.0)
+            if sup_utt is not None
+            else 0.0
+        )
+        notice_prefix = ""
+        if sim_clock.enabled and sim_clock.has_in_flight:
+            played_now = (
+                sim_clock.in_flight.played_fraction(sim_clock.sim_time_s)
+                if sim_clock.in_flight is not None
+                else 0.0
+            )
+            if (
+                sim_clock.config.simultaneous_talk_over
+                and sup_mode_d != "error"
+                and played_now > 0.0
+            ):
+                ov_rec = sim_clock.record_talk_over(
+                    cur_tick,
+                    human_say=delivered_text,
+                    human_duration_s=sup_dur_s,
+                )
+                if ov_rec is not None:
+                    proto._n["talk_over_count"] = proto._n.get("talk_over_count", 0) + 1
+                    dlog.marker(
+                        "simultaneous_talk_over",
+                        text=f"overlap={ov_rec['overlap_s']:.2f}s",
+                        ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                    )
+                    if ov_rec.get("played_prefix_at_onset"):
+                        notice_prefix = (
+                            f'[Simultaneous talk-over ({ov_rec["overlap_s"]:.1f}s overlap '
+                            f'as you said: "{ov_rec["played_prefix_at_onset"]}...")]'
+                        )
+            elif sim_clock.config.barge_in:
+                barge_rec = sim_clock.interrupt_in_flight(
+                    cur_tick, human_say=delivered_text
+                )
+                if barge_rec is not None:
+                    proto._n["barge_in_count"] = proto._n.get("barge_in_count", 0) + 1
+                    proto._last_assistant_audio = barge_rec["truncated_audio"]
+                    if audio_channel.enabled:
+                        audio_channel.note_barge_in_truncation(
+                            tick=int(barge_rec.get("dispatched_at_tick", cur_tick)),
+                            speaker="assistant",
+                            played_fraction=float(barge_rec.get("played_fraction", 0.0) or 0.0),
+                        )
+                    if cap is not None:
+                        _bg_disp = barge_rec.get("dispatched_at_tick")
+                        _bg_fields = {
+                            "aborted_at_tick": int(cur_tick),
+                            "abort_reason": str(barge_rec.get("reason") or "human_barge_in"),
+                            "barge_in_phase": str(barge_rec.get("phase") or ""),
+                            "barge_in_played_fraction": float(
+                                barge_rec.get("played_fraction", 0.0) or 0.0
+                            ),
+                        }
+                        if hasattr(cap, "record_for_turn") and _bg_disp is not None:
+                            cap.record_for_turn(int(_bg_disp), **_bg_fields)
+                        else:
+                            cap.record(**_bg_fields)
+                    dlog.marker(
+                        "assistant_barge_in",
+                        text=f"phase={barge_rec['phase']}, played={barge_rec['played_fraction']:.2f}",
+                        ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                    )
+                    assistant_partial_prefix = ""
+                    if barge_rec.get("played_prefix"):
+                        notice_prefix = (
+                            f'[Interrupted your speech after: "{barge_rec["played_prefix"]}..."]'
+                        )
+                    else:
+                        notice_prefix = "[User spoke while you were thinking]"
+        if sim_clock.enabled and sup_dur_s > 0.0:
             sim_clock.advance_for_human_speech(sup_dur_s)
             dlog.marker(
                 "human_speech_time",
                 text=f"{sup_dur_s:.2f}s",
                 ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
             )
-        pending_sup_say = delivered_text
+        pending_sup_say = (
+            f"{notice_prefix} {delivered_text}".strip()
+            if notice_prefix
+            else delivered_text
+        )
         if (
             sup_utt is not None
             and audio_cfg.tokenizer_mode == "passthrough"
@@ -6062,7 +6164,7 @@ def _run_embodied_assistant_episode(
             "human",
             delivered_text,
             channel="supervisor",
-            mode=str(sup_out.get("mode") or "interrupt"),
+            mode=sup_mode_d,
         )
         return preempted
 
@@ -6078,29 +6180,41 @@ def _run_embodied_assistant_episode(
 
         just_interrupted = False
         turn_opened_for_tick = False
-        # 1. Deliver any in-flight supervisor utterance whose latency+TTS elapsed
-        if sim_clock.enabled and sim_clock.is_delivery_ready():
-            popped = sim_clock.pop_ready_response(tick)
-            if popped is not None:
-                in_flight_item, _rec = popped
-                if str(in_flight_item.a_out.get("mode") or "silence") in (
-                    "interrupt",
-                    "error",
-                ):
-                    _deliver_supervisor_interrupt(
-                        in_flight_item.a_out, in_flight_item.audio_utterance, tick
-                    )
-                    just_interrupted = True
-
-        # 2. Query Human Supervisor if idle and fresh frames (or speech) arrived
+        # 1a. Deliver any completed in-flight Embodied Assistant speech (or refresh partial prefix)
+        if sim_clock.enabled and sim_clock.has_in_flight:
+            if sim_clock.is_delivery_ready():
+                popped_a = sim_clock.pop_ready_response(tick)
+                if popped_a is not None:
+                    _emit_assistant_delivery(popped_a[0], popped_a[1], tick)
+            elif hasattr(sim_clock, "partial_playback_state"):
+                p_state = sim_clock.partial_playback_state()
+                if p_state and p_state.get("prefix"):
+                    assistant_partial_prefix = str(p_state["prefix"])
+        # 1b. Deliver any in-flight supervisor utterance whose latency+TTS elapsed
         if (
-            not sim_clock.has_in_flight
+            sup_in_flight is not None
+            and (
+                not sim_clock.enabled
+                or sim_clock.sim_time_s + 1e-9 >= float(sup_in_flight["ready_at_s"])
+            )
+        ):
+            _sup_item = sup_in_flight
+            sup_in_flight = None
+            _deliver_supervisor_interrupt(
+                _sup_item["sup_out"], _sup_item["sup_utt"], tick
+            )
+            just_interrupted = True
+
+        # 2. Query Human Supervisor if idle (may interrupt assistant mid-speech!)
+        if (
+            sup_in_flight is None
             and not just_interrupted
             and (
                 fresh_frames
                 or sup_pending_intervals > 0
                 or tick == 0
                 or assistant_spoke_this_turn
+                or bool(assistant_partial_prefix)
             )
         ):
             h_cap = int(getattr(args, "human_frame_cap", 32) or 0)
@@ -6206,24 +6320,19 @@ def _run_embodied_assistant_episode(
                     str(sup_out["say"]), speaker="human", tick=tick
                 )
                 if sim_clock.enabled:
-                    sim_clock.schedule_response(
-                        tick=tick,
-                        a_out=sup_out,
-                        measured_gen_s=sup_gen_s,
-                        speech_duration_s=(sup_utt.duration_s if sup_utt else 0.0),
-                        raw=str(sup_out.get("raw") or ""),
-                        heard_at_dispatch=heard_for_sup,
-                        n_frames_at_dispatch=len(sup_frames),
-                        audio_utterance=sup_utt,
-                    )
-                    if sim_clock.is_delivery_ready():
-                        popped = sim_clock.pop_ready_response(tick)
-                        if popped is not None:
-                            item, _rec = popped
-                            _deliver_supervisor_interrupt(
-                                item.a_out, item.audio_utterance, tick
-                            )
-                            just_interrupted = True
+                    sup_delay_s = sim_clock.compute_inference_delay_s(sup_gen_s)
+                    sup_ready_at = sim_clock.sim_time_s + max(0.0, sup_delay_s)
+                    sup_in_flight = {
+                        "ready_at_s": sup_ready_at,
+                        "sup_out": dict(sup_out),
+                        "sup_utt": sup_utt,
+                        "dispatched_at_tick": tick,
+                        "heard": heard_for_sup,
+                    }
+                    if sim_clock.sim_time_s + 1e-9 >= sup_ready_at:
+                        sup_in_flight = None
+                        _deliver_supervisor_interrupt(sup_out, sup_utt, tick)
+                        just_interrupted = True
                 else:
                     _deliver_supervisor_interrupt(sup_out, sup_utt, tick)
                     just_interrupted = True
@@ -6446,24 +6555,65 @@ def _run_embodied_assistant_episode(
                         a_utt.delivered_text() if a_utt is not None else a_say
                     )
                     if delivered_a_say.strip():
-                        last_assistant_say = (
-                            f"{last_assistant_say} {delivered_a_say}".strip()
-                            if last_assistant_say
-                            else delivered_a_say
+                        a_dur_s = (
+                            float(getattr(a_utt, "duration_s", 0.0) or 0.0)
+                            if a_utt is not None
+                            else 0.0
                         )
-                        assistant_spoke_this_turn = True
-                        assistant_partial_prefix = ""
-                        if sim_clock.enabled and a_utt is not None and float(getattr(a_utt, "duration_s", 0.0) or 0.0) > 0.0:
-                            a_dur_s = float(a_utt.duration_s)
-                            sim_clock.sim_time_s += a_dur_s
-                            proto._n["assistant_speech_time_s"] = round(
-                                float(proto._n.get("assistant_speech_time_s", 0.0) or 0.0) + a_dur_s,
-                                3,
+                        if sim_clock.enabled and a_utt is not None and a_dur_s > 0.0:
+                            effective_gen_s = gen_s
+                            a_turn_meta: dict[str, Any] = {}
+                            last_ttft_fn = getattr(backend, "last_ttft_s", None)
+                            ttft_s = last_ttft_fn() if callable(last_ttft_fn) else None
+                            if (
+                                bool(getattr(args, "assistant_stream_ttft", False))
+                                and isinstance(ttft_s, (int, float))
+                                and ttft_s > 0.0
+                            ):
+                                effective_gen_s = min(gen_s, float(ttft_s))
+                                a_turn_meta["ttft_s"] = round(float(ttft_s), 4)
+                                a_turn_meta["full_gen_s"] = round(gen_s, 4)
+                            if sim_clock.has_in_flight:
+                                _prev_p = sim_clock.pop_ready_response(tick)
+                                if _prev_p is not None:
+                                    _emit_assistant_delivery(_prev_p[0], _prev_p[1], tick)
+                            sim_clock.schedule_response(
+                                tick=tick,
+                                a_out={
+                                    "mode": a_mode_str,
+                                    "say": delivered_a_say,
+                                    "done": bool(a_done),
+                                },
+                                measured_gen_s=effective_gen_s,
+                                speech_duration_s=a_dur_s,
+                                raw=str(raw or ""),
+                                decision_raw=a_decision_raw,
+                                turn_metadata=a_turn_meta,
+                                heard_at_dispatch=heard_for_cap,
+                                n_frames_at_dispatch=len(a_frames),
+                                audio_utterance=a_utt,
                             )
-                        dlog.utterance("assistant", delivered_a_say, channel="embodied")
+                            if sim_clock.is_delivery_ready():
+                                popped_imm = sim_clock.pop_ready_response(tick)
+                                if popped_imm is not None:
+                                    _emit_assistant_delivery(popped_imm[0], popped_imm[1], tick)
+                        else:
+                            last_assistant_say = (
+                                f"{last_assistant_say} {delivered_a_say}".strip()
+                                if last_assistant_say
+                                else delivered_a_say
+                            )
+                            assistant_spoke_this_turn = True
+                            assistant_partial_prefix = ""
+                            dlog.utterance("assistant", delivered_a_say, channel="embodied")
                     else:
                         dlog.silence("assistant", reason="empty_after_asr")
                 if a_done:
+                    if sim_clock.enabled and sim_clock.has_in_flight:
+                        sim_clock.advance_for_idle_wait()
+                        popped_end = sim_clock.pop_ready_response(tick)
+                        if popped_end is not None:
+                            _emit_assistant_delivery(popped_end[0], popped_end[1], tick)
                     proto._n["mode_done"] = proto._n.get("mode_done", 0) + 1
                     proto._n["declared_at_tick"] = semantic_ticks
                     proto._n["ticks"] = proto._n.get("ticks", 0) + 1
@@ -6578,14 +6728,32 @@ def _run_embodied_assistant_episode(
                                 observation=new_obs,
                                 human_command=cmd,
                             )
-            elif sim_clock.enabled and sim_clock.has_in_flight:
-                sim_clock.advance_for_idle_wait()
+            elif sim_clock.enabled and (sim_clock.has_in_flight or sup_in_flight is not None):
+                wait_s = 0.0
+                if sim_clock.has_in_flight and sup_in_flight is not None:
+                    target_s = min(
+                        sim_clock.in_flight.deliver_at_s,
+                        float(sup_in_flight["ready_at_s"]),
+                    )
+                    wait_s = max(0.0, target_s - sim_clock.sim_time_s)
+                    if wait_s > 0.0:
+                        sim_clock.sim_time_s = target_s
+                        sim_clock.total_idle_wait_s += wait_s
+                elif sim_clock.has_in_flight:
+                    wait_s = sim_clock.advance_for_idle_wait()
+                else:
+                    assert sup_in_flight is not None
+                    target_s = float(sup_in_flight["ready_at_s"])
+                    wait_s = max(0.0, target_s - sim_clock.sim_time_s)
+                    if wait_s > 0.0:
+                        sim_clock.sim_time_s = target_s
+                        sim_clock.total_idle_wait_s += wait_s
                 proto._n["latency_idle_wait_ticks"] = (
                     proto._n.get("latency_idle_wait_ticks", 0) + 1
                 )
                 dlog.marker(
                     "latency_idle_wait",
-                    text="0.00s",
+                    text=f"{wait_s:.2f}s",
                     ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
                 )
 
