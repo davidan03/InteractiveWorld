@@ -1556,6 +1556,22 @@ _UNSPOKEN_YIELD_AUX_QUESTION_RE = re.compile(
     r"|would\s+you\s+like\s+me\s+to\s+(?!do\s+next\b))\b",
     re.IGNORECASE,
 )
+_GENERIC_NEXT_CLAUSE_RE = re.compile(
+    r"\b(?:what(?:'s|\u2019s|\s+is)?\s+next|what\s+now|where\s+next"
+    r"|what\s+should\s+i\s+do\s+next|what\s+would\s+you\s+like\s+me\s+to\s+do\s+next)\b",
+    re.IGNORECASE,
+)
+_UNSPOKEN_YIELD_YESNO_START_RE = re.compile(
+    r"(?:^|[.!?]\s+|,\s+|\u2014\s*|-\s+)"
+    r"(?:is\s+(?:it|that|this|there|the|my|your|a|an)"
+    r"|are\s+(?:you|they|we|there|the|these|those)"
+    r"|does\s+(?:it|that|this|the)"
+    r"|did\s+(?:i|you|that|it)"
+    r"|was\s+(?:it|that|this|the)"
+    r"|were\s+(?:the|these|those)"
+    r"|have\s+(?:i|you))\b",
+    re.IGNORECASE,
+)
 _STREAMING_CUTOFF_PROMPT_RE = re.compile(
     r"\b(?:finish\s+(?:that|your|the)\s+(?:instruction|sentence|thought|direction)"
     r"|cut(?:s|ting)?\s+off|stopped\s+mid|didn['\u2019]t\s+finish|did\s+not\s+finish"
@@ -1589,7 +1605,9 @@ def _requires_unspoken_draft_yield(text: str) -> bool:
         return True
     if _UNSPOKEN_YIELD_AUX_QUESTION_RE.search(cleaned):
         return True
-    if "?" in cleaned and _UNSPOKEN_YIELD_QUESTION_RE.search(cleaned):
+    if _UNSPOKEN_YIELD_YESNO_START_RE.search(cleaned):
+        return True
+    if "?" in cleaned and not _GENERIC_NEXT_CLAUSE_RE.search(cleaned):
         return True
     return False
 _DECLARE_ADDENDUM = """

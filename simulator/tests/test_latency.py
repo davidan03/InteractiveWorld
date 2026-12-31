@@ -4936,6 +4936,13 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             "I turned away from the windows, but the router boxes are out of view now should I turn back.",
             "The shelf is not in view from here.",
             "Can you repeat the brand name.",
+            "Is the sign with the red and white stripes the rice and grains sign you want me to look at?",
+            "is the sign with the red and white, stripes the rice and grains sign you want me to look at.",
+            "Are the bottles on the top shelf the right ones.",
+            "Wait, is this the counter you meant.",
+            "Does the red box go on the left?",
+            "Does the red box go on the left.",
+            "Did you mean the left shelf?",
         ):
             self.assertTrue(
                 _requires_unspoken_draft_yield(must_yield),
@@ -4947,6 +4954,9 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             "I moved to where you said.",
             "I've turned left. What would you like me to do next?",
             "I see the yellow table now.",
+            "Here is the milk.",
+            "That is the counter on the left.",
+            "I placed the box down\u2014what's next?",
         ):
             self.assertFalse(
                 _requires_unspoken_draft_yield(must_not_yield),
