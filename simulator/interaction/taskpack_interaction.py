@@ -1094,6 +1094,7 @@ ASK_HUMAN_CONTROLS: tuple[str, ...] = ("strict", "prompt-only")
 _PRIVATE_OUTCOME_KEYS = frozenset(
     {
         "_visible_object_keys_full",
+        "_visible_object_spatial",
         "assistant_declared_done",
         "completion",
         "completion_contract",
@@ -1213,6 +1214,8 @@ class TaskPackInteractionSpec:
     watch_interventions: tuple[WatchIntervention, ...]
     human_command_qualifiers: tuple[HumanCommandQualifier, ...]
     visual_state_events: tuple[Mapping[str, object], ...]
+    container_keys: tuple[str, ...] = ()
+    surface_keys: tuple[str, ...] = ()
 
     @property
     def human_receives_frames(self) -> bool:
@@ -9316,6 +9319,9 @@ def adapt_taskpack(
             f"{task_id}.runtime.visual_state_events",
         )
     )
+    world = executable.get("world") or {}
+    container_keys = tuple(sorted(str(k) for k in (world.get("containers") or {}).keys()))
+    surface_keys = tuple(sorted(str(k) for k in (world.get("fixtures") or {}).keys()))
     evidence_indices, evidence_fact_ids = _opening_evidence(
         story, len(actions), task_id
     )
@@ -9352,6 +9358,8 @@ def adapt_taskpack(
         watch_interventions=watch_interventions,
         human_command_qualifiers=human_command_qualifiers,
         visual_state_events=visual_state_events,
+        container_keys=container_keys,
+        surface_keys=surface_keys,
     )
 
 

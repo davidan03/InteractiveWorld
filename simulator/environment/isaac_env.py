@@ -403,6 +403,7 @@ class IsaacEnv:
         # The UNtruncated visible set of the CURRENT step, or None when the pass did not run. Under
         # _VIS_GATE this is the person's whole vocabulary, so None must mean "fall back", never "empty".
         self._vis_full: set | None = None
+        self._vis_spatial: dict[str, dict[str, float]] | None = None
         self._vis_gate_fallbacks: int = 0
         # This command's per-goal outcomes, mirroring semantic_env.reports one-verdict-per-Goal but keeping
         # the plain-English ``detail`` the enum throws away. (goal, record) pairs: the goal reference pins
@@ -5812,6 +5813,10 @@ class IsaacEnv:
             obs["_visible_object_keys_full"] = (
                 sorted(visible_keys_full) if visible_keys_full is not None else None
             )
+            vis_spatial = getattr(self, "_vis_spatial", None)
+            obs["_visible_object_spatial"] = (
+                dict(vis_spatial) if isinstance(vis_spatial, dict) else None
+            )
             obs["objects"] = (
                 self._actionable_objects()
             )  # [Verb] <name> keys for the Human agent
@@ -5916,6 +5921,7 @@ class IsaacEnv:
         turned away from -- a gate that leaks one step at a time is worse than no gate, because the
         numbers would look enforced."""
         self._vis_full = None
+        self._vis_spatial = None
         if (
             not self.collect_camera
             or self._vis_mode() == "off"
@@ -5926,6 +5932,7 @@ class IsaacEnv:
             with self._timed("observe.vischeck"):
                 rec = self._vis_compute()
         except Exception as exc:  # noqa: BLE001 - a measurement must never kill a rollout
+            self._vis_spatial = None
             logger.warning("vischeck failed: %s: %s", type(exc).__name__, exc)
             return {"error": f"{type(exc).__name__}: {exc}"}
         logger.info(
@@ -5952,10 +5959,19 @@ class IsaacEnv:
             for key in (self.scene_obj.entities or {})
             if str(key) not in hidden
         )
+        self._vis_spatial = None
         projected = self._visible_names(poses, names) if (poses and names) else []
         containment_hidden = self._vis_containment_hidden(projected)
         vis = [name for name in projected if name not in containment_hidden]
         seen = set(vis)
+        if not poses:
+            self._vis_spatial = None
+        elif isinstance(getattr(self, "_vis_spatial", None), dict):
+            self._vis_spatial = {
+                k: v for k, v in self._vis_spatial.items() if k in seen
+            }
+        else:
+            self._vis_spatial = {}
         # The UNtruncated set, for the ISAAC_VIS_GATE object list. ``visible`` below is capped for the
         # wire and the logs; gating off a capped list would hide whatever sorts after the 32nd name.
         # None, NOT the empty set, when there was no camera pose to test against: an empty set gates the
@@ -6092,6 +6108,7 @@ class IsaacEnv:
         """The subset of ``names`` visible on at least one of ``poses`` (see the section header)."""
         import numpy as np
 
+        self._vis_spatial: dict[str, dict[str, float]] = {}
         aabbs = self.scene_obj.entity_aabbs(names)
         names = [n for n in names if n in aabbs]
         if not names:
@@ -6103,13 +6120,28 @@ class IsaacEnv:
         w = int((self.ctx or {}).get("W", 960))
         h = int((self.ctx or {}).get("Hh", 760))
         hit = np.zeros(len(names), dtype=bool)
-        for pose in poses:
+        last_spatial: dict[int, dict[str, float]] = {}
+        last_idx = len(poses) - 1
+        for idx, pose in enumerate(poses):
             eye, look = pose[:2]
             focal_mm = float(pose[2]) if len(pose) > 2 else None
             hit |= self._vis_frame_hits(
-                eye, look, focal_mm, pts, owner, len(names), grid, w, h
+                eye,
+                look,
+                focal_mm,
+                pts,
+                owner,
+                len(names),
+                grid,
+                w,
+                h,
+                out_spatial=last_spatial if idx == last_idx else None,
             )
-        return [n for n, v in zip(names, hit.tolist()) if v]
+        hit_list = hit.tolist()
+        self._vis_spatial = {
+            names[ei]: info for ei, info in last_spatial.items() if hit_list[ei]
+        }
+        return [n for n, v in zip(names, hit_list) if v]
 
     @staticmethod
     def _vis_samples(aabbs: dict, names: list):
@@ -6132,7 +6164,18 @@ class IsaacEnv:
         return pts.reshape(-1, 3), owner
 
     def _vis_frame_hits(
-        self, eye, look, focal_mm, pts, owner, n_ent: int, grid, w: int, h: int
+        self,
+        eye,
+        look,
+        focal_mm,
+        pts,
+        owner,
+        n_ent: int,
+        grid,
+        w: int,
+        h: int,
+        *,
+        out_spatial: dict[int, dict[str, float]] | None = None,
     ):
         """(n_ent,) bool: which entities are visible in the ONE frame posed at (eye, look)."""
         import numpy as np
@@ -6143,7 +6186,26 @@ class IsaacEnv:
         if cand.size:
             clear = self._vis_wall_clear(eye, pts[cand], grid)
             hit[owner[cand[clear]]] = True
-        return hit & self._vis_apparent_ok(front, ndc, n_ent, w, h)
+        result = hit & self._vis_apparent_ok(front, ndc, n_ent, w, h)
+        if out_spatial is not None:
+            for ei in np.nonzero(result)[0].tolist():
+                s0 = 9 * ei
+                s1 = s0 + 9
+                in_mask = inside[s0:s1] & (dist[s0:s1] <= _VIS_MAX_DIST_M)
+                if not np.any(in_mask):
+                    in_mask = front[s0:s1]
+                if not np.any(in_mask):
+                    continue
+                ndc_pts = ndc[s0:s1][in_mask]
+                dist_pts = dist[s0:s1][in_mask]
+                if not (np.all(np.isfinite(ndc_pts)) and np.all(np.isfinite(dist_pts))):
+                    continue
+                out_spatial[ei] = {
+                    "ndc_x": round(float(np.mean(ndc_pts[:, 0])), 4),
+                    "ndc_y": round(float(np.mean(ndc_pts[:, 1])), 4),
+                    "dist_m": round(float(np.min(dist_pts)), 4),
+                }
+        return result
 
     def _vis_project(self, eye, look, focal_mm, pts, width: int, height: int):
         """Project every point at once -> (front, inside, ndc, dist), each indexed like ``pts``.

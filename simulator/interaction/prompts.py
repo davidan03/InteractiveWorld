@@ -283,7 +283,10 @@ def lookat_probe_enabled() -> bool:
 
 # `item_1`, `unit_c`, `obj_12` -- a roster key with no meaning of its own. `_readable` turns every
 # member of such a family into the same word, so a checklist built from them cannot be spoken.
-_PSEUDO_KEY_RE = re.compile(r"(?:item|unit|obj|part|surf)_[a-z0-9]+", re.I)
+_PSEUDO_KEY_RE = re.compile(
+    r"(?:item|obj|object|container|prop|entity|surf|surface|target|dest|landmark|part|unit)_[a-z0-9_]+",
+    re.I,
+)
 
 
 def assistant_goal(activity: str, checklist: list, authored: str = "") -> str:
@@ -317,7 +320,11 @@ def assistant_goal(activity: str, checklist: list, authored: str = "") -> str:
     # one: `item_1`/`item_2`/`item_3` all collapse to "item", so the three edges render as "put all
     # the items into the unit a; ... into the unit b; ... into the unit c" -- three contradictory
     # orders, and the checklist leaks besides. Say the activity and nothing else.
-    if any(_PSEUDO_KEY_RE.fullmatch(str(g.get("obj") or "")) for g in checklist or []):
+    if any(
+        _PSEUDO_KEY_RE.fullmatch(str(g.get("obj") or ""))
+        or _PSEUDO_KEY_RE.fullmatch(str(g.get("target") or ""))
+        for g in checklist or []
+    ):
         return activity
     seen, phrases = set(), []
     for o, t, prep in pairs:

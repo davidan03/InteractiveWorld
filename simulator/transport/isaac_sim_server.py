@@ -101,6 +101,7 @@ def serialize_observation(obs: dict, *, profile: str = "debug") -> dict:
                 "score": score,
                 "goal": obs.get("goal", []),
                 "_visible_object_keys_full": obs.get("_visible_object_keys_full"),
+                "_visible_object_spatial": obs.get("_visible_object_spatial"),
             }
         )
     if obs.get("frames"):
