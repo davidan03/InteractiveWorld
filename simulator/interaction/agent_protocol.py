@@ -2690,14 +2690,15 @@ class IsaacAgentLoop:
         held = sorted(obs.get("held", []))
         put_verb = str(obs.get("put_verb") or "PutInside")
         vis_only = bool(obs.get("objects_are_visible_only"))
-        desc = obs.get("object_desc") or {}
+        spec_desc = getattr(self, "_spec_object_desc", None) or {}
+        desc = {**spec_desc, **(obs.get("object_desc") or {})}
         if iface == "nl_id_free":
             lines = [f"You are holding: {format_held_nl(held, desc)}."]
             if preempted_walk:
                 pw_nl = format_preempted_walk_nl(preempted_walk, desc)
                 lines.append(
-                    f"NOTE: Your previous movement ({pw_nl}) was interrupted mid-way "
-                    "by the human supervisor. Do not assume you reached that destination; "
+                    f"NOTE: Your previous action ({pw_nl}) was interrupted mid-way "
+                    "by the human supervisor. Do not assume it completed; "
                     "plan from your current view."
                 )
             if suppress_transcript:
@@ -2844,10 +2845,12 @@ class IsaacAgentLoop:
                 return [], say, True
             cmds: list[str] = []
             if scope.strip():
+                spec_desc = getattr(self, "_spec_object_desc", None) or {}
+                merged_desc = {**spec_desc, **(obs.get("object_desc") or {})}
                 res = parse_and_resolve_nl_skills(
                     scope,
                     obs,
-                    obs.get("object_desc") or {},
+                    merged_desc,
                     container_keys=tuple(getattr(self, "_container_keys", ()) or ()),
                     surface_keys=tuple(getattr(self, "_surface_keys", ()) or ()),
                     nav_memory_keys=tuple(getattr(self, "_nav_memory_keys", ()) or ()),

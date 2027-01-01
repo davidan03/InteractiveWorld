@@ -271,28 +271,71 @@ def format_held_nl(
     return ", ".join(items)
 
 
+_PREEMPTED_GERUNDS: dict[str, str] = {
+    "turnon": "turning on",
+    "turnoff": "turning off",
+    "cut": "cutting",
+    "cook": "cooking",
+    "stir": "stirring",
+    "wipe": "wiping",
+    "push": "pushing",
+    "pull": "pulling",
+    "flip": "flipping",
+}
+
+
 def format_preempted_walk_nl(
     preempted_cmd: str,
     object_desc: Mapping[str, str] | None = None,
     *,
     nl_target: str = "",
 ) -> str:
-    """Format an interrupted walk notice without simulator verbs or entity IDs."""
+    """Format an interrupted action notice without simulator verbs or entity IDs."""
     target = str(nl_target or "").strip()
     if target and not find_sim_id_leaks(target):
         return f"moving toward {target}"
     raw = str(preempted_cmd or "").strip()
     if not raw:
-        return "your previous movement"
-    m = _ANGLE_KEY_EXTRACT_RE.search(raw)
-    if m:
-        desc = describe_entity_nl(m.group(1), object_desc)
-        return f"moving toward {desc}"
-    if "forward" in raw.lower():
+        return "your previous action"
+    vm = re.match(r"^\s*\[([A-Za-z]+)\]", raw)
+    verb = vm.group(1).lower() if vm else ""
+    keys = _ANGLE_KEY_EXTRACT_RE.findall(raw)
+    d0 = describe_entity_nl(keys[0], object_desc) if keys else ""
+    d1 = describe_entity_nl(keys[1], object_desc) if len(keys) >= 2 else ""
+    if verb in ("walk", "run"):
+        return f"moving toward {d0}" if d0 else "moving"
+    if verb in ("grab", "pick"):
+        return f"picking up {d0}" if d0 else "picking up an object"
+    if verb in ("put", "puton"):
+        if d0 and d1:
+            return f"placing {d0} on {d1}"
+        return f"placing {d0}" if d0 else "placing an object"
+    if verb == "putinside":
+        if d0 and d1:
+            return f"placing {d0} inside {d1}"
+        return f"placing {d0}" if d0 else "placing an object"
+    if verb in ("putonfloor", "drop"):
+        return f"putting down {d0}" if d0 else "putting down an object"
+    if verb in ("open", "opendoor"):
+        return f"opening {d0}" if d0 else "opening a container"
+    if verb in ("close", "closedoor"):
+        return f"closing {d0}" if d0 else "closing a container"
+    if verb == "pour":
+        if d0 and d1:
+            return f"pouring {d1} into {d0}"
+        return f"pouring {d0}" if d0 else "pouring"
+    if verb == "lookat":
+        return f"looking at {d0}" if d0 else "looking around"
+    if verb in _PREEMPTED_GERUNDS:
+        ger = _PREEMPTED_GERUNDS[verb]
+        return f"{ger} {d0}" if d0 else ger
+    if verb == "forward" or (not verb and "forward" in raw.lower()):
         return "moving forward"
-    if "turn" in raw.lower():
+    if verb.startswith("turn") or (not verb and "turn" in raw.lower()):
         return "turning"
-    return "your previous movement"
+    if d0:
+        return f"moving toward {d0}"
+    return "your previous action"
 
 
 def _scrub_sim_tokens(text: str, object_desc: Mapping[str, str] | None = None) -> str:
@@ -1091,8 +1134,21 @@ def parse_and_resolve_nl_skills(
                     container_keys=container_keys,
                     prefer_containers=False,
                 )
-                if mem_gr.ok or mem_gr.error_kind == "ambiguous":
+                if mem_gr.ok:
                     gr = mem_gr
+                elif mem_gr.error_kind == "ambiguous":
+                    gr = GroundingResult(
+                        ok=False,
+                        query=mem_gr.query,
+                        error_kind="ambiguous",
+                        error_message=(
+                            f"Multiple previously seen '{_safe_query_label(act.arg)}' "
+                            "match from memory, none currently in view; look around "
+                            "or move to see which one you mean."
+                        ),
+                        candidates=mem_gr.candidates,
+                        score=mem_gr.score,
+                    )
             groundings.append(gr)
             if not gr.ok:
                 return NLResolutionResult(

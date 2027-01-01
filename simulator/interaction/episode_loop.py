@@ -6202,6 +6202,21 @@ def _run_embodied_assistant_episode(
 ) -> dict:
     """Mode 2 episode loop: Embodied Assistant acts (FPV); Human supervises (TPV/dual) and interrupts."""
     del activity
+    _raw_spec_desc = getattr(getattr(interaction, "spec", None), "object_descriptions", None)
+    spec_object_desc: dict[str, str] = (
+        {str(k): str(v) for k, v in _raw_spec_desc.items() if k and v}
+        if isinstance(_raw_spec_desc, Mapping)
+        else {}
+    )
+    proto._spec_object_desc = dict(spec_object_desc)
+
+    def _merge_object_desc(cur_obs: dict) -> dict:
+        if not spec_object_desc or not isinstance(cur_obs, Mapping):
+            return cur_obs
+        merged_desc = {**spec_object_desc, **(cur_obs.get("object_desc") or {})}
+        return {**cur_obs, "object_desc": merged_desc}
+
+    obs = _merge_object_desc(obs)
     assistant_goal_text, supervisor_goal_text = _mode2_goal_texts(
         goal_text, interaction, obs
     )
@@ -6330,7 +6345,7 @@ def _run_embodied_assistant_episode(
         env.manip_chunk_s = 0.0
     try:
         for index, pc in enumerate(cmds):
-            obs = env.step(pc)
+            obs = _merge_object_desc(env.step(pc))
             step_failed_reason = ""
             if interaction is not None:
                 failures = [
@@ -7222,6 +7237,7 @@ def _run_embodied_assistant_episode(
                             human_command=executed_cmd,
                         )
                 else:
+                    active_walk_is_manip = is_manip_step
                     pending_step_marker = (executed_cmd, False, "", True)
         elif not mid_walk_stopped:
             if not assistant_queried_this_turn and (
@@ -7377,7 +7393,7 @@ def _run_embodied_assistant_episode(
                 )
 
         if new_obs is not None:
-            obs = new_obs
+            obs = _merge_object_desc(new_obs)
             _note_seen_objects(obs)
             raw_motion_frames = int(
                 (getattr(env, "_counters", None) or {}).get("motion_frames_last", 0)
@@ -7515,13 +7531,32 @@ def _run_embodied_assistant_episode(
             _end_rec = sim_clock.interrupt_in_flight(
                 last_loop_tick, human_say="", reason="assistant_superseded"
             )
-            if _end_rec is not None and audio_channel.enabled:
+            if _end_rec is not None:
                 _end_frac = float(_end_rec.get("played_fraction", 0.0) or 0.0)
-                audio_channel.note_barge_in_truncation(
-                    tick=int(_end_rec.get("dispatched_at_tick", last_loop_tick)),
-                    speaker="assistant",
-                    played_fraction=_end_frac,
-                    cancelled=(_end_frac <= 0.0),
+                _end_disp = _end_rec.get("dispatched_at_tick")
+                _end_phase = str(_end_rec.get("phase") or "")
+                if audio_channel.enabled:
+                    audio_channel.note_barge_in_truncation(
+                        tick=int(_end_disp if _end_disp is not None else last_loop_tick),
+                        speaker="assistant",
+                        played_fraction=_end_frac,
+                        cancelled=(_end_frac <= 0.0),
+                    )
+                if cap is not None:
+                    _end_fields = {
+                        "aborted_at_tick": int(last_loop_tick),
+                        "abort_reason": "assistant_superseded",
+                        "barge_in_phase": _end_phase,
+                        "barge_in_played_fraction": _end_frac,
+                    }
+                    if hasattr(cap, "record_for_turn") and _end_disp is not None:
+                        cap.record_for_turn(int(_end_disp), **_end_fields)
+                    else:
+                        cap.record(**_end_fields)
+                dlog.marker(
+                    "assistant_superseded",
+                    text=f"phase={_end_phase}, played={_end_frac:.2f}",
+                    ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
                 )
     if active_walk_cmd is not None and hasattr(env, "cancel_walk"):
         env.cancel_walk()

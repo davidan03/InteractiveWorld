@@ -3430,6 +3430,166 @@ class EmbodiedAssistantTest(unittest.TestCase):
             utt_aq = adapter.synthesize("Whisper.", speaker="human")
         self.assertAlmostEqual(utt_aq.duration_s, 0.20, places=2)
 
+    def test_gate_c_bc17299_object_desc_walk_to_manip_and_end_flush(self) -> None:
+        from simulator.interaction.io_capture import IOCapture
+
+        fpv = _png_b64((110, 90, 70))
+        tpv = _png_b64((70, 90, 110))
+
+        # Interaction providing authoritative object_descriptions while env omits obs["object_desc"].
+        class _DescSpec:
+            family = "NARRATE"
+            object_descriptions = {
+                "glass_spiked": "water glass, in kitchen 0",
+                "guest_table": "breakfast table, in living room 0",
+                "item_1": "carton of milk, in kitchen 0",
+            }
+            container_keys = ()
+            surface_keys = ("guest_table",)
+            answer_key = ()
+
+            class opening:
+                actions = ()
+                utterances = ()
+                prelude_say = ""
+                continuous_watch = False
+
+        class _DescInteraction:
+            spec = _DescSpec()
+            answer_key = ()
+            instruction_text = "Put the water glass on the breakfast table."
+            opening = _DescSpec.opening
+            embodied_mode = False
+            opening_index = 0
+
+        class _WalkToManipEnv:
+            action_chunk_s = 0.5
+            manip_chunk_s = 0.5
+            _counters = {"motion_frames_last": 6}
+
+            def __init__(self) -> None:
+                self._resumes = 0
+
+            def _obs(self, *, walking: bool = False, manip: bool = False) -> dict:
+                # Deliberately omit "object_desc" to mirror live IsaacEnv.observe().
+                return {
+                    "frames": [fpv],
+                    "frame": fpv,
+                    "tpv_frames": [tpv],
+                    "tpv_frame": tpv,
+                    "frame_segs": ["walk" if walking else "idle"],
+                    "objects": ["glass_spiked", "guest_table", "item_1"],
+                    "objects_are_visible_only": True,
+                    "_visible_object_keys_full": ["glass_spiked", "guest_table", "item_1"],
+                    "_visible_object_spatial": {},
+                    "held": ["glass_spiked"],
+                    "task": "place drink",
+                    "goal": [],
+                    "score": {"success": False, "n_done": 0, "n_total": 1, "progress": 0.0},
+                    "walk_in_progress": walking,
+                    "manip_in_progress": manip,
+                    "reasons": [],
+                }
+
+            def capture_score_baseline(self) -> dict:
+                return {"success": False, "n_done": 0, "n_total": 1, "progress": 0.0}
+
+            def step(self, cmd: str) -> dict:
+                self._resumes = 0
+                return self._obs(walking=True, manip=False)
+
+            def resume_walk(self) -> dict:
+                self._resumes += 1
+                # Walk chunk transitions into manip chunk on first resume.
+                return self._obs(walking=True, manip=True)
+
+            def cancel_walk(self) -> None:
+                pass
+
+        seen_prompts: list[str] = []
+
+        class _CapBackend(_FakeAssistantBackend):
+            def __init__(self, responses, cap):
+                super().__init__(responses)
+                self.io_capture = cap
+
+            def generate(self, messages: list[dict]) -> str:
+                for m in messages:
+                    c = m.get("content")
+                    if isinstance(c, list):
+                        for p in c:
+                            if isinstance(p, dict) and p.get("type") == "text":
+                                seen_prompts.append(str(p.get("text") or ""))
+                return super().generate(messages)
+
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(
+            [
+                "$silent$",
+                "$silent$",
+                "$interrupt$ Stop placing that right now!",
+                "$silent$",
+                "$silent$",
+            ]
+        ) as sup:
+            env = _WalkToManipEnv()
+            proto = _make_proto(sup.url, max_ticks=4)
+            cap = IOCapture(Path(tmp) / "io", tag="bc17299_reg", meta={})
+            backend = _CapBackend(
+                [
+                    '<reasoning>Place glass.</reasoning><action>place("on the breakfast table")</action><speak>Going to place it now.</speak>',
+                    '<reasoning>Stop and look.</reasoning><action>pick("carton of milk")</action><speak>Still in flight at exit time.</speak>',
+                    '<reasoning>Hold on.</reasoning><action>look_around()</action><speak>Another long utterance in flight at exit.</speak>',
+                ],
+                cap,
+            )
+            args = _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=1.0,
+                action_chunk_s=0.5,
+                tts_mode="estimated",
+            )
+            args.manip_chunk_s = 0.5
+            args.assistant_object_interface = "nl_id_free"
+            args.human_persona = ""
+            dlog_path = Path(tmp) / "bc17299_reg.json"
+            dlog = DialogueLog(dlog_path)
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    env,
+                    proto,
+                    backend,
+                    dlog,
+                    args,
+                    env._obs(),
+                    goal_text="Put the water glass on the breakfast table.",
+                    interaction=_DescInteraction(),
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+
+            # Bug #1: spec.object_descriptions merged -> "water glass" (no "spiked" leak) & anonymized item_1 works.
+            self.assertTrue(any("You are holding: water glass." in p for p in seen_prompts), seen_prompts)
+            self.assertFalse(any("spiked" in p.lower() for p in seen_prompts), seen_prompts)
+            # Bug #2: walk->manip chunk transition classified as manip_preempted, NOT walk_preempted.
+            self.assertEqual(proto._n.get("manip_preempted", 0), 1)
+            self.assertEqual(proto._n.get("walk_preempted", 0), 0)
+            # Bug #3: verb-aware preemption notice uses "placing water glass on breakfast table", not "moving toward glass".
+            self.assertTrue(
+                any("placing water glass on breakfast table" in p for p in seen_prompts),
+                seen_prompts,
+            )
+            self.assertFalse(
+                any("moving toward glass" in p for p in seen_prompts),
+                seen_prompts,
+            )
+            # Bug #4: end-of-episode in-flight flush matches dialogue marker + io_capture abort metadata.
+            counters = bel.eval_counters(proto, backend)
+            ev_list = json.loads(dlog_path.read_text(encoding="utf-8"))["events"]
+            sup_markers = [e for e in ev_list if e.get("marker") == "assistant_superseded"]
+            self.assertEqual(len(sup_markers), len(counters["latency_superseded"]))
+            self.assertGreaterEqual(len(sup_markers), 1)
+            aborted_turns = [t for t in cap.turns if t.get("abort_reason") == "assistant_superseded"]
+            self.assertEqual(len(aborted_turns), len(counters["latency_superseded"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1137,6 +1137,56 @@ class NLResolutionTest(unittest.TestCase):
         )
         self.assertLess(abs(env_ord._vis_spatial["near_plane"]["ndc_y"]), 5.0)
 
+    def test_gate_c_bc17299_preempted_action_verbs_and_memory_ambiguity(self) -> None:
+        desc = {
+            "glass_spiked": "water glass",
+            "guest_table": "breakfast table",
+            "fridge_1": "silver fridge",
+            "item_1": "carton of milk",
+            "door_1": "pantry door",
+            "adult_counter": "countertop",
+            "drink_counter": "countertop",
+        }
+        self.assertEqual(
+            format_preempted_walk_nl("[Put] <glass_spiked> (1) <guest_table> (1)", desc),
+            "placing water glass on breakfast table",
+        )
+        self.assertEqual(
+            format_preempted_walk_nl("[PutInside] <item_1> (1) <fridge_1> (1)", desc),
+            "placing carton of milk inside silver fridge",
+        )
+        self.assertEqual(
+            format_preempted_walk_nl("[Grab] <item_1> (1)", desc),
+            "picking up carton of milk",
+        )
+        self.assertEqual(
+            format_preempted_walk_nl("[Open] <door_1> (1)", desc),
+            "opening pantry door",
+        )
+        self.assertEqual(
+            format_preempted_walk_nl("[Close] <door_1> (1)", desc),
+            "closing pantry door",
+        )
+        self.assertEqual(
+            format_preempted_walk_nl("[Walk] <guest_table> (1)", desc),
+            "moving toward breakfast table",
+        )
+        self.assertEqual(format_preempted_walk_nl("[Forward] 3", desc), "moving forward")
+        self.assertEqual(format_preempted_walk_nl("[TurnLeft] 90", desc), "turning")
+
+        # nav_memory_keys ambiguity MUST NOT claim off-screen entities "are visible"
+        res_mem = parse_and_resolve_nl_skills(
+            'go_to("counter")',
+            {"_visible_object_keys_full": ["guest_table"], "_visible_object_spatial": {}},
+            desc,
+            nav_memory_keys=("adult_counter", "drink_counter"),
+        )
+        self.assertEqual(res_mem.sim_commands, ())
+        self.assertEqual(res_mem.grounding_results[0].error_kind, "ambiguous")
+        self.assertNotIn("are visible", res_mem.error_message.lower())
+        self.assertIn("memory", res_mem.error_message.lower())
+        self.assertIn("look around", res_mem.error_message.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
