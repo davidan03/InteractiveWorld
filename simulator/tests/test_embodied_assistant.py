@@ -3627,6 +3627,72 @@ class EmbodiedAssistantTest(unittest.TestCase):
             aborted_turns = [t for t in cap.turns if t.get("abort_reason") == "assistant_superseded"]
             self.assertEqual(len(aborted_turns), len(counters["latency_superseded"]))
 
+    def test_mode2_disables_and_restores_ego_lock_without_affecting_mode1(self) -> None:
+        import sys
+        import types
+        from unittest import mock
+
+        from simulator.interaction import episode_loop as bel
+
+        # Wrapper disables ego_lock_enabled during Mode-2 loop and restores it on exit (even on raise)
+        class _FakeEgoEnv:
+            def __init__(self) -> None:
+                self._ego_lock_enabled = True
+                self.history: list[bool] = []
+
+            def set_ego_lock_enabled(self, enabled: bool) -> None:
+                self._ego_lock_enabled = bool(enabled)
+                self.history.append(self._ego_lock_enabled)
+
+        env = _FakeEgoEnv()
+        observed_during: list[bool] = []
+
+        def _boom(*_a: object, **_kw: object) -> dict:
+            observed_during.append(env._ego_lock_enabled)
+            raise RuntimeError("boom")
+
+        with mock.patch.object(bel, "_run_embodied_assistant_episode_impl", _boom):
+            with self.assertRaises(RuntimeError):
+                bel._run_embodied_assistant_episode(
+                    env, None, None, None, None, {}  # type: ignore[arg-type]
+                )
+        self.assertEqual(observed_during, [False])
+        self.assertTrue(env._ego_lock_enabled)
+        self.assertEqual(env.history, [False, True])
+
+        # Verify semantic_executor._assert_ego_unlocked directly when numpy & SMPLH assets are available
+        try:
+            from simulator.physical_world import semantic_executor as se
+        except (ModuleNotFoundError, RuntimeError) as exc:
+            self.skipTest(f"semantic_executor unavailable in this env: {exc}")
+
+        # Mode 1 default (ego_lock_enabled=True) still raises PATH_BLOCKED after ego_locked=True
+        fake_ego_route = types.SimpleNamespace(EGO_ARRIVE_M=1.25)
+        scene = types.SimpleNamespace(ego_delivery={"adult_counter": (0.0, 0.0)})
+        goal = se.Goal(
+            se.Primitive.NAVIGATE_TO,
+            target_key="adult_counter",
+            target_xy=(4.0, 4.0),
+        )
+        with mock.patch.dict(sys.modules, {"ego_route": fake_ego_route}):
+            st_mode1 = se.SchedState(
+                root_xy=(4.0, 4.0), root_yaw=0.0, stand_z=0.0, floor_z=0.0, ego_locked=True
+            )
+            with self.assertRaises(se.PrimitiveFailure) as ctx:
+                se._assert_ego_unlocked(scene, st_mode1, goal, force_straight=False)
+            self.assertEqual(ctx.exception.reason, se.PrimitiveError.PATH_BLOCKED)
+
+            # Mode 2 (ego_lock_enabled=False) bypasses the ego_delivery carry lock cleanly
+            st_mode2 = se.SchedState(
+                root_xy=(4.0, 4.0),
+                root_yaw=0.0,
+                stand_z=0.0,
+                floor_z=0.0,
+                ego_locked=True,
+                ego_lock_enabled=False,
+            )
+            se._assert_ego_unlocked(scene, st_mode2, goal, force_straight=False)
+
 
 if __name__ == "__main__":
     unittest.main()

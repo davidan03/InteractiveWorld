@@ -648,6 +648,73 @@ class AuditV2BatchTest(unittest.TestCase):
             self.assertEqual(sh, 0)
             self.assertEqual(sa, 1)
 
+    def test_audit_skips_missing_av_only_when_zero_delivered_audio_and_raw_cfr_ok(self) -> None:
+        ff = audit_v2_batch.find_ffmpeg()
+        if not ff:
+            self.skipTest("ffmpeg not found")
+        import subprocess
+
+        def _run_case(*, asst_utt: int, write_raw: bool) -> list[str]:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                arm = root / "m2" / "01_mode2_embodied"
+                worker = arm / "workers" / "gpu_0_0"
+                vids = arm / "videos"
+                worker.mkdir(parents=True)
+                vids.mkdir(parents=True)
+                tag = "IW_m2_WATCH-16003_model_s0"
+                if write_raw:
+                    raw = vids / f"{tag}_observation.mp4"
+                    subprocess.run(
+                        [
+                            ff, "-nostdin", "-y", "-v", "error",
+                            "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=12:d=1",
+                            "-c:v", "libx264", "-t", "1",
+                            str(raw),
+                        ],
+                        check=True,
+                    )
+                (worker / f"{tag}_taskpack_eval.json").write_text(
+                    json.dumps(
+                        {
+                            "tag": tag,
+                            "task_id": "WATCH-16003",
+                            "eval_valid": True,
+                            "native_taskpack_outcome": {"strict_success": False},
+                            "counters": {
+                                "stop_reason": "supervisor_done",
+                                "audio": {
+                                    "assistant_utterances": asst_utt,
+                                    "human_utterances": 0,
+                                },
+                                "latency": {"sim_time_s": 0.5, "mean_inference_latency_s": 0.0},
+                                "latency_barge_ins": [],
+                                "latency_self_aborts": [],
+                            },
+                            "human_action_trace": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (worker / "results.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "tag": tag,
+                            "episode_valid": True,
+                            "eval_valid": True,
+                            "io_capture": {"capture_errors": [], "turns": []},
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                report = audit_v2_batch.audit_roots([root], check_cfr=True, require_av=True)
+                return report["episodes"][0]["bug_flags"]
+
+        self.assertEqual(_run_case(asst_utt=0, write_raw=True), [])
+        self.assertIn("missing_av_mp4", _run_case(asst_utt=1, write_raw=True))
+        self.assertIn("missing_av_mp4", _run_case(asst_utt=0, write_raw=False))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6201,6 +6201,40 @@ def _run_embodied_assistant_episode(
     interaction: Any | None = None,
 ) -> dict:
     """Mode 2 episode loop: Embodied Assistant acts (FPV); Human supervises (TPV/dual) and interrupts."""
+    _prev_ego_lock = getattr(env, "_ego_lock_enabled", True)
+    if hasattr(env, "set_ego_lock_enabled"):
+        env.set_ego_lock_enabled(False)
+    try:
+        return _run_embodied_assistant_episode_impl(
+            env,
+            proto,
+            backend,
+            dlog,
+            args,
+            obs,
+            goal_text=goal_text,
+            activity=activity,
+            task_id=task_id,
+            interaction=interaction,
+        )
+    finally:
+        if hasattr(env, "set_ego_lock_enabled"):
+            env.set_ego_lock_enabled(_prev_ego_lock)
+
+
+def _run_embodied_assistant_episode_impl(
+    env: Any,
+    proto: IsaacAgentLoop,
+    backend: Any,
+    dlog: Any,
+    args: argparse.Namespace,
+    obs: dict,
+    goal_text: str = "",
+    activity: str = "",
+    task_id: str = "",
+    interaction: Any | None = None,
+) -> dict:
+    """Inner Mode 2 loop with ego-lock disabled for autonomous navigation."""
     del activity
     _raw_spec_desc = getattr(getattr(interaction, "spec", None), "object_descriptions", None)
     spec_object_desc: dict[str, str] = (

@@ -316,6 +316,7 @@ class SchedState:
     # to the ego channel and a NAMED navigate may no longer carry it across the room (see
     # produce_navigate). Stays False for every program that never issues [Forward]/[Turn*].
     ego_locked: bool = False
+    ego_lock_enabled: bool = True
 
 
 # =====================================================================================================
@@ -1035,7 +1036,7 @@ def _assert_ego_unlocked(
     never planned) the target itself is the reference, which is the strict reading.
 
     Inert for every program with no ego verb, and for ``produce_forward``'s own straight leg."""
-    if force_straight or not st.ego_locked or goal.target_xy is None:
+    if force_straight or not st.ego_lock_enabled or not st.ego_locked or goal.target_xy is None:
         return
     import ego_route
 
@@ -16376,9 +16377,10 @@ def produce_forward(
     that does not clear raises PATH_BLOCKED carrying how far WAS clear. No frames are emitted: the human
     does not move, the episode scores a real failure, and no geometry is ever crossed. The walk itself is
     produce_navigate's proven straight leg (depart beat, distance-phased gait, carry threading)."""
-    st.ego_locked = (
-        True  # BEFORE the clearance check: a FAILED leg must not leave a teleport open
-    )
+    if st.ego_lock_enabled:
+        st.ego_locked = (
+            True  # BEFORE the clearance check: a FAILED leg must not leave a teleport open
+        )
     dist = float((goal.meta or {}).get("dist_m", FORWARD_STEP_M))
     if dist <= 0.0:
         raise PrimitiveFailure(
@@ -16417,7 +16419,8 @@ def produce_turn(
     world-north instead of rotating it."""
     import nav_planner
 
-    st.ego_locked = True
+    if st.ego_lock_enabled:
+        st.ego_locked = True
     dyaw = float((goal.meta or {}).get("turn_deg", TURN_DEG))
     base = _manip(rig, getattr(rig, "arm_rest", rig.arm_grasp), 0.0, 0.0)
     frames = nav_planner.turn_in_place(

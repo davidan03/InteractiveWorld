@@ -302,6 +302,7 @@ class IsaacEnv:
         self._last_tpv_rgb = None
         self._tpv_cam_state: dict = {}
         self._active_walk: _ActiveWalkCursor | None = None
+        self._ego_lock_enabled: bool = True
         # render_obs: attach a per-observation egocentric FPV frame (pixels). Off by default (the symbolic
         # smokes/determinism test stay cheap -- no RTX warmup); the RL sim-server turns it ON. A multimodal
         # obs also gives Qwen3-VL a valid image_grid_thw/mrope (a text-only actor forward crashes).
@@ -739,6 +740,18 @@ class IsaacEnv:
     def has_active_walk(self) -> bool:
         return self._active_walk is not None
 
+    def _sync_ego_lock_state(self) -> None:
+        st = getattr(self.env, "st", None) if self.env is not None else None
+        if st is None:
+            return
+        st.ego_lock_enabled = self._ego_lock_enabled
+        if not self._ego_lock_enabled:
+            st.ego_locked = False
+
+    def set_ego_lock_enabled(self, enabled: bool) -> None:
+        self._ego_lock_enabled = bool(enabled)
+        self._sync_ego_lock_state()
+
     def open(self) -> dict:
         """Boot + build + settle + validate the scene ONCE, then snapshot the pristine start state."""
         import episode_runtime  # heavy (pulls torch + the whole render stack); import at call time
@@ -783,6 +796,7 @@ class IsaacEnv:
                 }
             self._fk_clear()
             self._active_walk = None
+            self._sync_ego_lock_state()
             self._render_seg_start_poses = None
             self._temporal_reset_pending = True
             self._dynamic_render_proxy = None
@@ -829,6 +843,7 @@ class IsaacEnv:
             self._clock_started = False
             self._seg_start = None  # motion cleared -> tick-0 obs renders the start frame, not a segment
             self._active_walk = None
+            self._sync_ego_lock_state()
             self._tpv_frames = []
             self._last_tpv_rgb = None
             self._tpv_cam_state = {}
@@ -950,6 +965,7 @@ class IsaacEnv:
             self._clock_started = False
             self._seg_start = None
             self._active_walk = None
+            self._sync_ego_lock_state()
             self._tpv_frames = []
             self._last_tpv_rgb = None
             self._tpv_cam_state = {}

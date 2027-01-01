@@ -395,6 +395,8 @@ def sanitize_action_error_nl(
         return "You are already at that location."
     if "out_of_reach" in low or "out of reach" in low or "cannot reach" in low or "too far" in low:
         return "That target is out of reach; move closer first."
+    if "ego-guided" in low or "may not be carried" in low:
+        return "You are too far from that target; move closer first."
     if "not_visible" in low or "not visible" in low or "unseen" in low:
         return "That target is not clearly visible; look around or move closer."
     if "already_holding" in low or "already holding" in low or "hands full" in low or "hand is full" in low:
@@ -410,7 +412,18 @@ def sanitize_action_error_nl(
     if "human_action_" in low or "commandparseerror" in low or ("parse" in low and "error" in low):
         return "Action format was not recognized; use one of the listed skills."
     cleaned = _scrub_sim_tokens(raw, object_desc)
-    if find_sim_id_leaks(cleaned):
+    cleaned_low = cleaned.lower()
+    if (
+        find_sim_id_leaks(cleaned)
+        or "guidance was" in cleaned_low
+        or "m short" in cleaned_low
+        or "(budget" in cleaned_low
+        or "budget " in cleaned_low
+        or "at and it is at" in cleaned_low
+        or "'action " in cleaned_low
+    ):
+        if nl_action and not find_sim_id_leaks(nl_action):
+            return f"Could not complete {nl_action}."
         return "Could not complete that action."
     if nl_action and not find_sim_id_leaks(nl_action) and not cleaned:
         return f"Could not complete {nl_action}."

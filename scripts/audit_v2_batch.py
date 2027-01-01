@@ -701,14 +701,84 @@ def audit_episode(
 
     av_info: dict[str, Any] = {"av_present": False}
     if require_av or av_candidates:
-        av_info, av_flags = _audit_av(
-            av_candidates[0] if av_candidates else None,
-            srt_candidates[0] if srt_candidates else None,
-            sim_time_s=sim_time_s,
-            ffmpeg_bin=ffmpeg_bin,
-            check_cfr=check_cfr,
+        aud_meta = counters.get("audio")
+        no_delivered_audio = (
+            isinstance(aud_meta, dict)
+            and int(aud_meta.get("assistant_utterances") or 0) == 0
+            and int(aud_meta.get("human_utterances") or 0) == 0
         )
-        flags.extend(av_flags)
+        raw_candidates: list[Path] = []
+        if not av_candidates and (arm_dir / "videos").is_dir():
+            raw_candidates = [
+                p
+                for p in sorted((arm_dir / "videos").glob(f"*{tag}*.mp4"))
+                if not p.name.endswith("_av.mp4")
+            ]
+            if not raw_candidates and task_id:
+                raw_candidates = [
+                    p
+                    for p in sorted((arm_dir / "videos").glob(f"*{task_id}*.mp4"))
+                    if not p.name.endswith("_av.mp4")
+                ]
+        if not av_candidates and no_delivered_audio and raw_candidates:
+            raw_mp4 = raw_candidates[0]
+            av_info = {
+                "av_present": False,
+                "av_skipped_no_audio": True,
+                "raw_path": str(raw_mp4),
+                "cfr_ok": None,
+                "n_frames": None,
+                "first_pts": None,
+                "pts_diffs": None,
+                "subtitle_match": None,
+            }
+            if not ffmpeg_bin:
+                flags.append("ffmpeg_missing")
+            elif check_cfr:
+                crc = subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-nostdin",
+                        "-i",
+                        str(raw_mp4),
+                        "-map",
+                        "0:v:0",
+                        "-f",
+                        "framecrc",
+                        "-",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                ).stdout
+                pts = [
+                    int(l.split(",")[2].strip())
+                    for l in crc.splitlines()
+                    if l.startswith("0,")
+                ]
+                diffs = (
+                    sorted({b - a for a, b in zip(pts, pts[1:])})
+                    if len(pts) > 1
+                    else []
+                )
+                av_info["n_frames"] = len(pts)
+                av_info["first_pts"] = pts[0] if pts else None
+                av_info["pts_diffs"] = diffs
+                cfr_ok = bool(pts) and pts[0] == 0 and (len(pts) == 1 or diffs == [1])
+                av_info["cfr_ok"] = cfr_ok
+                if not cfr_ok:
+                    flags.append(
+                        f"av_non_cfr(first={av_info['first_pts']},diffs={diffs[:5]})"
+                    )
+        else:
+            av_info, av_flags = _audit_av(
+                av_candidates[0] if av_candidates else None,
+                srt_candidates[0] if srt_candidates else None,
+                sim_time_s=sim_time_s,
+                ffmpeg_bin=ffmpeg_bin,
+                check_cfr=check_cfr,
+            )
+            flags.extend(av_flags)
 
     return {
         "tag": tag,

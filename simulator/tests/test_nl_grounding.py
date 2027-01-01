@@ -1187,6 +1187,30 @@ class NLResolutionTest(unittest.TestCase):
         self.assertIn("memory", res_mem.error_message.lower())
         self.assertIn("look around", res_mem.error_message.lower())
 
+    def test_sanitize_action_error_blocks_ego_guided_leak(self) -> None:
+        raw = (
+            "Your last command '[Walk] <adult_counter> (1)' did NOT fully succeed "
+            "(ego-guided body may not be carried to <adult_counter> (1) (1.20,3.40): "
+            "the guidance was to leave it at (0.00,0.00) and it is at (3.00,3.00), "
+            "4.24 m short (budget 1.25 m))."
+        )
+        out = sanitize_action_error_nl(
+            raw,
+            nl_action='go_to("kitchen counter")',
+            object_desc={"adult_counter": "countertop"},
+        )
+        self.assertEqual(out, "You are too far from that target; move closer first.")
+        # Fallback filter catches broken internal fragments even without ego-guided wording
+        raw2 = (
+            "Your last command 'action countertop ' did NOT fully succeed "
+            "(the guidance was to leave it at and it is at , 4.24 m short (budget 1.25 m))."
+        )
+        out2 = sanitize_action_error_nl(raw2, nl_action='go_to("kitchen counter")')
+        self.assertEqual(out2, 'Could not complete go_to("kitchen counter").')
+        self.assertNotIn("guidance was", out2.lower())
+        self.assertNotIn("budget", out2.lower())
+        self.assertNotIn("m short", out2.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
