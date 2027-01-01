@@ -103,12 +103,21 @@ class HumanFidelityTest(unittest.TestCase):
                             "counters": {
                                 "role_mode": "embodied_assistant",
                                 "supervisor_calls": 4,
+                                "supervisor_interrupt": 1,
+                                "supervisor_error": 0,
+                                "supervisor_silence": 2,
+                                "supervisor_done": 1,
                                 "walk_preempted": 1,
                                 "manip_preempted": 1,
                                 "nl_grounding_ok": 3,
                                 "nl_grounding_fail": 1,
                                 "latency": {"sim_time_s": 20.0},
                             },
+                            "human_action_trace": [
+                                {"command": "[Walk] <mug> (1)", "result": "in_progress", "is_chunk": True},
+                                {"command": "[Walk] <mug> (1)", "result": "succeeded", "is_chunk": False},
+                                {"command": "[Grab] <mug> (1)", "result": "failed", "is_chunk": False},
+                            ],
                             "transcript": [
                                 {"supervisor_mode": "done", "supervisor_say": ""},
                             ],
@@ -133,6 +142,7 @@ class HumanFidelityTest(unittest.TestCase):
             self.assertAlmostEqual(res["preemptions_per_ep"], 2.0, places=3)
             self.assertAlmostEqual(res["nl_grounding_ok_rate"], 0.75, places=3)
             self.assertAlmostEqual(res["key_leak_rate"], 0.5, places=3)
+            self.assertAlmostEqual(res["act_ok_rate"], 0.5, places=3)
             self.assertAlmostEqual(res["by_assistant"]["model_a"], 0.25, places=3)
             self.assertAlmostEqual(res["by_assistant"]["model_b"], 0.75, places=3)
 

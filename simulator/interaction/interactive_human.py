@@ -312,7 +312,15 @@ document.getElementById("supInterruptBtn").onclick = () => submitSupervisor("int
 document.getElementById("supErrorBtn").onclick = () => submitSupervisor("error");
 document.getElementById("supDoneBtn").onclick = () => submitSupervisor("done");
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.ctrlKey || e.target.id === "actionInput" || e.target.id === "speakInput")) {
+  const isMode2 = document.getElementById("mode2Panel").style.display !== "none";
+  if (e.key === "Enter" && e.ctrlKey) {
+    e.preventDefault();
+    if (isMode2) {
+      submitSupervisor(document.getElementById("supSpeakInput").value.trim() ? "interrupt" : "silent");
+    } else {
+      submitTurn(false);
+    }
+  } else if (e.key === "Enter" && (e.target.id === "actionInput" || e.target.id === "speakInput")) {
     e.preventDefault(); submitTurn(false);
   } else if (e.key === "Enter" && e.target.id === "supSpeakInput") {
     e.preventDefault(); submitSupervisor("interrupt");

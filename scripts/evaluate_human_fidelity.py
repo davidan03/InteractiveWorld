@@ -184,6 +184,9 @@ def _collect_eval_files(patterns: list[str]) -> list[str]:
             if p.is_file() and p.name.endswith("_eval.json") and not p.name.endswith("_taskpack_eval.json"):
                 found.add(str(p))
             elif p.is_dir():
+                for c in glob.glob(str(p / "*" / "*" / "workers" / "*" / "*_eval.json")):
+                    if not c.endswith("_taskpack_eval.json"):
+                        found.add(c)
                 for c in glob.glob(str(p / "*" / "workers" / "*" / "*_eval.json")):
                     if not c.endswith("_taskpack_eval.json"):
                         found.add(c)
@@ -212,13 +215,20 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
         rel = ev.get("release_rubric_outcome") or {}
         native = ev.get("native_taskpack_outcome") or {}
 
-        n_act = len(hat)
-        n_act_ok = sum(1 for s in hat if str(s.get("result") or "") == "succeeded")
-        n_act_fail = sum(1 for s in hat if str(s.get("result") or "") in {"failed", "rejected"})
+        hat_completed = [
+            s
+            for s in hat
+            if not bool(s.get("is_chunk")) and str(s.get("result") or "") != "in_progress"
+        ]
+        n_act = len(hat_completed)
+        n_act_ok = sum(1 for s in hat_completed if str(s.get("result") or "") == "succeeded")
+        n_act_fail = sum(
+            1 for s in hat_completed if str(s.get("result") or "") in {"failed", "rejected"}
+        )
         # Detect consecutive duplicate commands
         n_repeat_cmd = 0
         prev_cmd = ""
-        for s in hat:
+        for s in hat_completed:
             cmd = str(s.get("command") or "").strip()
             if cmd and cmd == prev_cmd and str(s.get("result") or "") != "succeeded":
                 n_repeat_cmd += 1
@@ -235,8 +245,18 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
         n_stub_cot = 0
         if is_mode2:
             sup_turns = [t for t in transcript if "supervisor_mode" in t]
-            n_model_turns = int(counters.get("supervisor_calls") or len(sup_turns))
-            n_valid_xml = n_model_turns
+            _dir_keys = (
+                "supervisor_interrupt",
+                "supervisor_error",
+                "supervisor_silence",
+                "supervisor_done",
+            )
+            _dir_sum = sum(int(counters.get(k) or 0) for k in _dir_keys)
+            n_model_turns = int(counters.get("supervisor_calls") or _dir_sum or len(sup_turns))
+            if any(k in counters for k in _dir_keys):
+                n_valid_xml = _dir_sum
+            else:
+                n_valid_xml = len(sup_turns)
             dlg_path = Path(p.removesuffix("_eval.json") + "_dialogue.json")
             sup_utts: list[str] = []
             if dlg_path.is_file():

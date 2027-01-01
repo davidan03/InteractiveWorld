@@ -935,8 +935,8 @@ def _print_report(report: dict[str, Any]) -> None:
             f"| {s['mean_inf_lat_s']:.2f} | {s['barge_ins']} | {b2} "
             f"| {s['talk_over_count']} ({s['total_talk_over_s']:.1f}s) | {s['flagged']} |"
         )
-    print("\n| Task | Stop | SubGoals | dMCR | CapErr | Recheck | NullMode | Redeliv | BackJmp | CFR | SubMatch | Flags |")
-    print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :--- |")
+    print("\n| Task | Tag | Stop | SubGoals | dMCR | CapErr | Recheck | NullMode | Redeliv | BackJmp | CFR | SubMatch | Flags |")
+    print("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :--- |")
     for e in report["episodes"]:
         sg = e.get("sub_goals_display") or (
             f"{e['n_sub_goals_ok']}/{e['n_sub_goals']}" if e["n_sub_goals"] is not None else "—"
@@ -946,7 +946,7 @@ def _print_report(report: dict[str, Any]) -> None:
         sub = "OK" if av.get("subtitle_match") is True else ("FAIL" if av.get("subtitle_match") is False else "—")
         flags = ", ".join(e["bug_flags"]) if e["bug_flags"] else "CLEAN"
         print(
-            f"| {e['task_id']} | {e['stop_reason']} | {sg} | {e['delta_mcr']*100:.0f}% "
+            f"| {e['task_id']} | {e.get('tag') or '—'} | {e['stop_reason']} | {sg} | {e['delta_mcr']*100:.0f}% "
             f"| {e['capture_errors']} | {e['rechecks']} | {len(e['unexplained_null_mode'])} "
             f"| {e['interval_redeliveries']} | {e['backward_jumps']} | {cfr} | {sub} | {flags} |"
         )

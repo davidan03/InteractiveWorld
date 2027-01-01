@@ -3920,6 +3920,48 @@ class EmbodiedAssistantTest(unittest.TestCase):
                 i for i, e in enumerate(events) if e.get("kind") == "utterance" and e.get("speaker") == "human"
             )
             self.assertLess(asst_idx, hum_idx)
+            self.assertTrue(any(e.get("marker") == "supervisor_think_wait" for e in events))
+
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(
+            ["$silent$", "$done$"]
+        ) as sup:
+            dlog_path = Path(tmp) / "tb_done.json"
+            dlog = DialogueLog(dlog_path)
+            proto = _make_proto(sup.url, max_ticks=3)
+            backend = _FakeAssistantBackend(
+                [
+                    "<reasoning>Announce.</reasoning><action>forward(1)</action><speak>I am walking straight ahead toward the kitchen table now.</speak>",
+                    "<reasoning>Wait.</reasoning><action>look_around()</action><speak></speak>",
+                ]
+            )
+            args = _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=1.0,
+                action_chunk_s=0.0,
+                barge_in=False,
+                tts_mode="estimated",
+            )
+            args.simultaneous_talk_over = False
+            args.streaming_speech = False
+            args.manip_chunk_s = 0.0
+            args.assistant_object_interface = "nl_id_free"
+            args.human_persona = ""
+            obs0 = {"frames": [f_b64], "held": [], "score": {"success": False}}
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    _StepEnv(), proto, backend, dlog, args, obs0, goal_text="Walk to table."
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+            counters = bel.eval_counters(proto, backend)
+            self.assertEqual(proto._stop_reason, "supervisor_done")
+            self.assertEqual(counters["latency"]["barge_in_count"], 0)
+            self.assertEqual(len(counters.get("latency_superseded") or []), 0)
+            events = json.loads(dlog_path.read_text(encoding="utf-8"))["events"]
+            asst_idx = next(
+                i for i, e in enumerate(events) if e.get("kind") == "utterance" and e.get("speaker") == "assistant"
+            )
+            done_idx = next(i for i, e in enumerate(events) if e.get("marker") == "supervisor_done")
+            self.assertLess(asst_idx, done_idx)
 
 
 if __name__ == "__main__":

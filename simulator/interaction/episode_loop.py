@@ -7008,6 +7008,18 @@ def _run_embodied_assistant_episode_impl(
             assistant_partial_prefix = ""
             assistant_spoke_this_turn = False
             if sup_out.get("done"):
+                if (
+                    sim_clock.enabled
+                    and sim_clock.has_in_flight
+                    and not sim_clock.config.simultaneous_talk_over
+                    and not sim_clock.config.barge_in
+                    and sim_clock.config.action_chunk_s <= 0.0
+                    and sim_clock.config.manip_chunk_s <= 0.0
+                ):
+                    sim_clock.advance_for_idle_wait()
+                    popped_tb_done = sim_clock.pop_ready_response(tick)
+                    if popped_tb_done is not None:
+                        _emit_assistant_delivery(popped_tb_done[0], popped_tb_done[1], tick)
                 proto._stop_reason = "supervisor_done"
                 proto._n["declared_at_tick"] = semantic_ticks
                 proto._n["raw_declared_at_tick"] = tick
@@ -7058,7 +7070,16 @@ def _run_embodied_assistant_episode_impl(
                                 _emit_assistant_delivery(popped_tb[0], popped_tb[1], tick)
                         if sup_delay_s > 0.0:
                             sim_clock.sim_time_s += sup_delay_s
-                            sim_clock.total_idle_wait_s += sup_delay_s
+                            proto._n["supervisor_think_wait_s"] = round(
+                                float(proto._n.get("supervisor_think_wait_s", 0.0) or 0.0)
+                                + sup_delay_s,
+                                3,
+                            )
+                            dlog.marker(
+                                "supervisor_think_wait",
+                                text=f"{sup_delay_s:.2f}s",
+                                ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                            )
                         sup_in_flight = None
                         _deliver_supervisor_interrupt(
                             sup_out, sup_utt, tick, dispatched_at_tick=tick
