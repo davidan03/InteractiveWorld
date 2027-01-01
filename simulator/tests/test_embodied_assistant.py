@@ -2425,6 +2425,7 @@ class EmbodiedAssistantTest(unittest.TestCase):
         script_text = script.read_text(encoding="utf-8")
         self.assertNotIn("--exclude='*_io/turn*_request*.json'", script_text)
         self.assertNotIn("--exclude='*_io/turn*_response.txt'", script_text)
+        self.assertIn("--limit-mm-per-prompt '{\"image\": 32}'", script_text)
         env = {
             **os.environ,
             "ASSISTANT_MODEL": "test-a",
@@ -2485,6 +2486,7 @@ class EmbodiedAssistantTest(unittest.TestCase):
             '"--assistant-provider",\n    "openai-compatible"',
             '"--assistant-base-url",\n    "http://127.0.0.1:18200/v1"',
             '"--assistant-api-key-env",\n    "LOCAL_VLLM_DUMMY_KEY"',
+            '"--assistant-frame-cap",\n    "12"',
             '"--human-provider",\n    "openai-compatible"',
             '"--assistant-object-interface",\n        "nl_id_free"',
         ):

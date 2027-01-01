@@ -32,6 +32,7 @@ if [[ -n "${LOCAL_VLLM_MODEL_PATH}" ]]; then
   export HUMAN_PROVIDER="${HUMAN_PROVIDER:-openai-compatible}"
   export HUMAN_MODEL="${HUMAN_MODEL:-${LOCAL_VLLM_SERVED_NAME}}"
   export ASSISTANT_TOKENS="${ASSISTANT_TOKENS:-1024}"
+  export ASSISTANT_FRAME_CAP="${ASSISTANT_FRAME_CAP:-12}"
   export LOCAL_VLLM_DUMMY_KEY="local-vllm-no-cost"
   export TRANSFORMERS_OFFLINE=1
   export VLLM_USE_FLASHINFER_SAMPLER=0
@@ -42,6 +43,7 @@ else
   export HUMAN_PROVIDER="${HUMAN_PROVIDER:-openai}"
   export HUMAN_MODEL="${HUMAN_MODEL:?HUMAN_MODEL required}"
   export ASSISTANT_TOKENS="${ASSISTANT_TOKENS:-0}"
+  export ASSISTANT_FRAME_CAP="${ASSISTANT_FRAME_CAP:-32}"
 fi
 export SUPERVISOR_VIEW="${SUPERVISOR_VIEW:-tpv}"
 export ASSISTANT_OBJECT_INTERFACE="${ASSISTANT_OBJECT_INTERFACE:-nl_id_free}"
@@ -104,7 +106,7 @@ trap 'on_exit' EXIT
 
 /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 - \
   "${MATRIX_JSON}" "${LOCAL_OUT}" "${TASK_IDS}" "${STAMP}" \
-  "${ASSISTANT_PROVIDER}" "${ASSISTANT_MODEL}" "${ASSISTANT_TOKENS}" \
+  "${ASSISTANT_PROVIDER}" "${ASSISTANT_MODEL}" "${ASSISTANT_TOKENS}" "${ASSISTANT_FRAME_CAP}" \
   "${HUMAN_PROVIDER}" "${HUMAN_MODEL}" \
   "${SUPERVISOR_VIEW}" "${ASSISTANT_OBJECT_INTERFACE}" "${ASSISTANT_POLL_INTERVAL_S}" "${PERSONA}" "${HUMAN_POLICY_MODE}" \
   "${VIDEO_MODE}" "${SEED}" "${LOCAL_VLLM_MODEL_PATH}" "${VLLM_URL}" -- "${PASS_ARGS[@]}" <<'PY'
@@ -114,7 +116,7 @@ sep = argv.index("--")
 fixed, extra = argv[:sep], argv[sep + 1:]
 (
     matrix_json, out_root, task_ids_s, stamp,
-    a_prov, a_mod, a_toks, h_prov, h_mod,
+    a_prov, a_mod, a_toks, a_fcap, h_prov, h_mod,
     sup_view, a_obj_iface, a_poll_s, persona, h_pol, video_mode, seed,
     local_vllm_model, vllm_url
 ) = fixed
@@ -147,6 +149,7 @@ common = [
     "--assistant-model", a_mod,
     *a_url_args,
     "--assistant-tokens", str(a_toks),
+    "--assistant-frame-cap", str(a_fcap),
     "--human-policy", "model",
     "--human-provider", h_prov,
     "--human-model", h_mod,
@@ -314,7 +317,7 @@ if [[ -n "${LOCAL_VLLM_MODEL_PATH}" ]]; then
     --max-model-len 16384 \
     --gpu-memory-utilization "${VLLM_MEM_UTIL}" \
     --enforce-eager \
-    --limit-mm-per-prompt '{"image": 16}' \
+    --limit-mm-per-prompt '{"image": 32}' \
     --default-chat-template-kwargs '{"enable_thinking": false}' \
     --trust-remote-code \
     > "${VLLM_LOG}" 2>&1 &
