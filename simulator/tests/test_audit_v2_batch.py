@@ -445,7 +445,7 @@ class AuditV2BatchTest(unittest.TestCase):
                             "messages": [
                                 {
                                     "role": "user",
-                                    "text": "from (5.88,-0.95) yaw=-54. Progress: 0/1 done.",
+                                    "text": "action 3 from (5.88,-0.95) yaw=-54. Progress: 0/1 done.",
                                 }
                             ],
                         }
@@ -497,7 +497,7 @@ class AuditV2BatchTest(unittest.TestCase):
                 encoding="utf-8",
             )
             ep = audit_v2_batch.audit_roots([root], check_cfr=False, require_av=False)["episodes"][0]
-            self.assertIn("nl_rubric_or_pose_leak(3)", ep["bug_flags"])
+            self.assertIn("nl_rubric_or_pose_leak(4)", ep["bug_flags"])
             self.assertIn("audio_human_count_mismatch(audio=6,delivered=5)", ep["bug_flags"])
             self.assertIn("audio_human_dur_mismatch(audio=54.38,lat=45.38)", ep["bug_flags"])
             self.assertIn("walk_manip_preempt_mismatch", ep["bug_flags"])

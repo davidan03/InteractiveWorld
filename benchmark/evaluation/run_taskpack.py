@@ -1475,7 +1475,14 @@ def _process_metrics(
                 if first_spoken_tick is not None
                 else None
             ),
-            "assistant_declared_done": proto._stop_reason == "assistant_done",
+            "assistant_declared_done": (
+                proto._stop_reason == "assistant_done"
+                or (
+                    str(getattr(proto, "_role_mode", "wearable_assistant")).strip().lower()
+                    == "embodied_assistant"
+                    and proto._stop_reason == "supervisor_done"
+                )
+            ),
             "declared_at_tick": declared_at_tick,
             "raw_declared_at_tick": declared_at_tick,
             "semantic_declared_at_tick": (

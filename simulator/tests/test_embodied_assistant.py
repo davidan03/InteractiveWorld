@@ -2805,6 +2805,33 @@ class EmbodiedAssistantTest(unittest.TestCase):
             w_dlog.close(stop_reason=w_proto._stop_reason)
             self.assertEqual(w_env.replayed[1:], list(watch_spec.opening.actions))
 
+        # continuous_watch prologue PATH_BLOCKED records prologue_step_failures instead of aborting episode
+        class _WatchBlockedEnv(_WatchSetupEnv):
+            def step(self, cmd: str) -> dict:
+                out = super().step(cmd)
+                if cmd == "[Walk] <office_desk> (1)":
+                    out["reasons"] = ["PATH_BLOCKED"]
+                return out
+
+        with tempfile.TemporaryDirectory() as tmp_wb, _MockSupervisorServer(["$silent$"] * 2) as sup_wb:
+            wb_env = _WatchBlockedEnv()
+            wb_proto = _make_proto(sup_wb.url, max_ticks=2)
+            wb_backend = _FakeAssistantBackend(["<reasoning>Done.</reasoning><action>done()</action><speak></speak>"])
+            wb_args = _make_args(latency_mode="off", action_chunk_s=0.0)
+            wb_args.assistant_object_interface = "nl_id_free"
+            wb_args.human_persona = ""
+            wb_dlog_p = Path(tmp_wb) / "watch_blocked.json"
+            wb_dlog = DialogueLog(wb_dlog_p)
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    wb_env, wb_proto, wb_backend, wb_dlog, wb_args, wb_env.step("__init__"), interaction=watch_inter
+                )
+            wb_dlog.close(stop_reason=wb_proto._stop_reason)
+            self.assertEqual(wb_proto._n.get("prologue_step_failures", 0), 1)
+            self.assertEqual(wb_proto._stop_reason, "assistant_done")
+            wb_evts = json.loads(wb_dlog_p.read_text(encoding="utf-8"))["events"]
+            self.assertTrue(any(e.get("marker") == "prologue_step_failed" for e in wb_evts), wb_evts)
+
         # Episodic nav memory from opening + no Mode-1 opening utterances + supervisor_only mid-chunk turn
         class _MemAndManipEnv:
             def __init__(self) -> None:
@@ -2939,6 +2966,12 @@ class EmbodiedAssistantTest(unittest.TestCase):
             self.assertEqual(proto_s._n.get("mode_done", 0), 0)
             self.assertEqual(proto_s._n.get("supervisor_silence", 0), 1)
             self.assertEqual(proto_s._n.get("supervisor_done", 0), 1)
+            exp_c = bel.eval_counters(types.SimpleNamespace(**{**proto_s.__dict__, "_role_mode": "embodied_assistant"}), _FakeAssistantBackend([]))
+            self.assertEqual(exp_c["supervisor_silence"], 1)
+            self.assertEqual(exp_c["supervisor_done"], 1)
+            self.assertIn("supervisor_interrupt", exp_c)
+            self.assertIn("supervisor_error", exp_c)
+            self.assertIn("prologue_step_failures", exp_c)
 
         # 2. Mode-2 outcome_text hides Progress: X/Y done, manip preemption increments manip_preempted,
         #    delayed sup_in_flight writes dispatch_tick, speaking-phase assistant_superseded exported &

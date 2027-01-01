@@ -5831,6 +5831,11 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
                 ),
                 "supervisor_interrupts": int(n.get("supervisor_interrupts", 0)),
                 "supervisor_calls": int(n.get("supervisor_calls", 0)),
+                "supervisor_interrupt": int(n.get("supervisor_interrupt", 0)),
+                "supervisor_error": int(n.get("supervisor_error", 0)),
+                "supervisor_silence": int(n.get("supervisor_silence", 0)),
+                "supervisor_done": int(n.get("supervisor_done", 0)),
+                "prologue_step_failures": int(n.get("prologue_step_failures", 0)),
                 "nl_grounding_ok": int(n.get("nl_grounding_ok", 0)),
                 "nl_grounding_fail": int(n.get("nl_grounding_fail", 0)),
                 "nl_grounding_not_visible": int(n.get("nl_grounding_not_visible", 0)),
@@ -6261,6 +6266,7 @@ def _run_embodied_assistant_episode(
     try:
         for index, pc in enumerate(cmds):
             obs = env.step(pc)
+            step_failed_reason = ""
             if interaction is not None:
                 failures = [
                     str(value)
@@ -6268,9 +6274,15 @@ def _run_embodied_assistant_episode(
                     if value and str(value) != "OK"
                 ]
                 if failures:
-                    raise EvalConfigError(
-                        f"TaskPack setup command {pc!r} failed: {'; '.join(failures)}"
-                    )
+                    if continuous_watch:
+                        step_failed_reason = "; ".join(failures)
+                        proto._n["prologue_step_failures"] = (
+                            proto._n.get("prologue_step_failures", 0) + 1
+                        )
+                    else:
+                        raise EvalConfigError(
+                            f"TaskPack setup command {pc!r} failed: {'; '.join(failures)}"
+                        )
             _note_seen_objects(obs)
             _pc_frames = proto._obs_frames(obs)
             fpv_fb.add_interval(_pc_frames, _obs_frame_segs(obs))
@@ -6288,7 +6300,10 @@ def _run_embodied_assistant_episode(
             if isinstance(getattr(supervisor_fb, "pinned", None), int):
                 supervisor_fb.pinned = len(supervisor_fb.intervals)
             proto._n["prologue_steps"] = proto._n.get("prologue_steps", 0) + 1
-            dlog.marker("prologue_step", text=pc)
+            if step_failed_reason:
+                dlog.marker("prologue_step_failed", text=pc, error=step_failed_reason)
+            else:
+                dlog.marker("prologue_step", text=pc)
     finally:
         if _saved_chunk_s is not None:
             env.action_chunk_s = _saved_chunk_s

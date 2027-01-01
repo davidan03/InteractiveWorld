@@ -27,7 +27,7 @@ _SIM_TIME_RE = re.compile(r"sim_time_s=([0-9]+(?:\.[0-9]+)?)")
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _XML_TAG_RE = re.compile(r"</?(?:reasoning|action|speak)>", re.IGNORECASE)
 _RUBRIC_OR_POSE_RE = re.compile(
-    r"Progress:\s*\d+/\d+\s*done|\byaw\s*=\s*-?\d+(?:\.\d+)?|\(-?\d+\.\d+\s*,\s*-?\d+\.\d+\)",
+    r"Progress:\s*\d+/\d+\s*done|\byaw\s*=\s*-?\d+(?:\.\d+)?|\(-?\d+\.\d+\s*,\s*-?\d+\.\d+\)|\baction\s+\d+(?:\.\d+)?\b",
     re.IGNORECASE,
 )
 _SRT_TS_RE = re.compile(r"(\d+):(\d+):(\d+),(\d+)\s*-->\s*(\d+):(\d+):(\d+),(\d+)")
@@ -38,14 +38,15 @@ def _parse_srt_human_windows(srt_path: Path) -> list[tuple[float, float]]:
     text = srt_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
     windows: list[tuple[float, float]] = []
     for block in re.split(r"\n\s*\n", text.strip()):
-        if "Human:" not in block:
+        # Inspect non-overlapping Human-only cues so talk-over Assistant audio cannot mask a dropped clip.
+        if "Human:" not in block or "Assistant:" in block:
             continue
         m = _SRT_TS_RE.search(block)
         if not m:
             continue
         g = [int(x) for x in m.groups()]
-        s0 = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000.0
-        s1 = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000.0
+        s0 = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000.0 + 0.1
+        s1 = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000.0 - 0.1
         if s1 - s0 >= 0.25:
             windows.append((s0, s1))
     return windows
@@ -90,7 +91,8 @@ def _count_silent_human_cues(av_path: Path, srt_path: Path, ffmpeg_bin: str) -> 
         if hi <= lo:
             continue
         seg = samples[lo:hi]
-        if min(seg) == 0 and max(seg) == 0:
+        # Peak <= 64 int16 (< -54 dB) catches silently dropped clips even with ~5ms AAC tail bleed.
+        if max(abs(min(seg)), abs(max(seg))) <= 64:
             silent += 1
     return silent
 
