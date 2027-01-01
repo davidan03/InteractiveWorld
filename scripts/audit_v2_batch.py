@@ -6,6 +6,7 @@ checker for InteractiveWorld v2 batch run directories.
 from __future__ import annotations
 
 import argparse
+import array
 import collections
 import json
 import re
@@ -25,7 +26,73 @@ from simulator.interaction.nl_grounding import find_sim_id_leaks
 _SIM_TIME_RE = re.compile(r"sim_time_s=([0-9]+(?:\.[0-9]+)?)")
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _XML_TAG_RE = re.compile(r"</?(?:reasoning|action|speak)>", re.IGNORECASE)
+_RUBRIC_OR_POSE_RE = re.compile(
+    r"Progress:\s*\d+/\d+\s*done|\byaw\s*=\s*-?\d+(?:\.\d+)?|\(-?\d+\.\d+\s*,\s*-?\d+\.\d+\)",
+    re.IGNORECASE,
+)
+_SRT_TS_RE = re.compile(r"(\d+):(\d+):(\d+),(\d+)\s*-->\s*(\d+):(\d+):(\d+),(\d+)")
 _DEFAULT_FFMPEG = "/mmfs1/gscratch/krishna/dan29/bin/ffmpeg"
+
+
+def _parse_srt_human_windows(srt_path: Path) -> list[tuple[float, float]]:
+    text = srt_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
+    windows: list[tuple[float, float]] = []
+    for block in re.split(r"\n\s*\n", text.strip()):
+        if "Human:" not in block:
+            continue
+        m = _SRT_TS_RE.search(block)
+        if not m:
+            continue
+        g = [int(x) for x in m.groups()]
+        s0 = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000.0
+        s1 = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000.0
+        if s1 - s0 >= 0.25:
+            windows.append((s0, s1))
+    return windows
+
+
+def _count_silent_human_cues(av_path: Path, srt_path: Path, ffmpeg_bin: str) -> int:
+    windows = _parse_srt_human_windows(srt_path)
+    if not windows or not ffmpeg_bin:
+        return 0
+    proc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(av_path),
+            "-map",
+            "0:a:0",
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-ar",
+            "24000",
+            "-",
+        ],
+        capture_output=True,
+        timeout=60,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return 0
+    raw = proc.stdout
+    samples = array.array("h")
+    samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
+    if not samples:
+        return len(windows)
+    silent = 0
+    for s0, s1 in windows:
+        lo = max(0, int(s0 * 24000))
+        hi = min(len(samples), int(s1 * 24000))
+        if hi <= lo:
+            continue
+        seg = samples[lo:hi]
+        if min(seg) == 0 and max(seg) == 0:
+            silent += 1
+    return silent
 
 
 def _strip_xml_tags(text: str) -> str:
@@ -203,6 +270,12 @@ def _audit_av(
             flags.append(f"subtitle_mismatch(srt={len(srt_lines)},vtt={len(vtt_lines)})")
     elif info["has_subtitle"] and (srt_path is None or not srt_path.is_file()):
         flags.append("missing_external_srt")
+
+    if info["has_audio"] and srt_path is not None and srt_path.is_file():
+        silent_h = _count_silent_human_cues(av_path, srt_path, ffmpeg_bin)
+        info["silent_human_audio_cues"] = silent_h
+        if silent_h > 0:
+            flags.append(f"silent_human_audio_cues({silent_h})")
 
     return info, flags
 
@@ -383,6 +456,7 @@ def audit_episode(
     )
     nl_prompt_leaks = 0
     nl_prompt_leak_samples: list[str] = []
+    nl_rubric_or_pose_leaks = 0
     nl_corrupt_requests = 0
     if assistant_object_interface == "nl_id_free":
         io_dir = worker_dir / f"{tag}_io"
@@ -403,7 +477,9 @@ def audit_episode(
                 if isinstance(outer.get("payload_as_sent"), dict)
                 else outer
             )
-            sys_hits = find_sim_id_leaks(_strip_xml_tags(str(inner.get("system") or "")))
+            sys_txt = _strip_xml_tags(str(inner.get("system") or ""))
+            sys_hits = find_sim_id_leaks(sys_txt)
+            nl_rubric_or_pose_leaks += len(_RUBRIC_OR_POSE_RE.findall(sys_txt))
             if sys_hits:
                 nl_prompt_leaks += len(sys_hits)
                 for h in sys_hits:
@@ -411,7 +487,9 @@ def audit_episode(
                         nl_prompt_leak_samples.append(f"{rf.name}:system:{h}")
             user_str = inner.get("user")
             if isinstance(user_str, str) and user_str:
-                u_hits = find_sim_id_leaks(_strip_xml_tags(user_str))
+                u_txt = _strip_xml_tags(user_str)
+                u_hits = find_sim_id_leaks(u_txt)
+                nl_rubric_or_pose_leaks += len(_RUBRIC_OR_POSE_RE.findall(u_txt))
                 if u_hits:
                     nl_prompt_leaks += len(u_hits)
                     for h in u_hits:
@@ -425,7 +503,9 @@ def audit_episode(
                     role_s = str(msg.get("role") or "user").lower()
                     if role_s == "assistant":
                         continue
-                    m_hits = find_sim_id_leaks(_strip_xml_tags(str(msg.get("text") or "")))
+                    m_txt = _strip_xml_tags(str(msg.get("text") or ""))
+                    m_hits = find_sim_id_leaks(m_txt)
+                    nl_rubric_or_pose_leaks += len(_RUBRIC_OR_POSE_RE.findall(m_txt))
                     if m_hits:
                         nl_prompt_leaks += len(m_hits)
                         for h in m_hits:
@@ -435,6 +515,53 @@ def audit_episode(
             flags.append(f"nl_request_corrupt({nl_corrupt_requests})")
         if nl_prompt_leaks > 0:
             flags.append(f"nl_prompt_leaks({nl_prompt_leaks})")
+        if nl_rubric_or_pose_leaks > 0:
+            flags.append(f"nl_rubric_or_pose_leak({nl_rubric_or_pose_leaks})")
+
+    if role_mode == "embodied_assistant":
+        aud = counters.get("audio")
+        if isinstance(aud, dict):
+            a_h_cnt = aud.get("human_utterances")
+            d_h_cnt = counters.get("supervisor_interrupts")
+            if (
+                isinstance(a_h_cnt, int)
+                and not isinstance(a_h_cnt, bool)
+                and isinstance(d_h_cnt, int)
+                and not isinstance(d_h_cnt, bool)
+                and a_h_cnt != d_h_cnt
+            ):
+                flags.append(f"audio_human_count_mismatch(audio={a_h_cnt},delivered={d_h_cnt})")
+            a_h_dur = aud.get("total_human_speech_s")
+            l_h_dur = lat.get("total_human_speech_time_s")
+            if (
+                isinstance(a_h_dur, (int, float))
+                and not isinstance(a_h_dur, bool)
+                and isinstance(l_h_dur, (int, float))
+                and not isinstance(l_h_dur, bool)
+                and abs(float(a_h_dur) - float(l_h_dur)) > 0.25
+            ):
+                flags.append(
+                    f"audio_human_dur_mismatch(audio={float(a_h_dur):.2f},lat={float(l_h_dur):.2f})"
+                )
+        wp = int(counters.get("walk_preempted") or 0)
+        wc = int(counters.get("walk_chunks_emitted") or 0)
+        mc = int(counters.get("manip_chunks_emitted") or 0)
+        if wp > 0 and wc == 0 and mc > 0:
+            flags.append("walk_manip_preempt_mismatch")
+
+    shared_sc = (ev.get("task_goal") or {}).get("shared_score") or {}
+    if (
+        isinstance(shared_sc, dict)
+        and isinstance(shared_sc.get("n_achievements"), int)
+        and isinstance(shared_sc.get("n_achievements_ok"), int)
+        and int(shared_sc.get("n_prohibitions") or 0) > 0
+    ):
+        sub_goals_display = (
+            f"{shared_sc['n_achievements_ok']}/{shared_sc['n_achievements']}"
+            f"(+{int(shared_sc['n_prohibitions'])}excl)"
+        )
+    else:
+        sub_goals_display = f"{n_ok}/{n_tot}" if n_tot is not None else "—"
 
     av_candidates = sorted((arm_dir / "videos_av").glob(f"*{tag}*_av.mp4")) if (arm_dir / "videos_av").is_dir() else []
     if not av_candidates and (arm_dir / "videos_av").is_dir() and task_id:
@@ -466,6 +593,7 @@ def audit_episode(
         "stop_reason": str(counters.get("stop_reason") or ""),
         "n_sub_goals_ok": n_ok,
         "n_sub_goals": n_tot,
+        "sub_goals_display": sub_goals_display,
         "delta_mcr": round(_delta_mcr({**ev, "n_sub_goals_ok": n_ok, "n_sub_goals": n_tot}), 4),
         "strict_success": strict_success,
         "wall_s": res_row.get("wall_s"),
@@ -492,6 +620,7 @@ def audit_episode(
         "assistant_object_interface": assistant_object_interface,
         "nl_prompt_leaks": nl_prompt_leaks,
         "nl_prompt_leak_samples": nl_prompt_leak_samples,
+        "nl_rubric_or_pose_leaks": nl_rubric_or_pose_leaks,
         "nl_grounding_ok": int(counters.get("nl_grounding_ok") or 0),
         "nl_grounding_fail": int(counters.get("nl_grounding_fail") or 0),
         "assistant_self_stop": int(counters.get("assistant_self_stop") or 0),
@@ -600,7 +729,9 @@ def _print_report(report: dict[str, Any]) -> None:
     print("\n| Task | Stop | SubGoals | dMCR | CapErr | Recheck | NullMode | Redeliv | BackJmp | CFR | SubMatch | Flags |")
     print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :--- |")
     for e in report["episodes"]:
-        sg = f"{e['n_sub_goals_ok']}/{e['n_sub_goals']}" if e["n_sub_goals"] is not None else "—"
+        sg = e.get("sub_goals_display") or (
+            f"{e['n_sub_goals_ok']}/{e['n_sub_goals']}" if e["n_sub_goals"] is not None else "—"
+        )
         av = e["av"] or {}
         cfr = "OK" if av.get("cfr_ok") is True else ("FAIL" if av.get("cfr_ok") is False else "—")
         sub = "OK" if av.get("subtitle_match") is True else ("FAIL" if av.get("subtitle_match") is False else "—")

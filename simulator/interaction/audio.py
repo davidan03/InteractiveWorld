@@ -1144,11 +1144,15 @@ class AudioChannel:
         asst = [r for r in self.records if r["speaker"] == "assistant"]
         played_asst = [r for r in asst if not r.get("cancelled_before_playback")]
         hum = [r for r in self.records if r["speaker"] == "human"]
+        played_hum = [r for r in hum if not r.get("cancelled_before_playback")]
         total_asst_s = sum(
             float(r.get("played_duration_s", r["duration_s"])) for r in played_asst
         )
         total_asst_synth_s = sum(float(r["duration_s"]) for r in asst)
-        total_hum_s = sum(float(r["duration_s"]) for r in hum)
+        total_hum_s = sum(
+            float(r.get("played_duration_s", r["duration_s"])) for r in played_hum
+        )
+        total_hum_synth_s = sum(float(r["duration_s"]) for r in hum)
         wer_vals = [
             compute_word_error_rate(str(r.get("text") or ""), str(r["asr_text"]))
             for r in self.records
@@ -1167,7 +1171,7 @@ class AudioChannel:
             "mean_assistant_speech_s": (
                 round(total_asst_s / len(played_asst), 3) if played_asst else 0.0
             ),
-            "human_utterances": len(hum),
+            "human_utterances": len(played_hum),
             "total_human_speech_s": round(total_hum_s, 3),
         }
         cancelled_asst = len(asst) - len(played_asst)
@@ -1177,6 +1181,13 @@ class AudioChannel:
         ):
             out["total_assistant_synthesized_s"] = round(total_asst_synth_s, 3)
             out["cancelled_assistant_utterances"] = cancelled_asst
+        cancelled_hum = len(hum) - len(played_hum)
+        if any(
+            r.get("truncated_by_barge_in") or r.get("cancelled_before_playback")
+            for r in hum
+        ):
+            out["total_human_synthesized_s"] = round(total_hum_synth_s, 3)
+            out["cancelled_human_utterances"] = cancelled_hum
         if wer_vals:
             out["mean_asr_wer"] = round(sum(wer_vals) / len(wer_vals), 4)
         return out

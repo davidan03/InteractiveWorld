@@ -306,6 +306,14 @@ def _scrub_sim_tokens(text: str, object_desc: Mapping[str, str] | None = None) -
     out = _BRACKETED_SIM_CMD_RE.sub("action", out)
     out = re.sub(r"\(\s*1\s*\)", "", out)
     out = re.sub(
+        r"\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?)?\s*\)",
+        "",
+        out,
+    )
+    out = re.sub(r"\byaw\s*=\s*-?\d+(?:\.\d+)?", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bfrom\s+(?=[):,;]|$|(?:only|with)\b)", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"\baction\s+\d+(?:\.\d+)?\b", "movement", out, flags=re.IGNORECASE)
+    out = re.sub(
         rf"(?<![a-z0-9_])[a-z0-9_]*(?:{_PSEUDO_ID_BODY}|{_HASH_ID_BODY})[a-z0-9_]*(?![a-z0-9_])",
         "object",
         out,
@@ -346,6 +354,8 @@ def sanitize_action_error_nl(
         return "Your hands are already full; place what you are holding first."
     if "not holding" in low or "empty hand" in low:
         return "You aren't holding anything right now."
+    if "clear ahead" in low:
+        return "The path ahead is blocked; try turning or moving around."
     if "blocked" in low or "collision" in low or "no path" in low or "unreachable" in low:
         return "The path to that target is blocked; try turning or moving around."
     if "closed" in low and ("inside" in low or "reach" in low or "open" in low):

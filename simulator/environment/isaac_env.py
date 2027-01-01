@@ -1599,7 +1599,12 @@ class IsaacEnv:
                     continue
                 if (
                     manip_chunk_frames > 0
-                    and goal.prim is not command_grammar.Primitive.NAVIGATE_TO
+                    and goal.prim
+                    not in (
+                        command_grammar.Primitive.NAVIGATE_TO,
+                        command_grammar.Primitive.FORWARD,
+                        command_grammar.Primitive.TURN,
+                    )
                 ):
                     chunk_obs = self._drive_or_chunk_manip_goal(
                         command_grammar=command_grammar,

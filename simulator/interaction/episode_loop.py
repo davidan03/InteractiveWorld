@@ -5850,6 +5850,7 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
                 "latency_barge_ins": list(proto._sim_clock.barge_ins),
                 "latency_talk_overs": list(proto._sim_clock.talk_overs),
                 "latency_self_aborts": list(proto._sim_clock.self_aborts),
+                "latency_superseded": list(proto._sim_clock.superseded),
             }
             if getattr(proto, "_sim_clock", None) is not None
             and proto._sim_clock.enabled
@@ -6346,7 +6347,11 @@ def _run_embodied_assistant_episode(
         assistant_partial_prefix = ""
 
     def _deliver_supervisor_interrupt(
-        sup_out: Mapping[str, object], sup_utt: Any, cur_tick: int
+        sup_out: Mapping[str, object],
+        sup_utt: Any,
+        cur_tick: int,
+        *,
+        dispatched_at_tick: int | None = None,
     ) -> bool:
         nonlocal active_walk_cmd, active_walk_is_manip, preempted_walk_cmd, pending_sup_say, pending_sup_audio_b64, assistant_partial_prefix
         delivered_text = (
@@ -6434,10 +6439,13 @@ def _run_embodied_assistant_episode(
                         notice_prefix = "[User spoke while you were thinking]"
         if sim_clock.enabled and sup_dur_s > 0.0:
             sim_clock.advance_for_human_speech(sup_dur_s)
+            speech_ref = f"sim_time_s={sim_clock.sim_time_s:.2f}"
+            if dispatched_at_tick is not None:
+                speech_ref = f"{speech_ref}, dispatch_tick={int(dispatched_at_tick)}"
             dlog.marker(
                 "human_speech_time",
                 text=f"{sup_dur_s:.2f}s",
-                ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                ref=speech_ref,
             )
         pending_sup_say = (
             f"{notice_prefix} {delivered_text}".strip()
@@ -6460,11 +6468,13 @@ def _run_embodied_assistant_episode(
         if active_walk_cmd is not None:
             env.cancel_walk()
             preempted_walk_cmd = active_walk_cmd
+            was_manip = active_walk_is_manip
             active_walk_cmd = None
             active_walk_is_manip = False
-            proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
+            pk = "manip_preempted" if was_manip else "walk_preempted"
+            proto._n[pk] = proto._n.get(pk, 0) + 1
             dlog.marker(
-                "walk_preempted",
+                pk,
                 text=f"tick={cur_tick}",
                 ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
             )
@@ -6731,7 +6741,9 @@ def _run_embodied_assistant_episode(
             ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
         )
 
+    last_loop_tick = 0
     for tick in range(max_loop_ticks):
+        last_loop_tick = tick
         dlog.set_tick(tick)
         if sim_clock.enabled and sim_clock.budget_exceeded():
             proto._stop_reason = "max_sim_time"
@@ -6764,7 +6776,10 @@ def _run_embodied_assistant_episode(
             _sup_item = sup_in_flight
             sup_in_flight = None
             _deliver_supervisor_interrupt(
-                _sup_item["sup_out"], _sup_item["sup_utt"], tick
+                _sup_item["sup_out"],
+                _sup_item["sup_utt"],
+                tick,
+                dispatched_at_tick=int(_sup_item["dispatched_at_tick"]),
             )
             just_interrupted = True
 
@@ -6894,10 +6909,14 @@ def _run_embodied_assistant_episode(
                     }
                     if sim_clock.sim_time_s + 1e-9 >= sup_ready_at:
                         sup_in_flight = None
-                        _deliver_supervisor_interrupt(sup_out, sup_utt, tick)
+                        _deliver_supervisor_interrupt(
+                            sup_out, sup_utt, tick, dispatched_at_tick=tick
+                        )
                         just_interrupted = True
                 else:
-                    _deliver_supervisor_interrupt(sup_out, sup_utt, tick)
+                    _deliver_supervisor_interrupt(
+                        sup_out, sup_utt, tick, dispatched_at_tick=tick
+                    )
                     just_interrupted = True
             else:
                 dlog.silence("human", channel="supervisor")
@@ -6942,13 +6961,15 @@ def _run_embodied_assistant_episode(
             if getattr(proto, "_last_nl_stop_requested", False):
                 if hasattr(env, "cancel_walk"):
                     env.cancel_walk()
+                was_manip = active_walk_is_manip
                 active_walk_cmd = None
                 active_walk_is_manip = False
                 proto._pending_cmds = []
                 proto._n["assistant_self_stop"] = (
                     proto._n.get("assistant_self_stop", 0) + 1
                 )
-                proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
+                pk = "manip_preempted" if was_manip else "walk_preempted"
+                proto._n[pk] = proto._n.get(pk, 0) + 1
                 dlog.marker(
                     "assistant_self_stop",
                     text=f"tick={tick}",
@@ -6958,11 +6979,13 @@ def _run_embodied_assistant_episode(
             elif p_cmds:
                 if hasattr(env, "cancel_walk"):
                     env.cancel_walk()
+                was_manip = active_walk_is_manip
                 active_walk_cmd = None
                 active_walk_is_manip = False
-                proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
+                pk = "manip_preempted" if was_manip else "walk_preempted"
+                proto._n[pk] = proto._n.get(pk, 0) + 1
                 dlog.marker(
-                    "walk_preempted",
+                    pk,
                     text=f"tick={tick}:replan",
                     ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
                 )
@@ -7026,7 +7049,7 @@ def _run_embodied_assistant_episode(
                         executed_cmd,
                         bad_r,
                         new_obs.get("score") or {},
-                        "",
+                        "off",
                         new_obs.get("walk_no_motion"),
                     )
                     proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
@@ -7061,7 +7084,7 @@ def _run_embodied_assistant_episode(
                         executed_cmd,
                         bad_r,
                         new_obs.get("score") or {},
-                        "",
+                        "off",
                         new_obs.get("walk_no_motion"),
                     )
                     proto._n["walk_no_motion"] = proto._n.get("walk_no_motion", 0) + 1
@@ -7188,7 +7211,7 @@ def _run_embodied_assistant_episode(
                             cmd,
                             bad_s,
                             new_obs.get("score") or {},
-                            "",
+                            "off",
                             new_obs.get("walk_no_motion"),
                         )
                         if has_no_motion:
@@ -7383,6 +7406,32 @@ def _run_embodied_assistant_episode(
                 sim_time_s=round(sim_clock.sim_time_s, 3),
             )
 
+    if sup_in_flight is not None:
+        if audio_channel.enabled:
+            audio_channel.note_barge_in_truncation(
+                tick=int(sup_in_flight["dispatched_at_tick"]),
+                speaker="human",
+                played_fraction=0.0,
+                cancelled=True,
+            )
+        sup_in_flight = None
+    if sim_clock.enabled and sim_clock.has_in_flight:
+        if sim_clock.is_delivery_ready():
+            _popped_fin = sim_clock.pop_ready_response(last_loop_tick)
+            if _popped_fin is not None:
+                _emit_assistant_delivery(_popped_fin[0], _popped_fin[1], last_loop_tick)
+        if sim_clock.has_in_flight:
+            _end_rec = sim_clock.interrupt_in_flight(
+                last_loop_tick, human_say="", reason="assistant_superseded"
+            )
+            if _end_rec is not None and audio_channel.enabled:
+                _end_frac = float(_end_rec.get("played_fraction", 0.0) or 0.0)
+                audio_channel.note_barge_in_truncation(
+                    tick=int(_end_rec.get("dispatched_at_tick", last_loop_tick)),
+                    speaker="assistant",
+                    played_fraction=_end_frac,
+                    cancelled=(_end_frac <= 0.0),
+                )
     if active_walk_cmd is not None and hasattr(env, "cancel_walk"):
         env.cancel_walk()
     if not proto._stop_reason:

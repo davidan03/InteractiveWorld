@@ -3048,10 +3048,10 @@ class IsaacAgentLoop:
                 self._n[f"supervisor_{mode}"] = self._n.get(f"supervisor_{mode}", 0) + 1
                 return {"mode": mode, "say": say, "done": False, "raw": raw}
         if "$done$" in low:
-            self._n["mode_done"] = self._n.get("mode_done", 0) + 1
+            self._n["supervisor_done"] = self._n.get("supervisor_done", 0) + 1
             return {"mode": "done", "say": "", "done": True, "raw": raw}
         if "$silent$" in low:
-            self._n["mode_silence"] = self._n.get("mode_silence", 0) + 1
+            self._n["supervisor_silence"] = self._n.get("supervisor_silence", 0) + 1
             return {"mode": "silence", "say": "", "done": False, "raw": raw}
         if len(cleaned) < 2:
             return {"mode": "silence", "say": "", "done": False, "raw": raw}

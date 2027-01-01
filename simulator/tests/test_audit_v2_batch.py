@@ -430,6 +430,106 @@ class AuditV2BatchTest(unittest.TestCase):
         self.assertEqual(ep_m1["bug_flags"], [])
         self.assertEqual(ep_m1["nl_prompt_leaks"], 0)
 
+    def test_gate_c_45017048_audit_detectors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "m2" / "01_mode2_embodied" / "workers" / "gpu_0_0"
+            tag = "IW_m2_NARRATE-12801_model_s0"
+            io_dir = worker / f"{tag}_io"
+            io_dir.mkdir(parents=True)
+            (io_dir / "turn00_request.json").write_text(
+                json.dumps(
+                    {
+                        "payload_as_sent": {
+                            "system": "You are an embodied assistant.",
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "text": "from (5.88,-0.95) yaw=-54. Progress: 0/1 done.",
+                                }
+                            ],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (worker / f"{tag}_taskpack_eval.json").write_text(
+                json.dumps(
+                    {
+                        "tag": tag,
+                        "task_id": "NARRATE-12801",
+                        "role_mode": "embodied_assistant",
+                        "assistant_object_interface": "nl_id_free",
+                        "eval_valid": True,
+                        "task_goal": {
+                            "shared_score": {
+                                "n_achievements": 1,
+                                "n_achievements_ok": 0,
+                                "n_prohibitions": 2,
+                                "progress": 0.0,
+                            }
+                        },
+                        "counters": {
+                            "stop_reason": "max_ticks",
+                            "supervisor_interrupts": 5,
+                            "walk_preempted": 3,
+                            "walk_chunks_emitted": 0,
+                            "manip_chunks_emitted": 23,
+                            "audio": {"human_utterances": 6, "total_human_speech_s": 54.375},
+                            "latency": {"total_human_speech_time_s": 45.375},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (worker / "results.jsonl").write_text(
+                json.dumps(
+                    {
+                        "tag": tag,
+                        "episode_valid": True,
+                        "eval_valid": True,
+                        "n_sub_goals_ok": 2,
+                        "n_sub_goals": 3,
+                        "io_capture": {"turns": [{"turn": 0, "parsed_mode": "speak"}]},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ep = audit_v2_batch.audit_roots([root], check_cfr=False, require_av=False)["episodes"][0]
+            self.assertIn("nl_rubric_or_pose_leak(3)", ep["bug_flags"])
+            self.assertIn("audio_human_count_mismatch(audio=6,delivered=5)", ep["bug_flags"])
+            self.assertIn("audio_human_dur_mismatch(audio=54.38,lat=45.38)", ep["bug_flags"])
+            self.assertIn("walk_manip_preempt_mismatch", ep["bug_flags"])
+            self.assertEqual(ep["sub_goals_display"], "0/1(+2excl)")
+
+        # Real ffmpeg check for silent Human: cue window detection
+        ff = audit_v2_batch.find_ffmpeg()
+        if not ff:
+            self.skipTest("requires ffmpeg")
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            av = Path(tmp) / "silent.mp4"
+            srt = Path(tmp) / "silent.srt"
+            srt.write_text(
+                "1\n00:00:00,200 --> 00:00:01,500\nHuman: Hello there.\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    ff, "-nostdin", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=12:d=2",
+                    "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+                    "-f", "lavfi", "-i", "color=c=black:s=16x16:d=2",
+                    "-map", "0:v", "-map", "1:a",
+                    "-c:v", "libx264", "-t", "2", "-c:a", "aac", "-ar", "24000", "-ac", "1",
+                    str(av),
+                ],
+                check=True,
+            )
+            self.assertEqual(audit_v2_batch._count_silent_human_cues(av, srt, ff), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

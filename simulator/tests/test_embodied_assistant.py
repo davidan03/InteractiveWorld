@@ -2919,6 +2919,164 @@ class EmbodiedAssistantTest(unittest.TestCase):
                 f"expected supervisor_only turn in {idx_blob.get('turns', [])}",
             )
 
+    def test_gate_c_45017048_regressions(self) -> None:
+        from benchmark.runner.video import build_realtime_timeline
+        from scripts.mux_episode_av import collect_timed_clip_specs
+
+        fpv = _png_b64((110, 90, 70))
+        tpv = _png_b64((70, 90, 110))
+
+        # 1. Supervisor $silent$ and $done$ increment supervisor_*, NOT mode_silence / mode_done
+        with _MockSupervisorServer(["$silent$", "$done$"]) as sup:
+            proto_s = _make_proto(sup.url, max_ticks=4)
+            proto_s._n = {}
+            with _frame_image_patch():
+                out1 = proto_s._supervisor_turn({"objects": []}, "", [tpv])
+                out2 = proto_s._supervisor_turn({"objects": []}, "", [tpv])
+            self.assertEqual(out1["mode"], "silence")
+            self.assertEqual(out2["mode"], "done")
+            self.assertEqual(proto_s._n.get("mode_silence", 0), 0)
+            self.assertEqual(proto_s._n.get("mode_done", 0), 0)
+            self.assertEqual(proto_s._n.get("supervisor_silence", 0), 1)
+            self.assertEqual(proto_s._n.get("supervisor_done", 0), 1)
+
+        # 2. Mode-2 outcome_text hides Progress: X/Y done, manip preemption increments manip_preempted,
+        #    delayed sup_in_flight writes dispatch_tick, speaking-phase assistant_superseded exported &
+        #    consumed by build_realtime_timeline, and undelivered in-flight turns cancelled in audio.summary()
+        class _ManipFailEnv:
+            action_chunk_s = 1.0
+            manip_chunk_s = 0.5
+            _counters = {"motion_frames_last": 6}
+
+            def __init__(self) -> None:
+                self.cancels = 0
+                self.last_cmd = ""
+                self._resumes = 0
+
+            def _obs(self, *, walking: bool = False, manip: bool = False, bad: bool = False) -> dict:
+                outs = [{"primitive": "forward", "ok": False, "reason": "PATH_BLOCKED", "detail": "forward 1.80 m from (5.88,-0.95) yaw=-54: only 0.75 m clear ahead (wall/furniture)"}] if bad else []
+                return {
+                    "frames": [fpv],
+                    "frame": fpv,
+                    "tpv_frames": [tpv],
+                    "tpv_frame": tpv,
+                    "frame_segs": ["walk" if walking else "idle"],
+                    "objects": ["orange_juice"],
+                    "object_desc": {"orange_juice": "orange juice carton"},
+                    "objects_are_visible_only": True,
+                    "_visible_object_keys_full": ["orange_juice"],
+                    "_visible_object_spatial": {},
+                    "held": [],
+                    "task": "move juice",
+                    "goal": [],
+                    "score": {"success": False, "n_done": 0, "n_total": 1, "progress": 0.0},
+                    "walk_in_progress": walking,
+                    "manip_in_progress": manip,
+                    "outcomes": outs,
+                }
+
+            def step(self, cmd: str) -> dict:
+                self.last_cmd = cmd
+                if cmd.startswith("[Forward]"):
+                    return self._obs(bad=True)
+                self._resumes = 0
+                return self._obs(walking=True, manip=True)
+
+            def resume_walk(self) -> dict:
+                self._resumes += 1
+                still = self._resumes < 5
+                return self._obs(walking=still, manip=still)
+
+            def cancel_walk(self) -> None:
+                self.cancels += 1
+
+        seen_prompts: list[str] = []
+
+        class _RecBackend(_FakeAssistantBackend):
+            def generate(self, messages: list[dict]) -> str:
+                for m in messages:
+                    c = m.get("content")
+                    if isinstance(c, list):
+                        for p in c:
+                            if isinstance(p, dict) and p.get("type") == "text":
+                                seen_prompts.append(str(p.get("text") or ""))
+                return super().generate(messages)
+
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(
+            ["$silent$", "$interrupt$ Wait, stop grabbing that right now please!", "$silent$", "$interrupt$ In flight at exit please stop!"]
+        ) as sup:
+            env = _ManipFailEnv()
+            proto = _make_proto(sup.url, max_ticks=5)
+            backend = _RecBackend(
+                [
+                    '<reasoning>Move forward.</reasoning><action>forward(3)</action><speak>Moving forward now to inspect the room.</speak>',
+                    '<reasoning>Pick juice.</reasoning><action>pick("orange juice")</action><speak>Picking up the orange juice carton carefully right now.</speak>',
+                    '<reasoning>Retry pick.</reasoning><action>pick("orange juice")</action><speak>Trying again.</speak>',
+                    '<reasoning>Hold on.</reasoning><action>pick("orange juice")</action><speak>Still holding on.</speak>',
+                ]
+            )
+            args = _make_args(latency_mode="fixed", fixed_latency_s=0.1, action_chunk_s=1.0, tts_mode="estimated")
+            args.human_tts = True
+            args.manip_chunk_s = 0.5
+            args.save_audio_dir = str(Path(tmp) / "audio")
+            args.assistant_object_interface = "nl_id_free"
+            args.human_persona = ""
+            dlog_path = Path(tmp) / "gate_c.json"
+            dlog = DialogueLog(dlog_path)
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    env, proto, backend, dlog, args, env._obs(), goal_text="Move the juice."
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+
+            # Zero Progress: or yaw= leak in assistant prompts
+            for p_txt in seen_prompts:
+                self.assertNotIn("Progress:", p_txt)
+                self.assertNotIn("yaw=", p_txt)
+                self.assertNotIn("5.88", p_txt)
+            self.assertTrue(any("blocked" in p.lower() for p in seen_prompts), seen_prompts)
+
+            # Manip preemption tracked under manip_preempted, NOT walk_preempted
+            self.assertEqual(proto._n.get("walk_preempted", 0), 0)
+            self.assertGreaterEqual(proto._n.get("manip_preempted", 0), 1)
+
+            # Counters export latency_superseded and audio summary matches delivered human count
+            counters = bel.eval_counters(proto, backend)
+            self.assertIn("latency_superseded", counters)
+            self.assertEqual(counters["audio"]["human_utterances"], counters["supervisor_interrupts"])
+            self.assertAlmostEqual(
+                counters["audio"]["total_human_speech_s"],
+                counters["latency"]["total_human_speech_time_s"],
+                delta=0.05,
+            )
+
+            # dispatch_tick present in human_speech_time -> build_realtime_timeline keys human_clips by dispatch tick
+            dlg_events = json.loads(dlog_path.read_text(encoding="utf-8"))["events"]
+            hst = [e for e in dlg_events if e.get("marker") == "human_speech_time"]
+            self.assertTrue(hst and "dispatch_tick=" in str(hst[0].get("ref") or ""), hst)
+            import re as _re
+
+            disp_m = _re.search(r"dispatch_tick=(\d+)", str(hst[0]["ref"]))
+            self.assertIsNotNone(disp_m, hst[0])
+            disp_t = int(disp_m.group(1))
+            rt = build_realtime_timeline(
+                [{"path": "f.png", "global_index": 0, "turn": 0}],
+                dlg_events,
+                {"counters": counters},
+                prologue_fps=12.0,
+            )
+            self.assertIn(disp_t, rt.human_clips)
+            # mux_episode_av matches tickXXXX_human.wav
+            eval_p = Path(tmp) / "eval.json"
+            eval_p.write_text(json.dumps({"counters": counters}), encoding="utf-8")
+            audio_dir = Path(tmp) / "audio"
+            self.assertTrue(
+                any(audio_dir.glob(f"tick{disp_t:04d}_human*.wav")),
+                f"missing tick{disp_t:04d}_human wav in {list(audio_dir.iterdir())}",
+            )
+            specs = collect_timed_clip_specs(audio_dir, eval_p, dialogue_json=dlog_path, video_fps=12.0)
+            self.assertTrue(any("human" in str(s.path) for s in specs), specs)
+
 
 if __name__ == "__main__":
     unittest.main()

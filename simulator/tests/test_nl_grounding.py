@@ -919,6 +919,26 @@ class NLResolutionTest(unittest.TestCase):
                 f"wrong error_kind for {cmd!r}: {r_no}",
             )
 
+    def test_sanitize_action_error_strips_pose_yaw_and_action_num(self) -> None:
+        raw = (
+            "Your last command '[Forward] 3' did NOT fully succeed "
+            "(forward 1.80 m from (5.88,-0.95) yaw=-54: only 0.75 m clear ahead (wall/furniture))."
+        )
+        san = sanitize_action_error_nl(raw)
+        self.assertEqual(san, "The path ahead is blocked; try turning or moving around.")
+        self.assertNotIn("yaw", san.lower())
+        self.assertNotIn("5.88", san)
+
+        from simulator.interaction.nl_grounding import _scrub_sim_tokens
+
+        scrubbed = _scrub_sim_tokens(
+            "Your last command '[Forward] 3' stopped from (4.69, -1.08) yaw=-114"
+        )
+        self.assertNotIn("action 3", scrubbed.lower())
+        self.assertNotIn("4.69", scrubbed)
+        self.assertNotIn("yaw", scrubbed.lower())
+        self.assertNotIn("from", scrubbed.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

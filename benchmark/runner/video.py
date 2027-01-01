@@ -812,6 +812,8 @@ def build_realtime_timeline(
             if isinstance(tick, int):
                 tick_sim_t[tick] = cur_sim_s
             h_tick = tick if isinstance(tick, int) else (pending_human_utt[0] if pending_human_utt else 0)
+            disp_m = re.search(r"\bdispatch_tick=(\d+)\b", str(ev.get("ref") or ""))
+            h_wav_tick = int(disp_m.group(1)) if disp_m else h_tick
             h_text = pending_human_utt[1] if pending_human_utt else ""
             pending_human_utt = None
             if not h_text:
@@ -829,7 +831,7 @@ def build_realtime_timeline(
                             h_text = look_txt
                             consumed_deferred_utt_indices.add(look_i)
                             break
-            human_clips.setdefault(h_tick, []).append(
+            human_clips.setdefault(h_wav_tick, []).append(
                 {
                     "start_s": start_s,
                     "end_s": end_s,
@@ -914,6 +916,7 @@ def build_realtime_timeline(
     for kind_key, label in (
         ("latency_barge_ins", "barge_in"),
         ("latency_self_aborts", "self_abort"),
+        ("latency_superseded", "superseded"),
     ):
         for row in counters.get(kind_key) or ():
             if isinstance(row, Mapping) and float(row.get("speech_duration_s", 0.0) or 0.0) > 0.0:
