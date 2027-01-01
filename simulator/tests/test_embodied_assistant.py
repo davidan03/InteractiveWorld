@@ -3281,6 +3281,11 @@ class EmbodiedAssistantTest(unittest.TestCase):
             dlog.close(stop_reason=proto._stop_reason)
             self.assertEqual(proto._stop_reason, "supervisor_done")
             self.assertIsNotNone(proto._n.get("declared_at_tick"))
+            self.assertIsNotNone(proto._n.get("raw_declared_at_tick"))
+            self.assertGreaterEqual(
+                proto._n["raw_declared_at_tick"],
+                proto._n["declared_at_tick"],
+            )
             self.assertEqual(proto._n["n_raw_human_actions"], len(proto._human_action_trace))
             self.assertEqual(
                 proto._n["n_semantic_human_actions"],

@@ -6816,6 +6816,7 @@ def _run_embodied_assistant_episode(
                 _emit_assistant_delivery(popped_end[0], popped_end[1], cur_tick)
         proto._n["mode_done"] = proto._n.get("mode_done", 0) + 1
         proto._n["declared_at_tick"] = semantic_ticks
+        proto._n["raw_declared_at_tick"] = cur_tick
         proto._n["ticks"] = proto._n.get("ticks", 0) + 1
         proto._n["n_raw_ticks"] = proto._n["ticks"]
         proto._stop_reason = "assistant_done"
@@ -6965,6 +6966,7 @@ def _run_embodied_assistant_episode(
             if sup_out.get("done"):
                 proto._stop_reason = "supervisor_done"
                 proto._n["declared_at_tick"] = semantic_ticks
+                proto._n["raw_declared_at_tick"] = tick
                 if cap is not None and turn_opened_for_tick:
                     cap.record(
                         parsed_mode="supervisor_done",

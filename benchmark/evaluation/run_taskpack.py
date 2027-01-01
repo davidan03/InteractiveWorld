@@ -1484,7 +1484,7 @@ def _process_metrics(
                 )
             ),
             "declared_at_tick": declared_at_tick,
-            "raw_declared_at_tick": declared_at_tick,
+            "raw_declared_at_tick": proto._n.get("raw_declared_at_tick", declared_at_tick),
             "semantic_declared_at_tick": (
                 int(declared_at_tick) - credited_recovery_ticks
                 if declared_at_tick is not None
