@@ -294,6 +294,87 @@ class InteractiveHumanGatewayTest(unittest.TestCase):
         self.assertEqual(args.human_policy_mode, "natural")
         self.assertEqual(args.interactive_human_port, 8899)
 
+    def test_gateway_mode2_supervisor_http_roundtrip_and_directive_parse(self) -> None:
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+        from simulator.interaction.interactive_human import format_supervisor_directive
+
+        self.assertEqual(format_supervisor_directive(supervisor_mode="silent"), "$silent$")
+        self.assertEqual(format_supervisor_directive(supervisor_mode="done"), "$done$")
+        self.assertEqual(
+            format_supervisor_directive(supervisor_mode="interrupt", speak="Check the counter."),
+            "$interrupt$ Check the counter.",
+        )
+        self.assertEqual(
+            format_supervisor_directive(supervisor_mode="error", speak="Stop right now!"),
+            "$error$ Stop right now!",
+        )
+        self.assertEqual(
+            format_supervisor_directive(supervisor_mode="error", speak=""),
+            "$silent$",
+        )
+
+        proto = object.__new__(IsaacAgentLoop)
+        proto._n = {}
+        proto._supervisor_history = []
+        proto.frame_max_side = 0
+        proto.human_timeout_s = 10.0
+        proto._human_persona = None
+        cases = [
+            ("silent", "", "silence"),
+            ("interrupt", "Turn left.", "interrupt"),
+            ("error", "Stop immediately!", "error"),
+            ("done", "", "done"),
+        ]
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with InteractiveHumanGateway(host="127.0.0.1", port=0, mode="web", timeout_s=10.0) as gw:
+            proto.human_server = gw.url
+            for sup_mode, speak, expected_parsed_mode in cases:
+                out_holder: list[dict] = []
+
+                def _call_sim() -> None:
+                    out_holder.append(
+                        proto._supervisor_turn(
+                            {"frames": []},
+                            "",
+                            [],
+                            supervisor_view="tpv",
+                            goal_text="Put the water glass on the table.",
+                        )
+                    )
+
+                th = threading.Thread(target=_call_sim, daemon=True)
+                th.start()
+                pending = None
+                for _ in range(50):
+                    with opener.open(f"{gw.ui_url}api/state", timeout=5.0) as sr:
+                        st = json.loads(sr.read().decode("utf-8"))
+                    if st.get("pending_turn"):
+                        pending = st["pending_turn"]
+                        break
+                    time.sleep(0.02)
+                self.assertIsNotNone(pending)
+                assert pending is not None
+                self.assertEqual(pending["role_mode"], "embodied_assistant")
+                self.assertEqual(pending["view_label"], "TPV Supervisor")
+                sub_req = urllib.request.Request(
+                    f"{gw.ui_url}api/submit",
+                    data=json.dumps(
+                        {
+                            "turn_id": pending["turn_id"],
+                            "supervisor_mode": sup_mode,
+                            "speak": speak,
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(sub_req, timeout=5.0) as sr2:
+                    self.assertTrue(json.loads(sr2.read().decode("utf-8"))["ok"])
+                th.join(timeout=5.0)
+                self.assertEqual(len(out_holder), 1)
+                self.assertEqual(out_holder[0]["mode"], expected_parsed_mode)
+                self.assertEqual(out_holder[0]["done"], sup_mode == "done")
+
 
 if __name__ == "__main__":
     unittest.main()

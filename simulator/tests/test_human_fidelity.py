@@ -84,6 +84,58 @@ class HumanFidelityTest(unittest.TestCase):
             self.assertEqual(sorted(res["by_persona"].keys()), ["baseline", "speed_demon"])
             self.assertEqual(res["by_persona"]["speed_demon"]["barge_in_rate_per_ep"], 1.0)
 
+    def test_analyze_group_mode2_supervisor_and_assistant_ranking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            w = Path(tmp) / "workers" / "gpu_0_0"
+            w.mkdir(parents=True)
+            for tag, asst, dmcr, spk in (
+                ("ep1", "model_a", 0.25, "Stop, grab the plain mug."),
+                ("ep2", "model_b", 0.75, "Good job, avoid <glass_spiked> (1)."),
+            ):
+                (w / f"{tag}_eval.json").write_text(
+                    json.dumps(
+                        {
+                            "task_id": "WATCH-14014",
+                            "role_mode": "embodied_assistant",
+                            "assistant_model": asst,
+                            "eval_valid": True,
+                            "task_goal": {"met": dmcr >= 1.0, "progress": dmcr},
+                            "counters": {
+                                "role_mode": "embodied_assistant",
+                                "supervisor_calls": 4,
+                                "walk_preempted": 1,
+                                "manip_preempted": 1,
+                                "nl_grounding_ok": 3,
+                                "nl_grounding_fail": 1,
+                                "latency": {"sim_time_s": 20.0},
+                            },
+                            "transcript": [
+                                {"supervisor_mode": "done", "supervisor_say": ""},
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (w / f"{tag}_dialogue.json").write_text(
+                    json.dumps(
+                        {
+                            "events": [
+                                {"kind": "utterance", "speaker": "human", "text": spk},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            res = ehf.analyze_group("m2", [tmp])
+            self.assertEqual(res["n"], 2)
+            self.assertEqual(res["role_modes"], ["embodied_assistant"])
+            self.assertAlmostEqual(res["turns_per_ep"], 4.0, places=3)
+            self.assertAlmostEqual(res["preemptions_per_ep"], 2.0, places=3)
+            self.assertAlmostEqual(res["nl_grounding_ok_rate"], 0.75, places=3)
+            self.assertAlmostEqual(res["key_leak_rate"], 0.5, places=3)
+            self.assertAlmostEqual(res["by_assistant"]["model_a"], 0.25, places=3)
+            self.assertAlmostEqual(res["by_assistant"]["model_b"], 0.75, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,6 +44,21 @@ def format_human_xml(
     )
 
 
+def format_supervisor_directive(
+    *, supervisor_mode: str = "silent", speak: str = ""
+) -> str:
+    """Format a real human Mode-2 supervisor directive token."""
+    mode = str(supervisor_mode or "silent").strip().lower()
+    clean_s = " ".join(str(speak or "").split()).strip()
+    if mode == "done":
+        return "$done$"
+    if mode == "error":
+        return f"$error$ {clean_s}" if clean_s else "$silent$"
+    if mode == "interrupt":
+        return f"$interrupt$ {clean_s}" if clean_s else "$silent$"
+    return "$silent$"
+
+
 def _is_probe_request(request: Mapping[str, Any]) -> bool:
     system = str(request.get("system") or "").strip().lower()
     msgs = request.get("messages") or []
@@ -104,13 +119,18 @@ def extract_turn_view(request: Mapping[str, Any]) -> dict[str, Any]:
         if txt:
             history.append({"role": role, "text": txt[:600]})
 
+    sys_text = str(request.get("system") or "")
+    sys_low = sys_text.lower()
+    is_mode2_sup = "$silent$" in sys_low and "$interrupt$" in sys_low
     return {
-        "system": str(request.get("system") or ""),
+        "system": sys_text,
         "user_text": user_text,
         "assistant_say": assistant_say,
         "images_b64": images_b64,
         "visible_objects": seen_objs[:48],
         "history": history,
+        "role_mode": "embodied_assistant" if is_mode2_sup else "wearable_assistant",
+        "view_label": "TPV Supervisor" if is_mode2_sup else "FPV",
     }
 
 
@@ -148,7 +168,7 @@ _UI_HTML = """<!doctype html>
 <body>
   <div class="card">
     <div class="header">
-      <strong>InteractiveWorld FPV</strong>
+      <strong id="viewTitle">InteractiveWorld FPV</strong>
       <div class="row">
         <span id="taskBadge" class="badge">Task: —</span>
         <span id="clockBadge" class="badge">Sim: 0.00s</span>
@@ -176,6 +196,7 @@ _UI_HTML = """<!doctype html>
       <strong>Your Turn</strong>
       <span id="timerBadge" class="badge">Reaction: 0.0s</span>
     </div>
+    <div id="mode1Panel">
     <div>
       <label>Action Verbs</label>
       <div class="chips" id="verbChips"></div>
@@ -203,6 +224,22 @@ _UI_HTML = """<!doctype html>
       <button id="submitBtn" class="primary" type="button">Send Turn (Enter)</button>
       <button id="listenBtn" class="secondary" type="button">Listen / Pass</button>
       <button id="clearBtn" class="secondary" type="button">Clear</button>
+    </div>
+    </div>
+    <div id="mode2Panel" style="display:none;flex-direction:column;gap:10px;">
+      <div>
+        <label>Supervisor Guidance / Safety Stop Speech</label>
+        <div class="row">
+          <input id="supSpeakInput" type="text" placeholder="Speak to guide, interrupt, or stop the robot..." />
+          <button id="supMicBtn" class="secondary" type="button" title="Browser voice input">Mic</button>
+        </div>
+      </div>
+      <div class="row" style="flex-wrap:wrap;">
+        <button id="supSilentBtn" class="secondary" type="button">Stay Silent ($silent$)</button>
+        <button id="supInterruptBtn" class="primary" type="button">Guide / Interrupt ($interrupt$)</button>
+        <button id="supErrorBtn" class="secondary" type="button" style="background:#7f1d1d;color:#fecaca;">Safety Stop ($error$)</button>
+        <button id="supDoneBtn" class="secondary" type="button" style="background:#14532d;color:#bbf7d0;">Declare Done ($done$)</button>
+      </div>
     </div>
     <div id="feedback" style="font-size:12px;color:var(--muted);"></div>
   </div>
@@ -253,9 +290,32 @@ document.getElementById("clearBtn").onclick = () => {
   document.getElementById("actionInput").value = "";
   document.getElementById("speakInput").value = "";
 };
+async function submitSupervisor(mode) {
+  if (currentTurnId === null) return;
+  const speak = document.getElementById("supSpeakInput").value;
+  const resp = await fetch("/api/submit", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ turn_id: currentTurnId, supervisor_mode: mode, speak }),
+  });
+  const data = await resp.json();
+  if (data.ok) {
+    document.getElementById("feedback").textContent = `Submitted ${mode} turn #${currentTurnId} (reaction ${data.reaction_s.toFixed(2)}s)`;
+    document.getElementById("supSpeakInput").value = "";
+    currentTurnId = null;
+  } else {
+    document.getElementById("feedback").textContent = `Error: ${data.error || "submit failed"}`;
+  }
+}
+document.getElementById("supSilentBtn").onclick = () => submitSupervisor("silent");
+document.getElementById("supInterruptBtn").onclick = () => submitSupervisor("interrupt");
+document.getElementById("supErrorBtn").onclick = () => submitSupervisor("error");
+document.getElementById("supDoneBtn").onclick = () => submitSupervisor("done");
 document.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.target.id === "actionInput" || e.target.id === "speakInput")) {
     e.preventDefault(); submitTurn(false);
+  } else if (e.key === "Enter" && e.target.id === "supSpeakInput") {
+    e.preventDefault(); submitSupervisor("interrupt");
   }
 });
 
@@ -263,10 +323,15 @@ const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
 if (SpeechRec) {
   const rec = new SpeechRec();
   rec.lang = "en-US"; rec.interimResults = false;
-  rec.onresult = (ev) => { document.getElementById("speakInput").value = ev.results[0][0].transcript; };
+  rec.onresult = (ev) => {
+    const target = document.getElementById("mode2Panel").style.display !== "none" ? "supSpeakInput" : "speakInput";
+    document.getElementById(target).value = ev.results[0][0].transcript;
+  };
   document.getElementById("micBtn").onclick = () => rec.start();
+  document.getElementById("supMicBtn").onclick = () => rec.start();
 } else {
   document.getElementById("micBtn").style.display = "none";
+  document.getElementById("supMicBtn").style.display = "none";
 }
 
 setInterval(() => {
@@ -289,6 +354,10 @@ async function pollState() {
       if (currentTurnId !== t.turn_id) {
         currentTurnId = t.turn_id;
         turnShownAt = performance.now();
+        const isMode2 = t.role_mode === "embodied_assistant";
+        document.getElementById("viewTitle").textContent = "InteractiveWorld " + (t.view_label || "FPV");
+        document.getElementById("mode1Panel").style.display = isMode2 ? "none" : "block";
+        document.getElementById("mode2Panel").style.display = isMode2 ? "flex" : "none";
         document.getElementById("asstSay").textContent = t.assistant_say || st.live_assistant_text || "(silent)";
         document.getElementById("sysText").textContent = t.system || "";
         document.getElementById("obsText").textContent = t.user_text || "";
@@ -469,6 +538,7 @@ class InteractiveHumanGateway:
         action: str = "",
         speak: str = "",
         reasoning: str = "",
+        supervisor_mode: str = "",
     ) -> dict[str, Any]:
         """Programmatic / HTTP turn submission from the real human player."""
         with self._lock:
@@ -481,18 +551,35 @@ class InteractiveHumanGateway:
                     "error": f"stale turn_id {turn_id}; expected {self._pending['turn_id']}",
                 }
             reaction_s = max(0.0, time.perf_counter() - float(self._pending["created_wall_s"]))
-            xml = format_human_xml(action=action, speak=speak, reasoning=reasoning)
-            rec = {
-                "turn_id": int(turn_id),
-                "action": str(action or "").strip(),
-                "speak": str(speak or "").strip(),
-                "reaction_s": round(reaction_s, 3),
-                "sim_time_s": round(self._sim_time_s, 3),
-            }
+            is_mode2 = (
+                str(self._pending.get("role_mode") or "") == "embodied_assistant"
+                or bool(str(supervisor_mode or "").strip())
+            )
+            if is_mode2:
+                sup_mode = str(supervisor_mode or "").strip().lower()
+                if not sup_mode:
+                    sup_mode = "interrupt" if str(speak or "").strip() else "silent"
+                text = format_supervisor_directive(supervisor_mode=sup_mode, speak=speak)
+                rec = {
+                    "turn_id": int(turn_id),
+                    "supervisor_mode": sup_mode,
+                    "speak": str(speak or "").strip(),
+                    "reaction_s": round(reaction_s, 3),
+                    "sim_time_s": round(self._sim_time_s, 3),
+                }
+            else:
+                text = format_human_xml(action=action, speak=speak, reasoning=reasoning)
+                rec = {
+                    "turn_id": int(turn_id),
+                    "action": str(action or "").strip(),
+                    "speak": str(speak or "").strip(),
+                    "reaction_s": round(reaction_s, 3),
+                    "sim_time_s": round(self._sim_time_s, 3),
+                }
             self.turns.append(rec)
             self._pending_response = {
                 "ok": True,
-                "text": xml,
+                "text": text,
                 "wall_s": round(reaction_s, 4),
                 "interactive_human": True,
             }
@@ -513,6 +600,32 @@ class InteractiveHumanGateway:
         objs = turn.get("visible_objects") or []
         if objs:
             print(f"Visible: {', '.join(f'<{k}>' for k in objs[:16])}", flush=True)
+        if turn.get("role_mode") == "embodied_assistant":
+            sup_mode = str(
+                self._input_fn("Mode (silent/interrupt/error/done): ") or "silent"
+            ).strip()
+            speak = (
+                str(self._input_fn("Speak (optional): ") or "").strip()
+                if sup_mode.lower() in {"interrupt", "error"}
+                else ""
+            )
+            reaction_s = max(0.0, time.perf_counter() - t0)
+            rec = {
+                "turn_id": int(turn["turn_id"]),
+                "supervisor_mode": sup_mode,
+                "speak": speak,
+                "reaction_s": round(reaction_s, 3),
+                "sim_time_s": round(self._sim_time_s, 3),
+            }
+            self.turns.append(rec)
+            return {
+                "ok": True,
+                "text": format_supervisor_directive(
+                    supervisor_mode=sup_mode, speak=speak
+                ),
+                "wall_s": round(reaction_s, 4),
+                "interactive_human": True,
+            }
         action = str(self._input_fn("Action (e.g. [Walk] <mug> (1), or empty): ") or "").strip()
         speak = str(self._input_fn("Speak (optional): ") or "").strip()
         reaction_s = max(0.0, time.perf_counter() - t0)
@@ -601,6 +714,7 @@ class InteractiveHumanGateway:
                 action=str(payload.get("action") or ""),
                 speak=str(payload.get("speak") or payload.get("say") or ""),
                 reasoning=str(payload.get("reasoning") or payload.get("thought") or ""),
+                supervisor_mode=str(payload.get("supervisor_mode") or ""),
             )
             status = int(res.pop("status", 200))
             self._write_json(handler, status, res)

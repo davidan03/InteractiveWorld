@@ -6572,6 +6572,16 @@ def _run_embodied_assistant_episode_impl(
                         )
                     else:
                         notice_prefix = "[User spoke while you were thinking]"
+            elif (
+                not sim_clock.config.simultaneous_talk_over
+                and not sim_clock.config.barge_in
+                and sim_clock.config.action_chunk_s <= 0.0
+                and sim_clock.config.manip_chunk_s <= 0.0
+            ):
+                sim_clock.advance_for_idle_wait()
+                popped_tb = sim_clock.pop_ready_response(cur_tick)
+                if popped_tb is not None:
+                    _emit_assistant_delivery(popped_tb[0], popped_tb[1], cur_tick)
         if sim_clock.enabled and sup_dur_s > 0.0:
             if (
                 sim_clock.has_in_flight
@@ -7034,20 +7044,41 @@ def _run_embodied_assistant_episode_impl(
                 )
                 if sim_clock.enabled:
                     sup_delay_s = sim_clock.compute_inference_delay_s(sup_gen_s)
-                    sup_ready_at = sim_clock.sim_time_s + max(0.0, sup_delay_s)
-                    sup_in_flight = {
-                        "ready_at_s": sup_ready_at,
-                        "sup_out": dict(sup_out),
-                        "sup_utt": sup_utt,
-                        "dispatched_at_tick": tick,
-                        "heard": heard_for_sup,
-                    }
-                    if sim_clock.sim_time_s + 1e-9 >= sup_ready_at:
+                    _is_turn_based_mode2 = (
+                        not sim_clock.config.simultaneous_talk_over
+                        and not sim_clock.config.barge_in
+                        and sim_clock.config.action_chunk_s <= 0.0
+                        and sim_clock.config.manip_chunk_s <= 0.0
+                    )
+                    if _is_turn_based_mode2:
+                        if sim_clock.has_in_flight:
+                            sim_clock.advance_for_idle_wait()
+                            popped_tb = sim_clock.pop_ready_response(tick)
+                            if popped_tb is not None:
+                                _emit_assistant_delivery(popped_tb[0], popped_tb[1], tick)
+                        if sup_delay_s > 0.0:
+                            sim_clock.sim_time_s += sup_delay_s
+                            sim_clock.total_idle_wait_s += sup_delay_s
                         sup_in_flight = None
                         _deliver_supervisor_interrupt(
                             sup_out, sup_utt, tick, dispatched_at_tick=tick
                         )
                         just_interrupted = True
+                    else:
+                        sup_ready_at = sim_clock.sim_time_s + max(0.0, sup_delay_s)
+                        sup_in_flight = {
+                            "ready_at_s": sup_ready_at,
+                            "sup_out": dict(sup_out),
+                            "sup_utt": sup_utt,
+                            "dispatched_at_tick": tick,
+                            "heard": heard_for_sup,
+                        }
+                        if sim_clock.sim_time_s + 1e-9 >= sup_ready_at:
+                            sup_in_flight = None
+                            _deliver_supervisor_interrupt(
+                                sup_out, sup_utt, tick, dispatched_at_tick=tick
+                            )
+                            just_interrupted = True
                 else:
                     _deliver_supervisor_interrupt(
                         sup_out, sup_utt, tick, dispatched_at_tick=tick

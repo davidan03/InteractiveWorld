@@ -224,29 +224,67 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
                 n_repeat_cmd += 1
             prev_cmd = cmd
 
-        # Transcript speech hygiene + XML validity
-        model_turns = [t for t in transcript if t.get("human_model_call") is True]
-        n_model_turns = len(model_turns)
-        n_valid_xml = 0
-        n_stub_cot = 0
+        # Transcript speech hygiene + XML validity (Mode 1) or supervisor directives (Mode 2)
+        role_mode = str(ev.get("role_mode") or counters.get("role_mode") or "wearable_assistant")
+        is_mode2 = role_mode == "embodied_assistant"
         n_spoken = 0
         n_key_leak = 0
         n_refusal = 0
         spoken_words: list[int] = []
-        for t in model_turns:
-            raw = str(t.get("human_raw") or "")
-            if "<action>" in raw and "</action>" in raw and "<speak>" in raw and "</speak>" in raw:
-                n_valid_xml += 1
-            if _is_stub_reasoning(raw):
-                n_stub_cot += 1
-            spk = str(t.get("human_say") or "").strip()
-            if spk:
+        n_valid_xml = 0
+        n_stub_cot = 0
+        if is_mode2:
+            sup_turns = [t for t in transcript if "supervisor_mode" in t]
+            n_model_turns = int(counters.get("supervisor_calls") or len(sup_turns))
+            n_valid_xml = n_model_turns
+            dlg_path = Path(p.removesuffix("_eval.json") + "_dialogue.json")
+            sup_utts: list[str] = []
+            if dlg_path.is_file():
+                try:
+                    dlg_data = json.loads(dlg_path.read_text(encoding="utf-8"))
+                    for dev in (dlg_data.get("events") if isinstance(dlg_data, dict) else None) or ():
+                        if not isinstance(dev, dict):
+                            continue
+                        if dev.get("kind") != "utterance" or str(dev.get("speaker") or "").lower() != "human":
+                            continue
+                        meta = dev.get("meta") if isinstance(dev.get("meta"), dict) else {}
+                        if meta.get("channel") == "action" or ("ok" in meta and "channel" not in meta):
+                            continue
+                        txt = str(dev.get("text") or "").strip()
+                        if txt and not txt.startswith(("<reasoning>", "<action>")):
+                            sup_utts.append(txt)
+                except Exception:
+                    sup_utts = []
+            if not sup_utts:
+                sup_utts = [
+                    str(t.get("supervisor_say") or "").strip()
+                    for t in sup_turns
+                    if str(t.get("supervisor_say") or "").strip()
+                ]
+            for spk in sup_utts:
                 n_spoken += 1
                 spoken_words.append(len(spk.split()))
                 if _KEY_LEAK_RE.search(spk):
                     n_key_leak += 1
                 if _REFUSAL_RE.search(spk):
                     n_refusal += 1
+        else:
+            model_turns = [t for t in transcript if t.get("human_model_call") is True]
+            n_model_turns = len(model_turns)
+            for t in model_turns:
+                raw = str(t.get("human_raw") or "")
+                if "<action>" in raw and "</action>" in raw and "<speak>" in raw and "</speak>" in raw:
+                    n_valid_xml += 1
+                if _is_stub_reasoning(raw):
+                    n_stub_cot += 1
+                spk = str(t.get("human_say") or "").strip()
+                if spk:
+                    n_spoken += 1
+                    spoken_words.append(len(spk.split()))
+                    if _KEY_LEAK_RE.search(spk):
+                        n_key_leak += 1
+                    if _REFUSAL_RE.search(spk):
+                        n_refusal += 1
 
         timing = ev.get("timing_s") or {}
         t_human_val = timing.get("t_human_s")
@@ -294,6 +332,7 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
                 "task_id": str(ev.get("task_id") or ""),
                 "family": str(ev.get("task_id") or "").split("-")[0],
                 "persona": str((counters.get("persona") or {}).get("name") or "none"),
+                "role_mode": role_mode,
                 "assistant_model": str(ev.get("assistant_model") or ""),
                 "human_model": str(ev.get("human_model") or ""),
                 "eval_valid": bool(ev.get("eval_valid")),
@@ -329,6 +368,10 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
                 "mean_human_lat_s": mean_human_lat,
                 "sim_time_s": float(lat.get("sim_time_s") or 0.0),
                 "stop_reason": str(counters.get("stop_reason") or ""),
+                "walk_preempted": int(counters.get("walk_preempted") or 0),
+                "manip_preempted": int(counters.get("manip_preempted") or 0),
+                "nl_grounding_ok": int(counters.get("nl_grounding_ok") or 0),
+                "nl_grounding_fail": int(counters.get("nl_grounding_fail") or 0),
             }
         )
 
@@ -359,11 +402,19 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
     lats = [r["mean_human_lat_s"] for r in ok_rows if r["mean_human_lat_s"] is not None]
 
     by_task: dict[str, list[float]] = collections.defaultdict(list)
+    by_assistant: dict[str, list[float]] = collections.defaultdict(list)
     by_pers_rows: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for r in ok_rows:
         by_task[r["task_id"]].append(r["delta_mcr"])
+        by_assistant[r["assistant_model"] or "unknown"].append(r["delta_mcr"])
         by_pers_rows[r["persona"]].append(r)
     task_means = {k: statistics.mean(v) for k, v in sorted(by_task.items())}
+    assistant_means = {k: statistics.mean(v) for k, v in sorted(by_assistant.items())}
+    tot_preempts = sum(r["walk_preempted"] + r["manip_preempted"] for r in ok_rows)
+    tot_nl_ok = sum(r["nl_grounding_ok"] for r in ok_rows)
+    tot_nl_fail = sum(r["nl_grounding_fail"] for r in ok_rows)
+    tot_nl = tot_nl_ok + tot_nl_fail
+    role_modes = sorted({r["role_mode"] for r in ok_rows if r.get("role_mode")})
     by_persona: dict[str, dict[str, Any]] = {}
     for pers in sorted(by_pers_rows):
         pr = by_pers_rows[pers]
@@ -419,7 +470,11 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
         "mean_stale_s": statistics.mean([r["mean_stale_s"] for r in ok_rows]),
         "mean_human_lat_s": statistics.mean(lats) if lats else None,
         "by_persona": by_persona,
+        "by_assistant": assistant_means,
         "task_means": task_means,
+        "role_modes": role_modes,
+        "preemptions_per_ep": tot_preempts / n,
+        "nl_grounding_ok_rate": (tot_nl_ok / tot_nl) if tot_nl else None,
         "rows": ok_rows,
     }
 
@@ -436,6 +491,12 @@ def main() -> None:
         "--reference",
         default="",
         help="Optional LABEL to compute per-task MAE & Spearman/Pearson correlation against",
+    )
+    parser.add_argument(
+        "--rank-by",
+        choices=("task", "assistant"),
+        default="task",
+        help="Key used to align reference comparison (default: task; use 'assistant' for Pillar 2 GAUGE ranking)",
     )
     parser.add_argument("--json-out", default="")
     args = parser.parse_args()
@@ -458,10 +519,12 @@ def main() -> None:
             continue
         vs_ref = "—"
         if ref and ref["n"] > 0 and r["label"] != ref["label"]:
-            common = sorted(set(r["task_means"]) & set(ref["task_means"]))
+            r_map = r["by_assistant"] if args.rank_by == "assistant" else r["task_means"]
+            ref_map = ref["by_assistant"] if args.rank_by == "assistant" else ref["task_means"]
+            common = sorted(set(r_map) & set(ref_map))
             if common:
-                xs = [r["task_means"][t] for t in common]
-                ys = [ref["task_means"][t] for t in common]
+                xs = [r_map[t] for t in common]
+                ys = [ref_map[t] for t in common]
                 mae = statistics.mean(abs(x - y) for x, y in zip(xs, ys))
                 rho = _spearman(xs, ys)
                 tau = _kendall_tau(xs, ys)
@@ -473,6 +536,7 @@ def main() -> None:
                 vs_ref = f"{mae*100:.1f}pp / ρ={rho_s} / τ={tau_s} / close={close_s} / wide={wide_s} (k={len(common)})"
                 r["vs_reference"] = {
                     "reference": ref["label"],
+                    "rank_by": args.rank_by,
                     "k": len(common),
                     "mae": round(mae, 4),
                     "pearson_r": _pearson(xs, ys),

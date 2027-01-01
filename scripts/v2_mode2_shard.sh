@@ -58,6 +58,7 @@ fi
 export TASK_IDS="${TASK_IDS:?TASK_IDS or TASK_IDS_COLON required}"
 export SEED="${SEED:-0}"
 export VIDEO_MODE="${VIDEO_MODE:-all}"
+export DUPLEX_MODE="${DUPLEX_MODE:-full_duplex}"
 export IO_CAPTURE="${IO_CAPTURE:-}"
 export N_ROLLOUTS="${N_ROLLOUTS:-1}"
 export LOCAL_JOB_BUDGET_USD="${LOCAL_JOB_BUDGET_USD:-8}"
@@ -113,7 +114,7 @@ trap 'on_exit' EXIT
   "${ASSISTANT_PROVIDER}" "${ASSISTANT_MODEL}" "${ASSISTANT_TOKENS}" "${ASSISTANT_FRAME_CAP}" \
   "${HUMAN_PROVIDER}" "${HUMAN_MODEL}" \
   "${SUPERVISOR_VIEW}" "${ASSISTANT_OBJECT_INTERFACE}" "${ASSISTANT_POLL_INTERVAL_S}" "${PERSONA}" "${HUMAN_POLICY_MODE}" \
-  "${VIDEO_MODE}" "${IO_CAPTURE}" "${N_ROLLOUTS}" "${SEED}" "${LOCAL_VLLM_MODEL_PATH}" "${VLLM_URL}" -- "${PASS_ARGS[@]}" <<'PY'
+  "${VIDEO_MODE}" "${DUPLEX_MODE}" "${IO_CAPTURE}" "${N_ROLLOUTS}" "${SEED}" "${LOCAL_VLLM_MODEL_PATH}" "${VLLM_URL}" -- "${PASS_ARGS[@]}" <<'PY'
 import json, math, sys
 argv = sys.argv[1:]
 sep = argv.index("--")
@@ -121,9 +122,28 @@ fixed, extra = argv[:sep], argv[sep + 1:]
 (
     matrix_json, out_root, task_ids_s, stamp,
     a_prov, a_mod, a_toks, a_fcap, h_prov, h_mod,
-    sup_view, a_obj_iface, a_poll_s, persona, h_pol, video_mode, io_capture, n_rollouts_s, seed,
+    sup_view, a_obj_iface, a_poll_s, persona, h_pol, video_mode, duplex_mode, io_capture, n_rollouts_s, seed,
     local_vllm_model, vllm_url
 ) = fixed
+
+if duplex_mode not in ("full_duplex", "turn_based"):
+    sys.stderr.write(f"ERROR: DUPLEX_MODE must be 'full_duplex' or 'turn_based' (got {duplex_mode!r})\n")
+    sys.exit(2)
+duplex_args = (
+    [
+        "--barge-in",
+        "--action-chunk-s", "1.0",
+        "--manip-chunk-s", "0.5",
+        "--streaming-speech",
+        "--simultaneous-talk-over",
+        "--assistant-stream-ttft",
+    ]
+    if duplex_mode == "full_duplex"
+    else [
+        "--action-chunk-s", "0.0",
+        "--manip-chunk-s", "0.0",
+    ]
+)
 
 try:
     n_rollouts = int(n_rollouts_s or "1")
@@ -193,12 +213,7 @@ base_arm_extra = [
     "--tts-pronunciation-mode", "spell_acronyms",
     "--asr-normalize-acronyms",
     "--human-tts",
-    "--barge-in",
-    "--action-chunk-s", "1.0",
-    "--manip-chunk-s", "0.5",
-    "--streaming-speech",
-    "--simultaneous-talk-over",
-    "--assistant-stream-ttft",
+    *duplex_args,
     "--assistant-latest-frame-max-side", "1024",
     "--max-sim-time-s", "0.0",
     *persona_args,
@@ -340,7 +355,7 @@ trap 'on_signal' TERM INT
 
 source "${ASSETS_ENV}"
 cd "${REPO_ROOT}"
-echo "git_commit=${GIT_SHA} role_mode=embodied_assistant view=${SUPERVISOR_VIEW} assistant_object_interface=${ASSISTANT_OBJECT_INTERFACE} assistant_poll_interval_s=${ASSISTANT_POLL_INTERVAL_S:-0} assistant=${ASSISTANT_PROVIDER}/${ASSISTANT_MODEL} human=${HUMAN_PROVIDER}/${HUMAN_MODEL} local_vllm_model=${LOCAL_VLLM_MODEL_PATH:-none} persona=${PERSONA} tasks=${TASK_IDS} seed=${SEED} video_mode=${VIDEO_MODE} io_capture=${IO_CAPTURE:-auto} audio_device=${INTERACTIVEWORLD_AUDIO_DEVICE} n_rollouts=${N_ROLLOUTS}" \
+echo "git_commit=${GIT_SHA} role_mode=embodied_assistant view=${SUPERVISOR_VIEW} assistant_object_interface=${ASSISTANT_OBJECT_INTERFACE} assistant_poll_interval_s=${ASSISTANT_POLL_INTERVAL_S:-0} assistant=${ASSISTANT_PROVIDER}/${ASSISTANT_MODEL} human=${HUMAN_PROVIDER}/${HUMAN_MODEL} local_vllm_model=${LOCAL_VLLM_MODEL_PATH:-none} persona=${PERSONA} tasks=${TASK_IDS} seed=${SEED} video_mode=${VIDEO_MODE} duplex_mode=${DUPLEX_MODE} io_capture=${IO_CAPTURE:-auto} audio_device=${INTERACTIVEWORLD_AUDIO_DEVICE} n_rollouts=${N_ROLLOUTS}" \
   > "${LOCAL_OUT}/run_metadata_${JID}.txt"
 
 if [[ -n "${LOCAL_VLLM_MODEL_PATH}" ]]; then

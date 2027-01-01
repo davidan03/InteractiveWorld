@@ -3841,6 +3841,86 @@ class EmbodiedAssistantTest(unittest.TestCase):
         self.assertEqual([a["name"] for a in spec_def["arms"]], ["01_mode2_embodied"])
         self.assertIn("--save-audio-dir", spec_def["arms"][0]["extra_argv"])
 
+        p_tb = subprocess.run(
+            ["bash", str(script), "--dry-run"],
+            env={**base_env, "DUPLEX_MODE": "turn_based"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        spec_tb, _ = json.JSONDecoder().raw_decode(p_tb.stdout.lstrip())
+        tb_extra = spec_tb["arms"][0]["extra_argv"]
+        self.assertNotIn("--barge-in", tb_extra)
+        self.assertNotIn("--streaming-speech", tb_extra)
+        self.assertNotIn("--simultaneous-talk-over", tb_extra)
+        self.assertNotIn("--assistant-stream-ttft", tb_extra)
+        self.assertEqual(tb_extra[tb_extra.index("--action-chunk-s") + 1], "0.0")
+        self.assertEqual(tb_extra[tb_extra.index("--manip-chunk-s") + 1], "0.0")
+
+    def test_mode2_turn_based_waits_for_assistant_speech_before_supervisor_speaks(self) -> None:
+        from simulator.interaction import episode_loop as bel
+
+        f_b64 = _png_b64((40, 80, 120))
+
+        class _StepEnv:
+            def __init__(self) -> None:
+                self._counters = {"motion_frames_last": 6}
+
+            def step(self, _cmd: str) -> dict:
+                return {
+                    "frames": [f_b64],
+                    "held": [],
+                    "walk_in_progress": False,
+                    "manip_in_progress": False,
+                    "outcomes": [{"ok": True}],
+                    "score": {"success": False},
+                }
+
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(
+            ["$silent$", "$interrupt$ Wait, check the counter instead.", "$silent$"]
+        ) as sup:
+            dlog_path = Path(tmp) / "tb.json"
+            dlog = DialogueLog(dlog_path)
+            proto = _make_proto(sup.url, max_ticks=3)
+            backend = _FakeAssistantBackend(
+                [
+                    "<reasoning>Announce.</reasoning><action>forward(1)</action><speak>I am walking straight ahead toward the kitchen table now.</speak>",
+                    "<reasoning>Done.</reasoning><action>done()</action><speak></speak>",
+                ]
+            )
+            args = _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=1.0,
+                action_chunk_s=0.0,
+                barge_in=False,
+                tts_mode="estimated",
+            )
+            args.simultaneous_talk_over = False
+            args.streaming_speech = False
+            args.manip_chunk_s = 0.0
+            args.assistant_object_interface = "nl_id_free"
+            args.human_persona = ""
+            obs0 = {"frames": [f_b64], "held": [], "score": {"success": False}}
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    _StepEnv(), proto, backend, dlog, args, obs0, goal_text="Walk to table."
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+            counters = bel.eval_counters(proto, backend)
+            self.assertEqual(counters["latency"]["barge_in_count"], 0)
+            self.assertEqual(counters["latency"].get("talk_over_count", 0), 0)
+            self.assertEqual(counters["walk_chunks_emitted"], 0)
+            self.assertEqual(counters["manip_chunks_emitted"], 0)
+            self.assertGreaterEqual(counters["latency"]["deliveries_count"], 1)
+            events = json.loads(dlog_path.read_text(encoding="utf-8"))["events"]
+            asst_idx = next(
+                i for i, e in enumerate(events) if e.get("kind") == "utterance" and e.get("speaker") == "assistant"
+            )
+            hum_idx = next(
+                i for i, e in enumerate(events) if e.get("kind") == "utterance" and e.get("speaker") == "human"
+            )
+            self.assertLess(asst_idx, hum_idx)
+
 
 if __name__ == "__main__":
     unittest.main()
