@@ -1604,6 +1604,10 @@ class IsaacEnv:
                         command_grammar.Primitive.NAVIGATE_TO,
                         command_grammar.Primitive.FORWARD,
                         command_grammar.Primitive.TURN,
+                        command_grammar.Primitive.LOOK_AROUND,
+                        command_grammar.Primitive.LOOK_SCAN,
+                        command_grammar.Primitive.LOOK_AT,
+                        command_grammar.Primitive.WAIT,
                     )
                 ):
                     chunk_obs = self._drive_or_chunk_manip_goal(
@@ -2054,7 +2058,16 @@ class IsaacEnv:
             p_idx = cursor.preflight_goal_indices[g_idx]
             if (
                 manip_chunk_frames > 0
-                and rem_goal.prim is not command_grammar.Primitive.NAVIGATE_TO
+                and rem_goal.prim
+                not in (
+                    command_grammar.Primitive.NAVIGATE_TO,
+                    command_grammar.Primitive.FORWARD,
+                    command_grammar.Primitive.TURN,
+                    command_grammar.Primitive.LOOK_AROUND,
+                    command_grammar.Primitive.LOOK_SCAN,
+                    command_grammar.Primitive.LOOK_AT,
+                    command_grammar.Primitive.WAIT,
+                )
             ):
                 chunk_obs = self._drive_or_chunk_manip_goal(
                     command_grammar=command_grammar,
@@ -6129,7 +6142,7 @@ class IsaacEnv:
         last_idx = len(poses) - 1
         for idx, pose in enumerate(poses):
             eye, look = pose[:2]
-            focal_mm = float(pose[2]) if len(pose) > 2 else None
+            focal_mm = float(pose[2]) if len(pose) > 2 and pose[2] is not None else None
             hit |= self._vis_frame_hits(
                 eye,
                 look,
@@ -6143,6 +6156,57 @@ class IsaacEnv:
                 out_spatial=last_spatial if idx == last_idx else None,
             )
         hit_list = hit.tolist()
+        if poses and any(hit_list[ei] and ei not in last_spatial for ei in range(len(names))):
+            try:
+                from smplh_camera import FOCAL_MM, H_APERTURE
+            except Exception:
+                FOCAL_MM, H_APERTURE = 16.0, 36.0
+            last_eye, last_look = poses[-1][:2]
+            focal_last = (
+                float(poses[-1][2])
+                if len(poses[-1]) > 2 and poses[-1][2] is not None
+                else float(FOCAL_MM)
+            )
+            aspect = float(h) / float(w) if w else 760.0 / 960.0
+            tan_h = (float(H_APERTURE) * 0.5) / focal_last
+            tan_v = (float(H_APERTURE) * aspect * 0.5) / focal_last
+            half_hfov = float(np.arctan(tan_h))
+            half_vfov = float(np.arctan(tan_v))
+            eye_arr = np.asarray(last_eye, dtype=np.float64)
+            f = np.asarray(last_look, dtype=np.float64)
+            f = f / (np.linalg.norm(f) + 1e-9)
+            up_world = np.array([0.0, 0.0, 1.0])
+            if abs(float(np.dot(f, up_world))) > 0.999:
+                up_world = np.array([0.0, 1.0, 0.0])
+            right = np.cross(f, up_world)
+            right = right / (np.linalg.norm(right) + 1e-9)
+            true_up = np.cross(right, f)
+            for ei in range(len(names)):
+                if not hit_list[ei] or ei in last_spatial:
+                    continue
+                p = pts[9 * ei] - eye_arr
+                dist = float(np.linalg.norm(p))
+                fwd = float(np.dot(p, f))
+                rgt = float(np.dot(p, right))
+                upv = float(np.dot(p, true_up))
+                az = float(np.arctan2(rgt, fwd))
+                el = float(np.arctan2(upv, abs(fwd)))
+                ndc_x = (
+                    (rgt / fwd) / tan_h
+                    if fwd > 1e-6 and abs(az) <= half_hfov
+                    else az / max(half_hfov, 1e-6)
+                )
+                ndc_y = (
+                    (upv / fwd) / tan_v
+                    if fwd > 1e-6 and abs(el) <= half_vfov
+                    else el / max(half_vfov, 1e-6)
+                )
+                if np.isfinite(ndc_x) and np.isfinite(ndc_y) and np.isfinite(dist):
+                    last_spatial[ei] = {
+                        "ndc_x": round(float(ndc_x), 4),
+                        "ndc_y": round(float(ndc_y), 4),
+                        "dist_m": round(dist, 4),
+                    }
         self._vis_spatial = {
             names[ei]: info for ei, info in last_spatial.items() if hit_list[ei]
         }

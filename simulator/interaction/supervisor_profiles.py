@@ -32,12 +32,14 @@ def embodied_assistant_system(
             f"expected one of {ASSISTANT_OBJECT_INTERFACES}"
         )
     goal = (goal_phrase or "complete the task").strip()
+    if goal[-1:] not in ".!?":
+        goal = f"{goal}."
     if iface == "nl_id_free":
         parts = [
             "You are an embodied household assistant operating a robot body "
             "from a first-person (egocentric) camera feed. A human supervisor is "
             "watching you and may speak up or interrupt you mid-action at any time.",
-            f"Current high-level goal: {goal}.",
+            f"Current high-level goal: {goal}",
             "On each turn you receive your latest egocentric camera frames, what "
             "you are holding described in plain English, any new spoken guidance "
             "or interruption from the human supervisor (text and/or audio), and "
@@ -63,7 +65,7 @@ def embodied_assistant_system(
         "You are an embodied household assistant operating a humanoid robot body "
         "from a first-person (egocentric) camera feed. A human supervisor is "
         "watching you and may speak up or interrupt you mid-action at any time.",
-        f"Current high-level goal: {goal}.",
+        f"Current high-level goal: {goal}",
         "On each turn you receive your latest egocentric FPV frames, the list of "
         "visible/available object keys, what you are holding, any new spoken "
         "guidance or interruption from the human supervisor (text and/or audio), "
@@ -106,13 +108,17 @@ def human_supervisor_system(
         view_desc = "the robot's first-person camera view"
     else:
         view_desc = "a third-person camera view of the room and the embodied assistant"
-    goal = (goal_text or "complete the household task safely and accurately").strip()
+    goal = (
+        goal_text or "complete the household task safely and accurately"
+    ).strip()
+    if goal[-1:] not in ".!?":
+        goal = f"{goal}."
     parts = [
         f"You are a human supervisor watching an embodied assistant through {view_desc}. "
         "The assistant executes the physical actions; you monitor progress, steer "
         "it in natural spoken English, and interrupt immediately if it heads toward "
         "a mistake or misses your preference.",
-        f"YOUR TASK GOAL: {goal}.",
+        f"YOUR TASK GOAL: {goal}",
         "Speak naturally as a person would. NEVER mention internal simulator names, "
         "object handle IDs, or bracketed commands like [Walk] or [Grab].",
         "Output format: you may optionally include a brief <reasoning>...</reasoning> "

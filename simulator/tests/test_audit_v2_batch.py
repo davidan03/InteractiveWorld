@@ -530,6 +530,49 @@ class AuditV2BatchTest(unittest.TestCase):
             )
             self.assertEqual(audit_v2_batch._count_silent_human_cues(av, srt, ff), 1)
 
+    def test_overlap_tail_sliver_skipped_while_standalone_human_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            srt = Path(tmp) / "overlap.srt"
+            srt.write_text(
+                "1\n00:00:12,000 --> 00:00:15,303\n"
+                "Assistant: turning left.\n"
+                "Human: Please pick up the juice.\n\n"
+                "2\n00:00:15,303 --> 00:00:15,850\n"
+                "Human: Please pick up the juice.\n\n"
+                "3\n00:00:16,000 --> 00:00:17,000\n"
+                "Human: Standalone line.\n\n"
+                "4\n00:00:20,000 --> 00:00:23,000\n"
+                "Assistant: ok.\n"
+                "Human: Longer overlap line.\n\n"
+                "5\n00:00:23,000 --> 00:00:24,200\n"
+                "Human: Longer overlap line.\n",
+                encoding="utf-8",
+            )
+            wins = audit_v2_batch._parse_srt_human_windows(srt)
+            # Cue 2 (inner 0.347s < 0.35s adjacent overlap tail) skipped; Cue 3 (standalone 0.8s) & Cue 5 (tail 1.0s) kept.
+            self.assertEqual(len(wins), 2)
+            self.assertAlmostEqual(wins[0][0], 16.1, places=2)
+            self.assertAlmostEqual(wins[1][0], 23.1, places=2)
+
+            # Non-adjacent identical line, 3-cue split overlap, and truly silent 0.6s tail clip
+            srt2 = Path(tmp) / "edge.srt"
+            srt2.write_text(
+                "1\n00:00:01,000 --> 00:00:03,000\n"
+                "Assistant: hi.\nHuman: Stop.\n\n"
+                "2\n00:00:03,000 --> 00:00:03,300\nHuman: Stop.\n\n"
+                "3\n00:00:03,300 --> 00:00:03,600\nHuman: Stop.\n\n"
+                "4\n00:00:05,000 --> 00:00:05,600\nHuman: Stop.\n\n"
+                "5\n00:00:10,000 --> 00:00:11,000\n"
+                "Assistant: ok.\nHuman: Longer.\n\n"
+                "6\n00:00:11,000 --> 00:00:11,600\nHuman: Longer.\n",
+                encoding="utf-8",
+            )
+            wins2 = audit_v2_batch._parse_srt_human_windows(srt2)
+            # Cues 2 & 3 (adjacent 0.1s inner < 0.35s) skipped; Cue 4 (non-adjacent 0.4s >= 0.25s) & Cue 6 (0.4s >= 0.35s) kept.
+            self.assertEqual(len(wins2), 2)
+            self.assertAlmostEqual(wins2[0][0], 5.1, places=2)
+            self.assertAlmostEqual(wins2[1][0], 11.1, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

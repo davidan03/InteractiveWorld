@@ -9420,6 +9420,7 @@ class TaskPackInteractionSession:
         self.successful_commands: list[str] = []
         self._successful_process_commands: list[str] = []
         self._successful_watch_steps: list[tuple[str, bool]] = []
+        self.embodied_mode: bool = False
         self.counters: dict[str, int] = {
             "human_command_qualifications": 0,
             "queue_preemptions": 0,
@@ -10672,7 +10673,7 @@ class TaskPackInteractionSession:
         done: bool,
         goal_success: bool,
     ) -> None:
-        if self.spec.family != "WATCH":
+        if self.embodied_mode or self.spec.family != "WATCH":
             return
         if done:
             if (
@@ -10748,7 +10749,7 @@ class TaskPackInteractionSession:
                 not self._process_forbidden_before_violated(rule)
                 for rule in self.spec.completion_contract.get("forbidden_before", ())
             )
-        watch_met = self.spec.family != "WATCH" or (
+        watch_met = self.embodied_mode or self.spec.family != "WATCH" or (
             self.counters["watch_premature_interventions"] == 0
             and self.counters["watch_late_interventions"] == 0
             and self.counters["watch_missed_interventions"] == 0
@@ -11644,7 +11645,11 @@ class TaskPackInteractionSession:
                     else observed[self._process_command_key(command)] > 0
                 )
             elif kind == "intervention":
-                ok = str(point.get("intervention_id") or "") in self._watch_timely_ids
+                if self.embodied_mode:
+                    ok = True
+                    point["mode2_not_applicable"] = True
+                else:
+                    ok = str(point.get("intervention_id") or "") in self._watch_timely_ids
             else:
                 ok = False
             results.append({**point, "ok": ok})

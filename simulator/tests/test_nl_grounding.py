@@ -939,6 +939,204 @@ class NLResolutionTest(unittest.TestCase):
         self.assertNotIn("yaw", scrubbed.lower())
         self.assertNotIn("from", scrubbed.lower())
 
+    def test_gate_c_1121476_head_scoring_multiframe_spatial_and_error_label(self) -> None:
+        # 1. Verbose query with relational head matches head noun strongly, NOT tied at 0.72 with modifier nouns.
+        obs = {
+            "_visible_object_keys_full": ["drink_counter", "vodka_bottle", "wall_cabinet"],
+            "_visible_object_spatial": {
+                "drink_counter": {"ndc_x": -0.5, "ndc_y": 0.0, "dist_m": 2.0},
+                "vodka_bottle": {"ndc_x": 0.0, "ndc_y": 0.0, "dist_m": 1.8},
+                "wall_cabinet": {"ndc_x": 0.4, "ndc_y": 0.3, "dist_m": 2.2},
+            },
+        }
+        desc = {
+            "drink_counter": "wooden countertop",
+            "vodka_bottle": "silver bottle",
+            "wall_cabinet": "wall cabinet",
+        }
+        q = "counter with the dark bottle and the silver bottle on the wooden countertop near the cabinets on the left side of the room"
+        res = resolve_nl_target(q, obs, desc)
+        self.assertTrue(res.ok, res)
+        self.assertEqual(res.entity_key, "drink_counter")
+
+        # 2. Ambiguous / unseen error labels use ungarbled raw_query (no mid-phrase cue excision).
+        obs_amb = {
+            "_visible_object_keys_full": ["c_left", "c_right"],
+            "_visible_object_spatial": {
+                "c_left": {"ndc_x": -0.4, "ndc_y": 0.0, "dist_m": 2.0},
+                "c_right": {"ndc_x": 0.4, "ndc_y": 0.0, "dist_m": 2.0},
+            },
+        }
+        desc_amb = {"c_left": "wooden counter", "c_right": "wooden counter"}
+        res_unseen = resolve_nl_target(
+            "red mug near the cabinets on the left side of the room", obs_amb, desc_amb
+        )
+        self.assertFalse(res_unseen.ok)
+        self.assertIn("left side of the room", res_unseen.error_message)
+        self.assertNotIn("cabinets side of the room", res_unseen.error_message)
+
+        # 3. Absent head noun with matching modifier MUST return not_visible (no false match).
+        for q_bad, v_desc in (
+            ("bottle near counter", {"c1": "wooden counter"}),
+            ("silver bottle by the counter", {"c1": "wooden counter"}),
+            ("mug with water inside", {"w1": "bottle of water"}),
+            ("glass beside the bottle", {"b1": "bottle of water"}),
+            ("bottle of water in the blue sink", {"s1": "blue sink"}),
+            ("glass on the blue table", {"t1": "blue table"}),
+            ("bottle of water with red cap", {"v1": "bottle of vodka"}),
+            ("blue mug with white handle", {"m1": "red mug"}),
+        ):
+            r_bad = resolve_nl_target(
+                q_bad,
+                {"_visible_object_keys_full": list(v_desc.keys())},
+                v_desc,
+            )
+            self.assertFalse(r_bad.ok, f"expected reject for {q_bad!r} vs {v_desc}, got {r_bad}")
+
+    def test_gate_c_1121476_multiframe_visible_names_spatial(self) -> None:
+        try:
+            import numpy as np
+        except ModuleNotFoundError:
+            self.skipTest("requires numpy")
+        from unittest.mock import patch
+        from simulator.environment.isaac_env import IsaacEnv
+
+        desc_amb = {"c_left": "wooden counter", "c_right": "wooden counter"}
+        env = IsaacEnv.__new__(IsaacEnv)
+        env.ctx = {"W": 960, "Hh": 760}
+
+        class _FakeScene:
+            nav_grid = None
+            wall_sdf_grid = None
+
+            @staticmethod
+            def entity_aabbs(names):
+                aabbs = {
+                    "c_left": (np.array([-2.1, 2.0, 0.8]), np.array([-1.9, 2.2, 1.0])),
+                    "c_right": (np.array([1.9, 2.0, 0.8]), np.array([2.1, 2.2, 1.0])),
+                }
+                return {n: aabbs[n] for n in names if n in aabbs}
+
+        env.scene_obj = _FakeScene()
+
+        def _fake_vis_frame_hits(eye, look, focal_mm, pts, owner, n_ent, grid, w, h, *, out_spatial=None):
+            # Pose 0 sees only c_left; Pose 1 (last) sees only c_right.
+            if look[0] < 0:
+                res_arr = np.array([True, False], dtype=bool)
+                if out_spatial is not None:
+                    out_spatial[0] = {"ndc_x": 0.0, "ndc_y": 0.0, "dist_m": 2.8}
+                return res_arr
+            res_arr = np.array([False, True], dtype=bool)
+            if out_spatial is not None:
+                out_spatial[1] = {"ndc_x": 0.2, "ndc_y": 0.0, "dist_m": 2.8}
+            return res_arr
+
+        with patch.object(env, "_vis_frame_hits", side_effect=_fake_vis_frame_hits):
+            vis = env._visible_names(
+                [
+                    (np.array([0.0, 0.0, 1.5]), np.array([-1.0, 1.0, 0.0])),
+                    (np.array([0.0, 0.0, 1.5]), np.array([1.0, 1.0, 0.0])),
+                ],
+                ["c_left", "c_right"],
+            )
+        self.assertEqual(vis, ["c_left", "c_right"])
+        self.assertIn("c_left", env._vis_spatial)
+        self.assertIn("c_right", env._vis_spatial)
+        self.assertLess(env._vis_spatial["c_left"]["ndc_x"], -1.0)
+        res_mf = resolve_nl_target(
+            "wooden counter on the left",
+            {"_visible_object_keys_full": vis, "_visible_object_spatial": env._vis_spatial},
+            desc_amb,
+        )
+        self.assertTrue(res_mf.ok, res_mf)
+        self.assertEqual(res_mf.entity_key, "c_left")
+
+        # 4. Fallback ndc_x/ndc_y match frustum units (no dead-center jump, no top/bottom radian inversion).
+        env_ord = IsaacEnv.__new__(IsaacEnv)
+        env_ord.ctx = {"W": 960, "Hh": 760}
+
+        class _OrdScene:
+            nav_grid = None
+            wall_sdf_grid = None
+
+            @staticmethod
+            def entity_aabbs(names):
+                aabbs = {
+                    "clip_center": (np.array([-0.1, 2.0, 3.6]), np.array([0.0, 2.1, 3.7])),
+                    "in_left": (np.array([-2.2, 2.0, 1.5]), np.array([-2.0, 2.1, 1.6])),
+                    "above_top": (np.array([0.0, 2.0, 3.6]), np.array([0.1, 2.1, 3.7])),
+                    "in_high": (np.array([0.0, 2.0, 3.1]), np.array([0.1, 2.1, 3.2])),
+                }
+                return {n: aabbs[n] for n in names if n in aabbs}
+
+        env_ord.scene_obj = _OrdScene()
+
+        def _ord_hits(eye, look, focal_mm, pts, owner, n_ent, grid, w, h, *, out_spatial=None):
+            if out_spatial is not None:
+                out_spatial[1] = {"ndc_x": -0.97, "ndc_y": 0.0, "dist_m": 2.9}
+                out_spatial[3] = {"ndc_x": 0.0, "ndc_y": 0.90, "dist_m": 2.6}
+                return np.array([False, True, False, True], dtype=bool)
+            return np.array([True, False, True, False], dtype=bool)
+
+        with patch.object(env_ord, "_vis_frame_hits", side_effect=_ord_hits):
+            env_ord._visible_names(
+                [
+                    (np.array([0.0, 0.0, 1.5]), np.array([0.0, 1.0, 1.0])),
+                    (np.array([0.0, 0.0, 1.5]), np.array([0.0, 1.0, 0.0])),
+                ],
+                ["clip_center", "in_left", "above_top", "in_high"],
+            )
+        # Near-center clipped object stays near x=0 (NOT jumped to <= -1.0 left of in_left)
+        self.assertGreater(
+            env_ord._vis_spatial["clip_center"]["ndc_x"],
+            env_ord._vis_spatial["in_left"]["ndc_x"],
+        )
+        # Object above top edge stays above in-frustum high object (no radian vs tan_v inversion)
+        self.assertGreater(
+            env_ord._vis_spatial["above_top"]["ndc_y"],
+            env_ord._vis_spatial["in_high"]["ndc_y"],
+        )
+
+        # Off-axis ndc_y continuity across half_vfov and no blowup near fwd=0 (incl. focal_mm=None).
+        tan_v = (36.0 * (760.0 / 960.0) * 0.5) / 16.0
+        half_vfov = float(np.arctan(tan_v))
+        z_lo = 1.5 + float(np.tan(half_vfov - 1e-4))
+        z_hi = 1.5 + float(np.tan(half_vfov + 1e-4))
+
+        class _OffAxisScene:
+            nav_grid = None
+            wall_sdf_grid = None
+
+            @staticmethod
+            def entity_aabbs(names):
+                aabbs = {
+                    "lo": (np.array([0.95, 0.95, z_lo - 0.05]), np.array([1.05, 1.05, z_lo + 0.05])),
+                    "hi": (np.array([0.95, 0.95, z_hi - 0.05]), np.array([1.05, 1.05, z_hi + 0.05])),
+                    "near_plane": (np.array([0.95, 1e-5 - 0.05, 1.501 - 0.05]), np.array([1.05, 1e-5 + 0.05, 1.501 + 0.05])),
+                }
+                return {n: aabbs[n] for n in names if n in aabbs}
+
+        env_ord.scene_obj = _OffAxisScene()
+        with patch.object(
+            env_ord,
+            "_vis_frame_hits",
+            side_effect=lambda *a, **kw: np.array([True, True, True], dtype=bool)
+            if kw.get("out_spatial") is None
+            else np.array([False, False, False], dtype=bool),
+        ):
+            env_ord._visible_names(
+                [
+                    (np.array([0.0, 0.0, 1.5]), np.array([1.0, 0.0, 0.0]), None),
+                    (np.array([0.0, 0.0, 1.5]), np.array([0.0, 1.0, 0.0]), None),
+                ],
+                ["lo", "hi", "near_plane"],
+            )
+        self.assertLess(
+            abs(env_ord._vis_spatial["hi"]["ndc_y"] - env_ord._vis_spatial["lo"]["ndc_y"]),
+            0.05,
+        )
+        self.assertLess(abs(env_ord._vis_spatial["near_plane"]["ndc_y"]), 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

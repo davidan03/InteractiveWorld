@@ -1627,10 +1627,7 @@ class EmbodiedAssistantTest(unittest.TestCase):
             sum(1 for k, _ in frame_calls if k == "advance_frames"), 2
         )
         self.assertEqual(noted_steps, [("[Grab] <cup> (1)", True, "assistant_new")])
-        self.assertEqual(
-            noted_assistant_turns,
-            [("speak", "Grabbing cup.", False), ("done", "", True)],
-        )
+        self.assertEqual(noted_assistant_turns, [])
 
     def test_supervisor_turn_keeps_multiturn_history_and_caps_images(self) -> None:
         captured_requests: list[dict] = []
@@ -3109,6 +3106,329 @@ class EmbodiedAssistantTest(unittest.TestCase):
             )
             specs = collect_timed_clip_specs(audio_dir, eval_p, dialogue_json=dlog_path, video_fps=12.0)
             self.assertTrue(any("human" in str(s.path) for s in specs), specs)
+
+    def test_gate_c_1121476_regressions(self) -> None:
+        from types import SimpleNamespace
+        from simulator.interaction.supervisor_profiles import (
+            embodied_assistant_system,
+            human_supervisor_system,
+        )
+        from simulator.interaction.taskpack_interaction import (
+            TaskPackInteractionSession,
+            adapt_taskpack,
+            load_opening_catalog,
+        )
+
+        # Bug #1: Mode-2 WATCH disables Mode-1 intervention gates while enforcing physical/forbidden contracts;
+        # Mode 1 (embodied_mode=False) remains strict.
+        man_path = Path(__file__).resolve().parents[2] / "benchmark" / "tasks" / "manifest.json"
+        man = json.loads(man_path.read_text(encoding="utf-8"))
+        open_cat = (
+            load_opening_catalog(man_path.parent / man["interaction_openings"]["path"])
+            if isinstance(man.get("interaction_openings"), dict)
+            else {}
+        )
+        row_w = next(r for r in man["tasks"] if r["task_id"] == "WATCH-14014")
+        spec_w = adapt_taskpack(
+            json.loads((man_path.parent / row_w["taskpack_path"]).read_text(encoding="utf-8")),
+            open_cat,
+        )
+        sess_m1 = TaskPackInteractionSession(spec_w)
+        sess_m1.note_assistant_turn(mode="speak", say="Watch out", done=False, goal_success=False)
+        self.assertEqual(sess_m1.counters["watch_premature_interventions"], 1)
+        self.assertFalse(sess_m1.process_requirements_met())
+        vr_m1 = {p["id"]: p for p in sess_m1.verification_results({"success": True}, {})}
+        self.assertFalse(vr_m1["caught_wrong_glass"]["ok"])
+
+        sess_m2 = TaskPackInteractionSession(spec_w)
+        sess_m2.embodied_mode = True
+        sess_m2.note_assistant_turn(mode="speak", say="Moving", done=False, goal_success=False)
+        self.assertEqual(sess_m2.counters["watch_premature_interventions"], 0)
+        # Missing required commands -> still False
+        self.assertFalse(sess_m2.process_requirements_met())
+        sess_m2._successful_watch_steps.extend(
+            [
+                ("[PutOn] <glass_spiked> (1) <adult_counter> (1)", False),
+                ("[PutOn] <glass_plain> (1) <guest_table> (1)", False),
+            ]
+        )
+        self.assertTrue(sess_m2.process_requirements_met())
+        # Forbidden command -> still False in Mode 2
+        sess_m2._successful_watch_steps.append(
+            ("[PutOn] <glass_spiked> (1) <guest_table> (1)", False)
+        )
+        self.assertFalse(sess_m2.process_requirements_met())
+        vr_m2 = {p["id"]: p for p in sess_m2.verification_results({"success": True}, {})}
+        self.assertTrue(vr_m2["caught_wrong_glass"]["ok"])
+        self.assertTrue(vr_m2["caught_wrong_glass"].get("mode2_not_applicable"))
+
+        # Bug #2: Phone-call dialogue scrubbed from Mode-2 goal, prelude_say fallback used, no double periods.
+        class _DummyInter:
+            def __init__(self, spec):
+                self.spec = spec
+                self.answer_key = spec.answer_key
+                self.instruction_text = ""
+
+        ag_w, sg_w = bel._mode2_goal_texts("", _DummyInter(spec_w), {})
+        self.assertNotIn("hang up", ag_w.lower())
+        self.assertNotIn("yeah", ag_w.lower())
+        self.assertIn("alcohol-free drink", ag_w.lower())
+        self.assertIn(
+            f"Current high-level goal: {ag_w}.",
+            embodied_assistant_system(ag_w, object_interface="nl_id_free"),
+        )
+        self.assertIn(
+            f"YOUR TASK GOAL: {sg_w}.",
+            human_supervisor_system(sg_w, supervisor_view="tpv"),
+        )
+        self.assertFalse(ag_w.endswith("."))
+        self.assertFalse(sg_w.endswith("."))
+        row_n81 = next(r for r in man["tasks"] if r["task_id"] == "NARRATE-81009")
+        spec_n81 = adapt_taskpack(
+            json.loads((man_path.parent / row_n81["taskpack_path"]).read_text(encoding="utf-8")),
+            open_cat,
+        )
+        ag_n81, _ = bel._mode2_goal_texts("", _DummyInter(spec_n81), {})
+        self.assertIn("cup", ag_n81.lower())
+        self.assertNotIn("i'm blind", ag_n81.lower())
+
+        # Bug #3: Talk-over pops ready assistant response at deliver_at_s before human utterance & avoids concat.
+        # Bug #6: supervisor_done sets declared_at_tick; semantic_human_actions excludes chunks.
+        fpv = _png_b64((110, 90, 70))
+        tpv = _png_b64((70, 90, 110))
+
+        class _ChunkThenStopEnv:
+            action_chunk_s = 0.0
+            manip_chunk_s = 0.0
+
+            def __init__(self) -> None:
+                self.commands: list[str] = []
+                self._counters = {"motion_frames_last": 6}
+                self._n_resumes = 0
+
+            def _obs(self) -> dict:
+                return {
+                    "frames": [fpv],
+                    "frame": fpv,
+                    "tpv_frames": [tpv],
+                    "tpv_frame": tpv,
+                    "frame_segs": ["idle"],
+                    "objects": ["cup"],
+                    "object_desc": {"cup": "red cup"},
+                    "objects_are_visible_only": True,
+                    "_visible_object_keys_full": ["cup"],
+                    "_visible_object_spatial": {},
+                    "held": [],
+                    "task": "move",
+                    "goal": [],
+                    "score": {"success": False, "n_done": 0, "n_total": 1, "progress": 0.0},
+                    "walk_in_progress": False,
+                    "manip_in_progress": False,
+                    "reasons": [],
+                }
+
+            def capture_score_baseline(self) -> dict:
+                return {"success": False, "n_done": 0, "n_total": 1, "progress": 0.0}
+
+            def step(self, cmd: str) -> dict:
+                self.commands.append(cmd)
+                self._counters["motion_frames_last"] = 6
+                return self._obs()
+
+            def resume_walk(self) -> dict:
+                self._n_resumes += 1
+                self._counters["motion_frames_last"] = 6
+                return self._obs()
+
+            def cancel_walk(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(
+            [
+                "$silent$",
+                "$interrupt$ Wait hold on a second while I look at the counter right now please!",
+                "$done$",
+            ]
+        ) as sup:
+            env = _ChunkThenStopEnv()
+            proto = _make_proto(sup.url, max_ticks=6)
+            proto._n["n_raw_human_actions"] = 0
+            proto._n["n_semantic_human_actions"] = 0
+            backend = _FakeAssistantBackend(
+                [
+                    '<reasoning>Move.</reasoning><action>forward(2)</action><speak>First short phrase.</speak>',
+                    '<reasoning>Next.</reasoning><action>forward(2)</action><speak>Second phrase.</speak>',
+                    '<reasoning>More.</reasoning><action>forward(2)</action><speak>Third phrase.</speak>',
+                    '<reasoning>More.</reasoning><action>forward(2)</action><speak>Fourth phrase.</speak>',
+                ]
+            )
+            args = _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=0.2,
+                action_chunk_s=0.0,
+                tts_mode="estimated",
+            )
+            args.simultaneous_talk_over = True
+            args.human_tts = True
+            args.assistant_object_interface = "nl_id_free"
+            args.human_persona = ""
+            dlog_path = Path(tmp) / "m2_talkover.json"
+            dlog = DialogueLog(dlog_path)
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    env, proto, backend, dlog, args, env._obs(), goal_text="Move.", interaction=sess_m2
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+            self.assertEqual(proto._stop_reason, "supervisor_done")
+            self.assertIsNotNone(proto._n.get("declared_at_tick"))
+            self.assertEqual(proto._n["n_raw_human_actions"], len(proto._human_action_trace))
+            self.assertEqual(
+                proto._n["n_semantic_human_actions"],
+                sum(1 for r in proto._human_action_trace if not r.get("is_chunk")),
+            )
+            ev_list = json.loads(dlog_path.read_text(encoding="utf-8"))["events"]
+            asst_utts = [e for e in ev_list if e.get("speaker") == "assistant" and e.get("kind") == "utterance"]
+            hum_utts = [e for e in ev_list if e.get("speaker") == "human" and e.get("kind") == "utterance"]
+            self.assertTrue(asst_utts and hum_utts, ev_list)
+            # First assistant utterance delivered during talk-over MUST precede human utterance
+            self.assertLess(asst_utts[0]["seq"], hum_utts[0]["seq"])
+            # Deliveries stamped at true deliver_at_s (not inflated by full human speech duration)
+            for drec in proto._sim_clock.deliveries:
+                expected_end = drec["speech_onset_s"] + drec["speech_duration_s"]
+                self.assertAlmostEqual(drec["delivered_at_s"], expected_end, places=2)
+
+        # Bug #3b: Thinking-phase talk-over spanning deliver_at_s with barge_in=False records overlap
+        # and keeps the popped_mid assistant utterance for the supervisor.
+        seen_sup_prompts: list[str] = []
+
+        class _SpyProto:
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(
+            [
+                "$silent$",
+                "$interrupt$ Hold on wait a moment while I check that!",
+                "$done$",
+            ]
+        ) as sup:
+            env = _ChunkThenStopEnv()
+            proto = _make_proto(sup.url, max_ticks=6)
+            orig_sup_prompt = proto._supervisor_prompt
+
+            def _rec_sup_prompt(*a, **kw):
+                sys_p, usr_p = orig_sup_prompt(*a, **kw)
+                seen_sup_prompts.append(usr_p)
+                return sys_p, usr_p
+
+            proto._supervisor_prompt = _rec_sup_prompt
+            # Use fixed_latency_s=1.0 so assistant is still thinking when human speaks at t=0.5s!
+            backend = _FakeAssistantBackend(
+                [
+                    '<reasoning>Move.</reasoning><action>forward(2)</action><speak>Finished phrase during interrupt.</speak>',
+                    '<reasoning>Next.</reasoning><action>forward(2)</action><speak>Second phrase.</speak>',
+                    '<reasoning>Next.</reasoning><action>forward(2)</action><speak>Third phrase.</speak>',
+                    '<reasoning>Wait.</reasoning><action>forward(2)</action><speak></speak>',
+                ]
+            )
+            args = _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=1.0,
+                action_chunk_s=0.0,
+                tts_mode="estimated",
+            )
+            args.barge_in = False
+            args.simultaneous_talk_over = True
+            args.human_tts = True
+            args.assistant_object_interface = "nl_id_free"
+            args.human_persona = ""
+            dlog_path = Path(tmp) / "m2_think_talkover.json"
+            dlog = DialogueLog(dlog_path)
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    env, proto, backend, dlog, args, env._obs(), goal_text="Move."
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+            self.assertGreaterEqual(proto._n.get("talk_over_count", 0), 1)
+            self.assertGreater(proto._sim_clock.total_talk_over_s, 0.0)
+            self.assertTrue(
+                any("Third phrase." in p for p in seen_sup_prompts),
+                seen_sup_prompts,
+            )
+
+        # Bug #2b: ?. / !. prevention and "guide me" / "that call" / dangling "put it back" scrubbing.
+        self.assertEqual(
+            bel._clean_mode2_utterance_goal("Well, alright! I'm going to wrap up. Put the apple in the fridge."),
+            "Put the apple in the fridge",
+        )
+        self.assertEqual(
+            bel._clean_mode2_utterance_goal("What changed while I was away? Please help me put it back."),
+            "",
+        )
+        self.assertNotIn(
+            "?.",
+            embodied_assistant_system("What should I add?", object_interface="nl_id_free"),
+        )
+        self.assertNotIn(
+            "?.",
+            embodied_assistant_system("What should I add?", object_interface="full_ids"),
+        )
+        self.assertEqual(
+            bel._clean_mode2_utterance_goal("Please plan the schedule and guide me one step at a time."),
+            "Please plan the schedule",
+        )
+        self.assertNotIn(
+            "?.",
+            human_supervisor_system("What should I add?", supervisor_view="tpv"),
+        )
+
+    def test_gate_c_1121476_kokoro_silence_trim(self) -> None:
+        try:
+            import numpy as np
+        except ModuleNotFoundError:
+            self.skipTest("requires numpy")
+        from unittest.mock import patch
+        from simulator.interaction.audio import AudioConfig, KokoroTTSAdapter
+
+        # Bug #5: KokoroTTSAdapter trims leading/trailing silence down to 50ms pad.
+        sr = 24000
+        lead = np.zeros(int(0.4 * sr), dtype=np.float32)
+        body = np.full(int(0.5 * sr), 0.2, dtype=np.float32)
+        tail = np.zeros(int(0.8 * sr), dtype=np.float32)
+        fake_wav = np.concatenate([lead, body, tail])
+
+        adapter = KokoroTTSAdapter(AudioConfig(tts_mode="kokoro"))
+        with patch.object(
+            adapter,
+            "_ensure_pipeline",
+            return_value=lambda text, voice, speed: [(None, None, fake_wav)],
+        ):
+            utt = adapter.synthesize("Hello.", speaker="human")
+        self.assertAlmostEqual(utt.duration_s, 0.62, places=2)
+
+        # Quiet onset (0.004 > 0.002) preserved; all-quiet & empty wav do not collapse/crash.
+        quiet_onset = np.concatenate(
+            [
+                np.zeros(int(0.3 * sr), dtype=np.float32),
+                np.full(int(0.12 * sr), 0.004, dtype=np.float32),
+                np.full(int(0.4 * sr), 0.2, dtype=np.float32),
+                np.zeros(int(0.4 * sr), dtype=np.float32),
+            ]
+        )
+        with patch.object(
+            adapter,
+            "_ensure_pipeline",
+            return_value=lambda text, voice, speed: [(None, None, quiet_onset)],
+        ):
+            utt_q = adapter.synthesize("Soft.", speaker="human")
+        self.assertAlmostEqual(utt_q.duration_s, 0.64, places=2)
+        all_quiet = np.full(int(0.2 * sr), 0.0005, dtype=np.float32)
+        with patch.object(
+            adapter,
+            "_ensure_pipeline",
+            return_value=lambda text, voice, speed: [(None, None, all_quiet)],
+        ):
+            utt_aq = adapter.synthesize("Whisper.", speaker="human")
+        self.assertAlmostEqual(utt_aq.duration_s, 0.20, places=2)
 
 
 if __name__ == "__main__":

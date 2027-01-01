@@ -618,6 +618,10 @@ class KokoroTTSAdapter(TTSAdapter):
         ]
         wav = np.concatenate(np_chunks).astype(np.float32)
         sr = 24000
+        nz = np.flatnonzero(np.abs(wav) > 0.002)
+        if nz.size > 0:
+            pad = int(0.06 * sr)
+            wav = wav[max(0, int(nz[0]) - pad) : min(wav.size, int(nz[-1]) + 1 + pad)]
         pcm16 = np.clip(wav * 32767.0, -32768, 32767).astype(np.int16).tobytes()
         duration_s = len(wav) / float(sr)
         meta: dict[str, Any] = {"tts_backend": "kokoro", "voice": voice, "speed": speed}

@@ -37,17 +37,43 @@ _DEFAULT_FFMPEG = "/mmfs1/gscratch/krishna/dan29/bin/ffmpeg"
 def _parse_srt_human_windows(srt_path: Path) -> list[tuple[float, float]]:
     text = srt_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
     windows: list[tuple[float, float]] = []
+    prev_human_lines: set[str] = set()
+    prev_overlap_end_s: float | None = None
     for block in re.split(r"\n\s*\n", text.strip()):
-        # Inspect non-overlapping Human-only cues so talk-over Assistant audio cannot mask a dropped clip.
-        if "Human:" not in block or "Assistant:" in block:
-            continue
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        h_lines = {ln for ln in lines if ln.startswith("Human:")}
+        has_asst = any(ln.startswith("Assistant:") for ln in lines)
         m = _SRT_TS_RE.search(block)
         if not m:
+            prev_human_lines = set()
+            prev_overlap_end_s = None
             continue
         g = [int(x) for x in m.groups()]
-        s0 = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000.0 + 0.1
-        s1 = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000.0 - 0.1
-        if s1 - s0 >= 0.25:
+        raw_s0 = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000.0
+        raw_s1 = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000.0
+        if has_asst:
+            prev_human_lines = h_lines
+            prev_overlap_end_s = raw_s1
+            continue
+        if not h_lines:
+            prev_human_lines = set()
+            prev_overlap_end_s = None
+            continue
+        is_overlap_tail = (
+            bool(prev_human_lines)
+            and prev_overlap_end_s is not None
+            and abs(raw_s0 - prev_overlap_end_s) <= 0.05
+            and h_lines.issubset(prev_human_lines)
+        )
+        if is_overlap_tail:
+            prev_overlap_end_s = raw_s1
+        else:
+            prev_human_lines = set()
+            prev_overlap_end_s = None
+        s0 = raw_s0 + 0.1
+        s1 = raw_s1 - 0.1
+        min_dur = 0.35 if is_overlap_tail else 0.25
+        if s1 - s0 >= min_dur:
             windows.append((s0, s1))
     return windows
 

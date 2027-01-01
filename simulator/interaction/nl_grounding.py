@@ -90,6 +90,10 @@ _EXC_PREFIX_RE = re.compile(
 _STOPWORDS = frozenset(
     {"the", "a", "an", "this", "that", "these", "those", "my", "your", "of", "at", "to", "in", "on"}
 )
+_HEAD_SPLIT_RE = re.compile(
+    r"\b(?:with|near|next\s+to|by|beside|behind|under|underneath|above|around|containing|holding|between|across\s+from|in|inside|on|onto)\b",
+    re.IGNORECASE,
+)
 
 _SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"fridge", "refrigerator", "icebox"}),
@@ -463,21 +467,42 @@ def _score_candidate(
     if q_cov >= 0.5:
         tok_score = 0.45 + 0.35 * q_cov + 0.05 * d_cov
 
+    head_score = 0.0
+    head_part = _HEAD_SPLIT_RE.split(core_query, maxsplit=1)[0].strip()
+    if head_part and head_part != core_query:
+        head_tokens = _tokenize_nl(head_part, drop_stopwords=True)
+        if 0 < len(head_tokens) < len(q_tokens):
+            matched_head = sum(
+                1 for qt in head_tokens if any(_tokens_match(qt, dt) for dt in d_tokens)
+            )
+            if matched_head == 0:
+                return 0.0
+            if matched_head == len(head_tokens):
+                head_score = min(0.84, 0.55 + 0.24 + 0.05 * d_cov)
+            elif q_cov < 0.5:
+                return 0.0
+
+    desc_score = 0.0
+    if q_cov < 0.5 and matched_q > 0 and d_cov >= 0.5:
+        desc_score = min(0.76, 0.48 + 0.16 * d_cov + 0.14 * q_cov)
+
     tri_best = _char_trigram_cosine(q_no_sw or qn, d_no_sw or dn)
     expanded_d_tokens = set(d_tokens)
     for dt in d_tokens:
         gi = _TOKEN_TO_SYN_GROUP.get(dt)
         if gi is not None:
             expanded_d_tokens.update(_SYNONYM_GROUPS[gi])
+    tri_scale = 0.72 if len(q_tokens) == 1 else (0.50 + 0.20 * d_cov)
     for dt in expanded_d_tokens:
         if len(dt) < 4:
             continue
         for qt in q_tokens:
             if len(qt) >= 4:
-                tri_best = max(tri_best, _char_trigram_cosine(qt, dt) * 0.72)
+                tri_best = max(tri_best, _char_trigram_cosine(qt, dt) * tri_scale)
 
-    if tok_score >= 0.45:
-        return tok_score
+    best_tok = max(tok_score, head_score, desc_score)
+    if best_tok >= 0.45:
+        return best_tok
     if tri_best >= 0.45:
         return min(0.74, tri_best)
     return 0.0
@@ -724,7 +749,7 @@ def resolve_nl_target(
         scored = []
 
     if not scored:
-        safe_q = _safe_query_label(core_query)
+        safe_q = _safe_query_label(raw_query)
         return GroundingResult(
             ok=False,
             query=raw_query,
@@ -764,7 +789,7 @@ def resolve_nl_target(
             spatial_tiebreak=hint,
         )
 
-    safe_q = _safe_query_label(core_query)
+    safe_q = _safe_query_label(raw_query)
     if hint == "left_right_hint":
         err_msg = f"Multiple matching '{safe_q}' are visible (left and right); specify which one."
     else:

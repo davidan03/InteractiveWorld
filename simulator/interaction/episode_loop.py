@@ -5982,12 +5982,95 @@ _MODE1_WEARER_GOAL_PHRASES = (
     "i'm blind",
     "wearer",
     "keep an eye on what i'm doing",
-    "guide me",
+    "when i hang up",
+    "on that call",
+    "take a break",
+    "mark the checklist complete",
+    "time to head out",
+    "going to wrap up",
+    "what changed while i was gone",
+    "what changed while i was away",
 )
 _MODE1_UTTERANCE_PREFIX_RE = re.compile(
-    r"^\s*(?:hi|hey)[,\s]+assistant[!.,—\-\s]*(?:i'm blind[,\s]+so i may need some visual help[.!,\s]*)?",
+    r"^\s*(?:(?:hi|hey)[,\s]+assistant[!.,—–\-\s]*(?:i'm blind[,\s]+so i may need some visual help[.!,\s]*)?"
+    r"|(?:yeah|yes|oh,?\s+good|okay|ok|alright|well)[!.,\s—–-]+)",
     re.IGNORECASE,
 )
+_MODE1_INLINE_CLAUSE_RE = re.compile(
+    r",?\s*(?:(?:and|or)\s+)?(?:please\s+guide\s+me(?:\s+(?:one\s+bottle\s+at\s+a\s+time|one\s+step\s+at\s+a\s+time))?"
+    r"|can\s+you\s+guide\s+me\s+while\s+i\s+look[^,.;?!]*,?\s*(?:then\s+)?"
+    r"|guide\s+me\s+(?:one\s+step\s+at\s+a\s+time|while\s+i\s+look[^,.;?!]*)"
+    r"|and\s+i'll\s+sort\s+them\s+out[^.]*)",
+    re.IGNORECASE,
+)
+_MODE1_DROP_SENTENCE_PHRASES = (
+    "please guide me",
+    "guide me",
+    "walk me through",
+    "when i hang up",
+    "on that call",
+    "that call",
+    "i'm blind",
+    "wearer",
+    "keep an eye on what i'm doing",
+    "take a break",
+    "mark the checklist complete",
+    "time to head out",
+    "going to wrap up",
+    "what changed while i was gone",
+    "what changed while i was away",
+)
+
+
+def _clean_mode2_utterance_goal(raw_text: str) -> str:
+    text = str(raw_text or "").strip()
+    if not text:
+        return ""
+    kept: list[str] = []
+    dropped_any = False
+    for sent in re.split(r"(?<=[.!?])\s+", text):
+        cur = sent.strip()
+        while True:
+            nxt = _MODE1_UTTERANCE_PREFIX_RE.sub("", cur).strip()
+            if nxt == cur:
+                break
+            cur = nxt
+        if not cur:
+            continue
+        low = cur.lower()
+        if any(ph in low for ph in _MODE1_DROP_SENTENCE_PHRASES):
+            cleaned_sent = _MODE1_INLINE_CLAUSE_RE.sub("", cur).strip(" ,;.")
+            cleaned_sent = re.sub(
+                r",?\s*\b(?:and|or|but|so|then)\s*$",
+                "",
+                cleaned_sent,
+                flags=re.IGNORECASE,
+            ).strip(" ,;.")
+            cleaned_sent = re.sub(r"\s{2,}", " ", cleaned_sent)
+            clow = cleaned_sent.lower()
+            if (
+                not cleaned_sent
+                or len(cleaned_sent.split()) < 4
+                or any(ph in clow for ph in _MODE1_DROP_SENTENCE_PHRASES)
+            ):
+                dropped_any = True
+                continue
+            cur = cleaned_sent
+        if dropped_any and not kept and re.fullmatch(r"(?:please\s+help\s+me\s+)?put\s+it\s+back[.!?]?", cur.strip(), re.IGNORECASE):
+            continue
+        cur = cur.strip().rstrip(".")
+        if not cur:
+            continue
+        if cur[0].islower():
+            cur = cur[0].upper() + cur[1:]
+        kept.append(cur)
+    out = " ".join(
+        s if s[-1:] in ".!?" else f"{s}."
+        for s in kept
+    ).strip().rstrip(".")
+    if not out or find_sim_id_leaks(out):
+        return ""
+    return out
 
 
 def _mode2_goal_texts(
@@ -6086,41 +6169,22 @@ def _mode2_goal_texts(
             asst_goal = _MODE2_FALLBACK_GOAL
         return asst_goal, sup_goal
 
-    opening_utts = getattr(getattr(spec, "opening", None), "utterances", None) or ()
+    opening = getattr(spec, "opening", None)
+    opening_utts = getattr(opening, "utterances", None) or ()
     utt_joined = " ".join(
-        _MODE1_UTTERANCE_PREFIX_RE.sub("", str(getattr(u, "say", "") or "").strip()).strip()
+        str(getattr(u, "say", "") or "").strip()
         for u in opening_utts
         if str(getattr(u, "say", "") or "").strip()
     ).strip()
-    utt_low = utt_joined.lower()
-    if (
-        utt_joined
-        and not any(
-            ph in utt_low
-            for ph in (
-                *_MODE1_WEARER_GOAL_PHRASES,
-                "take a break",
-                "mark the checklist complete",
-                "time to head out",
-                "going to wrap up",
-            )
-        )
-        and not find_sim_id_leaks(utt_joined)
-    ):
-        return utt_joined, utt_joined
-
     for candidate in (
+        utt_joined,
+        getattr(opening, "prelude_say", ""),
         getattr(interaction, "instruction_text", ""),
         getattr(spec, "public_task_context", ""),
     ):
-        text = _MODE1_UTTERANCE_PREFIX_RE.sub("", str(candidate or "").strip()).strip()
-        low = text.lower()
-        if (
-            text
-            and not any(ph in low for ph in _MODE1_WEARER_GOAL_PHRASES)
-            and not find_sim_id_leaks(text)
-        ):
-            return text, text
+        cleaned_goal = _clean_mode2_utterance_goal(str(candidate or ""))
+        if cleaned_goal:
+            return cleaned_goal, cleaned_goal
     return _MODE2_FALLBACK_GOAL, _MODE2_FALLBACK_GOAL
 
 
@@ -6236,6 +6300,7 @@ def _run_embodied_assistant_episode(
     )
 
     if interaction is not None:
+        interaction.embodied_mode = True
         assert_unscored_state(obs, "TaskPack episode start")
     _note_seen_objects(obs)
     fpv_fb.add_interval(proto._obs_frames(obs), _obs_frame_segs(obs))
@@ -6309,6 +6374,8 @@ def _run_embodied_assistant_episode(
             env.action_chunk_s = _saved_chunk_s
         if _saved_manip_chunk_s is not None:
             env.manip_chunk_s = _saved_manip_chunk_s
+    if interaction is not None and hasattr(interaction, "opening_index"):
+        interaction.opening_index = len(cmds)
 
     score_baseline_captured = interaction is None
     if interaction is not None:
@@ -6352,11 +6419,7 @@ def _run_embodied_assistant_episode(
             else:
                 cap.record(latency=deliv_rec)
         if d_text:
-            last_assistant_say = (
-                f"{last_assistant_say} {d_text}".strip()
-                if last_assistant_say
-                else d_text
-            )
+            last_assistant_say = d_text
             assistant_spoke_this_turn = True
             dlog.utterance("assistant", d_text, channel="embodied")
         assistant_partial_prefix = ""
@@ -6368,7 +6431,7 @@ def _run_embodied_assistant_episode(
         *,
         dispatched_at_tick: int | None = None,
     ) -> bool:
-        nonlocal active_walk_cmd, active_walk_is_manip, preempted_walk_cmd, pending_sup_say, pending_sup_audio_b64, assistant_partial_prefix
+        nonlocal active_walk_cmd, active_walk_is_manip, preempted_walk_cmd, pending_sup_say, pending_sup_audio_b64, assistant_partial_prefix, last_assistant_say, assistant_spoke_this_turn
         delivered_text = (
             sup_utt.delivered_text()
             if sup_utt is not None
@@ -6394,7 +6457,15 @@ def _run_embodied_assistant_episode(
             if (
                 sim_clock.config.simultaneous_talk_over
                 and sup_mode_d != "error"
-                and played_now > 0.0
+                and (
+                    played_now > 0.0
+                    or (
+                        not sim_clock.config.barge_in
+                        and sim_clock.in_flight is not None
+                        and sim_clock.in_flight.speech_onset_s
+                        < sim_clock.sim_time_s + sup_dur_s - 1e-9
+                    )
+                )
             ):
                 ov_rec = sim_clock.record_talk_over(
                     cur_tick,
@@ -6453,7 +6524,22 @@ def _run_embodied_assistant_episode(
                     else:
                         notice_prefix = "[User spoke while you were thinking]"
         if sim_clock.enabled and sup_dur_s > 0.0:
-            sim_clock.advance_for_human_speech(sup_dur_s)
+            if (
+                sim_clock.has_in_flight
+                and sim_clock.in_flight is not None
+                and sim_clock.in_flight.deliver_at_s <= sim_clock.sim_time_s + sup_dur_s + 1e-9
+            ):
+                dt1 = max(0.0, sim_clock.in_flight.deliver_at_s - sim_clock.sim_time_s)
+                dt2 = max(0.0, sup_dur_s - dt1)
+                if dt1 > 0.0:
+                    sim_clock.advance_for_human_speech(dt1)
+                popped_mid = sim_clock.pop_ready_response(cur_tick)
+                if popped_mid is not None:
+                    _emit_assistant_delivery(popped_mid[0], popped_mid[1], cur_tick)
+                if dt2 > 0.0:
+                    sim_clock.advance_for_human_speech(dt2)
+            else:
+                sim_clock.advance_for_human_speech(sup_dur_s)
             speech_ref = f"sim_time_s={sim_clock.sim_time_s:.2f}"
             if dispatched_at_tick is not None:
                 speech_ref = f"{speech_ref}, dispatch_tick={int(dispatched_at_tick)}"
@@ -6599,13 +6685,6 @@ def _run_embodied_assistant_episode(
         decision_raw_s = str(decision_raw or "")
         cmds_out, say_out, done_out = proto._parse_embodied_assistant(decision_raw, obs)
         mode_out = "done" if done_out else ("speak" if say_out else "silence")
-        if interaction is not None and hasattr(interaction, "note_assistant_turn"):
-            interaction.note_assistant_turn(
-                mode=mode_out,
-                say=say_out,
-                done=bool(done_out),
-                goal_success=bool((obs.get("score") or {}).get("success")),
-            )
         if interaction is not None and hasattr(proto, "_assistant_turn_trace"):
             proto._assistant_turn_trace.append(
                 {
@@ -6706,11 +6785,7 @@ def _run_embodied_assistant_episode(
                         if popped_imm is not None:
                             _emit_assistant_delivery(popped_imm[0], popped_imm[1], cur_tick)
                 else:
-                    last_assistant_say = (
-                        f"{last_assistant_say} {delivered_a_say}".strip()
-                        if last_assistant_say
-                        else delivered_a_say
-                    )
+                    last_assistant_say = delivered_a_say
                     assistant_spoke_this_turn = True
                     assistant_partial_prefix = ""
                     dlog.utterance("assistant", delivered_a_say, channel="embodied")
@@ -6874,13 +6949,7 @@ def _run_embodied_assistant_episode(
             assistant_spoke_this_turn = False
             if sup_out.get("done"):
                 proto._stop_reason = "supervisor_done"
-                if interaction is not None and hasattr(interaction, "note_assistant_turn"):
-                    interaction.note_assistant_turn(
-                        mode="done",
-                        say="",
-                        done=True,
-                        goal_success=bool((obs.get("score") or {}).get("success")),
-                    )
+                proto._n["declared_at_tick"] = semantic_ticks
                 if cap is not None and turn_opened_for_tick:
                     cap.record(
                         parsed_mode="supervisor_done",
@@ -7372,6 +7441,13 @@ def _run_embodied_assistant_episode(
                         "sim_time_s": round(sim_clock.sim_time_s, 3),
                     }
                 )
+                proto._n["n_raw_human_actions"] = (
+                    proto._n.get("n_raw_human_actions", 0) + 1
+                )
+                if not is_chunk_step:
+                    proto._n["n_semantic_human_actions"] = (
+                        proto._n.get("n_semantic_human_actions", 0) + 1
+                    )
             if (obs.get("score") or {}).get("success") and proto._n.get(
                 "first_goal_tick"
             ) is None:
