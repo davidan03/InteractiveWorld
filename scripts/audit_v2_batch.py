@@ -677,6 +677,16 @@ def audit_episode(
         mc = int(counters.get("manip_chunks_emitted") or 0)
         if wp > 0 and wc == 0 and mc > 0:
             flags.append("walk_manip_preempt_mismatch")
+        n_env_steps = counters.get("n_env_steps")
+        n_timed = lat.get("total_actions_timed") if isinstance(lat, dict) else None
+        if (
+            isinstance(n_env_steps, int)
+            and not isinstance(n_env_steps, bool)
+            and isinstance(n_timed, int)
+            and not isinstance(n_timed, bool)
+            and n_env_steps != n_timed
+        ):
+            flags.append(f"env_steps_actions_mismatch(env={n_env_steps},timed={n_timed})")
 
     shared_sc = (ev.get("task_goal") or {}).get("shared_score") or {}
     if (

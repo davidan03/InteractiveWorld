@@ -3693,6 +3693,102 @@ class EmbodiedAssistantTest(unittest.TestCase):
             )
             se._assert_ego_unlocked(scene, st_mode2, goal, force_straight=False)
 
+    def test_mode2_resumed_chunk_refusal_keeps_env_steps_and_chunk_parity(self) -> None:
+        from simulator.interaction import episode_loop as bel
+
+        for final_still_walking in (False, True):
+            with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(
+                ["$silent$", "$silent$", "$silent$", "$silent$", "$silent$"]
+            ) as sup:
+                dlog_path = Path(tmp) / "dialogue.json"
+                dlog = DialogueLog(dlog_path)
+                calls = {"step": 0, "resume": 0}
+                f_b64 = _png_b64((100, 120, 140))
+
+                class _ChunkRefuseEnv:
+                    def __init__(self) -> None:
+                        self._counters = {"motion_frames_last": 6}
+                        self.cancels = 0
+
+                    def step(self, _cmd: str) -> dict:
+                        calls["step"] += 1
+                        return {
+                            "frames": [f_b64, f_b64],
+                            "held": ["glass_spiked"],
+                            "walk_in_progress": True,
+                            "manip_in_progress": True,
+                            "step_outcomes": [],
+                            "score": {"success": False},
+                        }
+
+                    def resume_walk(self) -> dict:
+                        calls["resume"] += 1
+                        if calls["resume"] == 1:
+                            return {
+                                "frames": [f_b64, f_b64],
+                                "held": ["glass_spiked"],
+                                "walk_in_progress": True,
+                                "manip_in_progress": True,
+                                "step_outcomes": [],
+                                "score": {"success": False},
+                            }
+                        return {
+                            "frames": [f_b64, f_b64],
+                            "held": ["glass_spiked"],
+                            "walk_in_progress": final_still_walking,
+                            "manip_in_progress": final_still_walking,
+                            "outcomes": [
+                                {"ok": False, "error": "place_failed", "reason": "unstable"}
+                            ],
+                            "score": {"success": False},
+                        }
+
+                    def cancel_walk(self) -> dict:
+                        self.cancels += 1
+                        return {}
+
+                fake_env = _ChunkRefuseEnv()
+                backend = _FakeAssistantBackend(
+                    [
+                        '<reasoning>Place glass.</reasoning><action>place("on the table")</action><speak></speak>',
+                        "<reasoning>Done.</reasoning><action>done()</action><speak></speak>",
+                    ]
+                )
+                proto = _make_proto(sup.url, max_ticks=5)
+                args = _make_args(
+                    latency_mode="fixed",
+                    fixed_latency_s=0.1,
+                    action_chunk_s=0.5,
+                    tts_mode="estimated",
+                )
+                args.manip_chunk_s = 0.5
+                args.assistant_object_interface = "nl_id_free"
+                args.human_persona = ""
+                obs0 = {
+                    "frames": [f_b64],
+                    "held": ["glass_spiked"],
+                    "objects": ["glass_spiked", "guest_table"],
+                    "_visible_object_keys_full": ["glass_spiked", "guest_table"],
+                    "object_desc": {
+                        "glass_spiked": "glass",
+                        "guest_table": "table",
+                    },
+                    "score": {"success": False},
+                }
+                with _frame_image_patch():
+                    bel._run_embodied_assistant_episode(
+                        fake_env, proto, backend, dlog, args, obs0, goal_text="Place the glass."
+                    )
+                dlog.close(stop_reason=proto._stop_reason)
+                counters = bel.eval_counters(proto, backend)
+                self.assertEqual(counters["n_step_refused"], 1)
+                self.assertEqual(counters["n_env_steps"], 1)
+                self.assertEqual(counters["latency"]["total_actions_timed"], 1)
+                self.assertEqual(counters["manip_chunks_emitted"], 2)
+                self.assertEqual(counters["latency"]["total_manip_chunks"], 2)
+                if final_still_walking:
+                    self.assertGreaterEqual(fake_env.cancels, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7169,15 +7169,6 @@ def _run_embodied_assistant_episode_impl(
                 still_walking = bool(new_obs.get("walk_in_progress"))
                 is_manip_step = bool(new_obs.get("manip_in_progress")) or active_walk_is_manip
                 is_chunk_step = still_walking
-                if is_chunk_step:
-                    if is_manip_step:
-                        proto._n["manip_chunks_emitted"] = (
-                            proto._n.get("manip_chunks_emitted", 0) + 1
-                        )
-                    else:
-                        proto._n["walk_chunks_emitted"] = (
-                            proto._n.get("walk_chunks_emitted", 0) + 1
-                        )
                 _outs_r, bad_r = _step_outcomes_and_failures(new_obs)
                 if bad_r:
                     proto._last_cmd_error = outcome_text(
@@ -7188,6 +7179,7 @@ def _run_embodied_assistant_episode_impl(
                         new_obs.get("walk_no_motion"),
                     )
                     proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
+                    proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
                     proto._pending_cmds = []
                     if still_walking and hasattr(env, "cancel_walk"):
                         env.cancel_walk()
@@ -7273,6 +7265,14 @@ def _run_embodied_assistant_episode_impl(
                             human_command=executed_cmd,
                         )
                 else:
+                    if is_manip_step:
+                        proto._n["manip_chunks_emitted"] = (
+                            proto._n.get("manip_chunks_emitted", 0) + 1
+                        )
+                    else:
+                        proto._n["walk_chunks_emitted"] = (
+                            proto._n.get("walk_chunks_emitted", 0) + 1
+                        )
                     active_walk_is_manip = is_manip_step
                     pending_step_marker = (executed_cmd, False, "", True)
         elif not mid_walk_stopped:
