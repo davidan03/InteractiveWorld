@@ -3789,6 +3789,58 @@ class EmbodiedAssistantTest(unittest.TestCase):
                 if final_still_walking:
                     self.assertGreaterEqual(fake_env.cancels, 1)
 
+    def test_v2_mode2_shard_headless_and_multi_rollout_dry_run(self) -> None:
+        import os
+        import subprocess
+
+        if Path("/isaac-sim/python.sh").is_file() or not Path("/mmfs1/sw/miniforge3/25.9.1-0/bin/python3").is_file():
+            self.skipTest("host Slurm launcher dry-run skipped inside container")
+        repo_root = Path(__file__).resolve().parents[2]
+        script = repo_root / "scripts" / "v2_mode2_shard.sh"
+        base_env = {
+            **os.environ,
+            "TMPDIR": "/tmp",
+            "LOCAL_VLLM_MODEL_PATH": "/tmp/fake_model",
+            "TASK_IDS_COLON": "NARRATE-12801",
+            "FINAL_OUT_ROOT": "/tmp/fake_out",
+            "SEED": "0",
+        }
+        p_hl = subprocess.run(
+            ["bash", str(script), "--dry-run"],
+            env={**base_env, "VIDEO_MODE": "off", "N_ROLLOUTS": "4"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        # First JSON object emitted by v2_mode2_shard.sh is the matrix spec
+        spec_hl, _ = json.JSONDecoder().raw_decode(p_hl.stdout.lstrip())
+        self.assertEqual(spec_hl["video_mode"], "off")
+        self.assertIn("--io-capture", spec_hl["common_argv"])
+        idx_io = spec_hl["common_argv"].index("--io-capture")
+        self.assertEqual(spec_hl["common_argv"][idx_io + 1], "off")
+        self.assertEqual([a["name"] for a in spec_hl["arms"]], [f"{k+1:02d}_mode2_r{k}" for k in range(4)])
+        seen_prefixes: set[str] = set()
+        for arm in spec_hl["arms"]:
+            self.assertNotIn("--save-audio-dir", arm["extra_argv"])
+            self.assertNotIn("--seed", arm["extra_argv"])
+            idx_tp = arm["extra_argv"].index("--tag-prefix")
+            prefix = arm["extra_argv"][idx_tp + 1]
+            self.assertIn(arm["name"], prefix)
+            seen_prefixes.add(prefix)
+        self.assertEqual(len(seen_prefixes), 4)
+
+        p_def = subprocess.run(
+            ["bash", str(script), "--dry-run"],
+            env={**base_env, "VIDEO_MODE": "all", "N_ROLLOUTS": "1"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        spec_def, _ = json.JSONDecoder().raw_decode(p_def.stdout.lstrip())
+        self.assertEqual(spec_def["video_mode"], "all")
+        self.assertEqual([a["name"] for a in spec_def["arms"]], ["01_mode2_embodied"])
+        self.assertIn("--save-audio-dir", spec_def["arms"][0]["extra_argv"])
+
 
 if __name__ == "__main__":
     unittest.main()

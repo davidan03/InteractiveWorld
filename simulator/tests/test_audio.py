@@ -2293,6 +2293,19 @@ class AudioLatencyIntegrationTest(unittest.TestCase):
             diffs = {b - a for a, b in zip(pts, pts[1:])}
             self.assertEqual(diffs, {1024})
 
+    def test_audio_channel_summary_exports_wall_time_and_device_fields(self) -> None:
+        from simulator.interaction.audio import AudioChannel, AudioConfig
+
+        ch = AudioChannel(AudioConfig(tts_mode="estimated", human_tts=True))
+        ch.process_utterance("Hello world.", speaker="assistant", tick=0)
+        summ = ch.summary()
+        self.assertIn("tts_wall_s", summ)
+        self.assertIn("asr_wall_s", summ)
+        self.assertIn("tts_device", summ)
+        self.assertIn("asr_device", summ)
+        self.assertGreaterEqual(float(summ["tts_wall_s"]), 0.0)
+        self.assertGreaterEqual(float(summ["asr_wall_s"]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

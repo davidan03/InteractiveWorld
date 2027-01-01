@@ -58,6 +58,8 @@ fi
 export TASK_IDS="${TASK_IDS:?TASK_IDS or TASK_IDS_COLON required}"
 export SEED="${SEED:-0}"
 export VIDEO_MODE="${VIDEO_MODE:-all}"
+export IO_CAPTURE="${IO_CAPTURE:-}"
+export N_ROLLOUTS="${N_ROLLOUTS:-1}"
 export LOCAL_JOB_BUDGET_USD="${LOCAL_JOB_BUDGET_USD:-8}"
 export FINAL_OUT_ROOT="${FINAL_OUT_ROOT:?FINAL_OUT_ROOT required}"
 export FASTER_WHISPER_CACHE="${FASTER_WHISPER_CACHE:-/mmfs1/gscratch/krishna/dan29/hf/faster-whisper}"
@@ -111,7 +113,7 @@ trap 'on_exit' EXIT
   "${ASSISTANT_PROVIDER}" "${ASSISTANT_MODEL}" "${ASSISTANT_TOKENS}" "${ASSISTANT_FRAME_CAP}" \
   "${HUMAN_PROVIDER}" "${HUMAN_MODEL}" \
   "${SUPERVISOR_VIEW}" "${ASSISTANT_OBJECT_INTERFACE}" "${ASSISTANT_POLL_INTERVAL_S}" "${PERSONA}" "${HUMAN_POLICY_MODE}" \
-  "${VIDEO_MODE}" "${SEED}" "${LOCAL_VLLM_MODEL_PATH}" "${VLLM_URL}" -- "${PASS_ARGS[@]}" <<'PY'
+  "${VIDEO_MODE}" "${IO_CAPTURE}" "${N_ROLLOUTS}" "${SEED}" "${LOCAL_VLLM_MODEL_PATH}" "${VLLM_URL}" -- "${PASS_ARGS[@]}" <<'PY'
 import json, math, sys
 argv = sys.argv[1:]
 sep = argv.index("--")
@@ -119,9 +121,24 @@ fixed, extra = argv[:sep], argv[sep + 1:]
 (
     matrix_json, out_root, task_ids_s, stamp,
     a_prov, a_mod, a_toks, a_fcap, h_prov, h_mod,
-    sup_view, a_obj_iface, a_poll_s, persona, h_pol, video_mode, seed,
+    sup_view, a_obj_iface, a_poll_s, persona, h_pol, video_mode, io_capture, n_rollouts_s, seed,
     local_vllm_model, vllm_url
 ) = fixed
+
+try:
+    n_rollouts = int(n_rollouts_s or "1")
+except ValueError:
+    sys.stderr.write(f"ERROR: N_ROLLOUTS must be an integer >= 1 (got {n_rollouts_s!r})\n")
+    sys.exit(2)
+if n_rollouts < 1:
+    sys.stderr.write(f"ERROR: N_ROLLOUTS must be >= 1 (got {n_rollouts!r})\n")
+    sys.exit(2)
+
+io_cap_args = []
+if io_capture:
+    io_cap_args = ["--io-capture", io_capture]
+elif video_mode == "off":
+    io_cap_args = ["--io-capture", "off"]
 
 persona_args = ["--human-persona", persona] if persona and persona.lower() not in ("none", "off") else []
 policy_args = ["--human-policy-mode", h_pol] if h_pol else []
@@ -160,37 +177,57 @@ common = [
     "--human-frame-cap", "8",
     "--active-gpu", "0",
     "--seed", seed,
+    *io_cap_args,
     *extra,
 ]
 
-arms = [{
-    "name": "01_mode2_embodied",
-    "extra_argv": [
-        "--role-mode", "embodied_assistant",
-        "--supervisor-view", sup_view,
-        "--assistant-object-interface", a_obj_iface,
-        *poll_args,
-        "--latency-mode", "measured",
-        "--tts-mode", "kokoro",
-        "--audio-tokenizer-mode", "whisper",
-        "--whisper-model", "small.en",
-        "--tts-pronunciation-mode", "spell_acronyms",
-        "--asr-normalize-acronyms",
-        "--human-tts",
-        "--barge-in",
-        "--action-chunk-s", "1.0",
-        "--manip-chunk-s", "0.5",
-        "--streaming-speech",
-        "--simultaneous-talk-over",
-        "--assistant-stream-ttft",
-        "--assistant-latest-frame-max-side", "1024",
-        "--max-sim-time-s", "0.0",
-        *persona_args,
-        *policy_args,
-        "--save-audio-dir", f"{out_root}/01_mode2_embodied/audio",
-        "--tag-prefix", f"IW_m2_{stamp}_01_mode2_embodied_w0",
-    ],
-}]
+base_arm_extra = [
+    "--role-mode", "embodied_assistant",
+    "--supervisor-view", sup_view,
+    "--assistant-object-interface", a_obj_iface,
+    *poll_args,
+    "--latency-mode", "measured",
+    "--tts-mode", "kokoro",
+    "--audio-tokenizer-mode", "whisper",
+    "--whisper-model", "small.en",
+    "--tts-pronunciation-mode", "spell_acronyms",
+    "--asr-normalize-acronyms",
+    "--human-tts",
+    "--barge-in",
+    "--action-chunk-s", "1.0",
+    "--manip-chunk-s", "0.5",
+    "--streaming-speech",
+    "--simultaneous-talk-over",
+    "--assistant-stream-ttft",
+    "--assistant-latest-frame-max-side", "1024",
+    "--max-sim-time-s", "0.0",
+    *persona_args,
+    *policy_args,
+]
+
+arms = []
+if n_rollouts == 1:
+    save_audio_args = [] if video_mode == "off" else ["--save-audio-dir", f"{out_root}/01_mode2_embodied/audio"]
+    arms.append({
+        "name": "01_mode2_embodied",
+        "extra_argv": [
+            *base_arm_extra,
+            *save_audio_args,
+            "--tag-prefix", f"IW_m2_{stamp}_01_mode2_embodied_w0",
+        ],
+    })
+else:
+    for k in range(n_rollouts):
+        arm_name = f"{k + 1:02d}_mode2_r{k}"
+        save_audio_args = [] if video_mode == "off" else ["--save-audio-dir", f"{out_root}/{arm_name}/audio"]
+        arms.append({
+            "name": arm_name,
+            "extra_argv": [
+                *base_arm_extra,
+                *save_audio_args,
+                "--tag-prefix", f"IW_m2_{stamp}_{arm_name}_w0",
+            ],
+        })
 
 spec = {
     "output_root": out_root,
@@ -250,12 +287,18 @@ stop_vllm() {
 }
 
 mux_av() {
-  local arm_dir="${LOCAL_OUT}/01_mode2_embodied"
-  if [[ -d "${arm_dir}/videos" ]]; then
-    echo "=== Muxing synced audio+video in ${arm_dir} ==="
-    /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 "${REPO_ROOT}/scripts/mux_episode_av.py" \
-      --arm-dir "${arm_dir}" || echo "WARNING: mux_episode_av.py exited non-zero" >&2
+  if [[ "${VIDEO_MODE}" == "off" ]]; then
+    return 0
   fi
+  for vid_dir in "${LOCAL_OUT}"/*/videos; do
+    if [[ -d "${vid_dir}" ]]; then
+      local arm_dir
+      arm_dir="$(dirname "${vid_dir}")"
+      echo "=== Muxing synced audio+video in ${arm_dir} ==="
+      /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 "${REPO_ROOT}/scripts/mux_episode_av.py" \
+        --arm-dir "${arm_dir}" || echo "WARNING: mux_episode_av.py exited non-zero" >&2
+    fi
+  done
 }
 
 sync_back() {
@@ -297,7 +340,7 @@ trap 'on_signal' TERM INT
 
 source "${ASSETS_ENV}"
 cd "${REPO_ROOT}"
-echo "git_commit=${GIT_SHA} role_mode=embodied_assistant view=${SUPERVISOR_VIEW} assistant_object_interface=${ASSISTANT_OBJECT_INTERFACE} assistant_poll_interval_s=${ASSISTANT_POLL_INTERVAL_S:-0} assistant=${ASSISTANT_PROVIDER}/${ASSISTANT_MODEL} human=${HUMAN_PROVIDER}/${HUMAN_MODEL} local_vllm_model=${LOCAL_VLLM_MODEL_PATH:-none} persona=${PERSONA} tasks=${TASK_IDS} seed=${SEED}" \
+echo "git_commit=${GIT_SHA} role_mode=embodied_assistant view=${SUPERVISOR_VIEW} assistant_object_interface=${ASSISTANT_OBJECT_INTERFACE} assistant_poll_interval_s=${ASSISTANT_POLL_INTERVAL_S:-0} assistant=${ASSISTANT_PROVIDER}/${ASSISTANT_MODEL} human=${HUMAN_PROVIDER}/${HUMAN_MODEL} local_vllm_model=${LOCAL_VLLM_MODEL_PATH:-none} persona=${PERSONA} tasks=${TASK_IDS} seed=${SEED} video_mode=${VIDEO_MODE} io_capture=${IO_CAPTURE:-auto} audio_device=${INTERACTIVEWORLD_AUDIO_DEVICE} n_rollouts=${N_ROLLOUTS}" \
   > "${LOCAL_OUT}/run_metadata_${JID}.txt"
 
 if [[ -n "${LOCAL_VLLM_MODEL_PATH}" ]]; then

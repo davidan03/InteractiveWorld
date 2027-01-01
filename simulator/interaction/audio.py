@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import math
 import os
 import re
@@ -31,6 +32,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -552,6 +554,7 @@ class KokoroTTSAdapter(TTSAdapter):
     def __init__(self, config: AudioConfig) -> None:
         super().__init__(config)
         self._pipeline: Any = None
+        self._device: str = ""
 
     def _ensure_pipeline(self) -> Any:
         if self._pipeline is None:
@@ -573,7 +576,23 @@ class KokoroTTSAdapter(TTSAdapter):
                 kwargs["device"] = device
             cache_key = ("a", device)
             if cache_key not in _KOKORO_PIPELINE_CACHE:
-                _KOKORO_PIPELINE_CACHE[cache_key] = KPipeline(**kwargs)
+                try:
+                    _KOKORO_PIPELINE_CACHE[cache_key] = KPipeline(**kwargs)
+                except Exception as exc:
+                    if device == "cuda":
+                        logging.getLogger(__name__).warning(
+                            "Kokoro CUDA load failed (%s: %s); falling back to CPU",
+                            type(exc).__name__,
+                            exc,
+                        )
+                        device = "cpu"
+                        kwargs["device"] = "cpu"
+                        cache_key = ("a", device)
+                        if cache_key not in _KOKORO_PIPELINE_CACHE:
+                            _KOKORO_PIPELINE_CACHE[cache_key] = KPipeline(**kwargs)
+                    else:
+                        raise
+            self._device = device
             self._pipeline = _KOKORO_PIPELINE_CACHE[cache_key]
         return self._pipeline
 
@@ -858,6 +877,7 @@ class WhisperTokenizerAdapter(AudioTokenizerAdapter):
     def __init__(self, config: AudioConfig) -> None:
         super().__init__(config)
         self._model: Any = None
+        self._device: str = ""
 
     def _ensure_model(self) -> Any:
         if self._model is None:
@@ -893,9 +913,40 @@ class WhisperTokenizerAdapter(AudioTokenizerAdapter):
                 kwargs["local_files_only"] = local_only
             cache_key = (self.config.whisper_model, download_root, local_only, device)
             if cache_key not in _WHISPER_MODEL_CACHE:
-                _WHISPER_MODEL_CACHE[cache_key] = WhisperModel(
-                    self.config.whisper_model, **kwargs
-                )
+                try:
+                    _WHISPER_MODEL_CACHE[cache_key] = WhisperModel(
+                        self.config.whisper_model, **kwargs
+                    )
+                except Exception as exc:
+                    if device == "cuda":
+                        logging.getLogger(__name__).warning(
+                            "Whisper CUDA load failed (%s: %s); falling back to CPU",
+                            type(exc).__name__,
+                            exc,
+                        )
+                        device = "cpu"
+                        kwargs["device"] = "cpu"
+                        kwargs["compute_type"] = "int8"
+                        if "cpu_threads" in params:
+                            try:
+                                kwargs["cpu_threads"] = max(
+                                    1, int(os.environ.get("OMP_NUM_THREADS") or 4)
+                                )
+                            except ValueError:
+                                kwargs["cpu_threads"] = 4
+                        cache_key = (
+                            self.config.whisper_model,
+                            download_root,
+                            local_only,
+                            device,
+                        )
+                        if cache_key not in _WHISPER_MODEL_CACHE:
+                            _WHISPER_MODEL_CACHE[cache_key] = WhisperModel(
+                                self.config.whisper_model, **kwargs
+                            )
+                    else:
+                        raise
+            self._device = device
             self._model = _WHISPER_MODEL_CACHE[cache_key]
         return self._model
 
@@ -1026,6 +1077,10 @@ class AudioChannel:
             else:
                 self._save_dir = base
         self.records: list[dict[str, Any]] = []
+        self.tts_wall_s: float = 0.0
+        self.asr_wall_s: float = 0.0
+        self.tts_device: str = ""
+        self.asr_device: str = ""
 
     @property
     def enabled(self) -> bool:
@@ -1044,8 +1099,18 @@ class AudioChannel:
             return None
         if speaker == "human" and not self.config.human_tts:
             return None
+        t0 = time.perf_counter()
         utt = self.tts.synthesize(text, speaker=speaker)
+        self.tts_wall_s += time.perf_counter() - t0
+        tts_dev = str(getattr(self.tts, "_device", "") or "")
+        if tts_dev:
+            self.tts_device = tts_dev
+        t1 = time.perf_counter()
         utt = self.tokenizer.encode(utt)
+        self.asr_wall_s += time.perf_counter() - t1
+        asr_dev = str(getattr(self.tokenizer, "_device", "") or "")
+        if asr_dev:
+            self.asr_device = asr_dev
         rec_tick = -1 if opening else int(tick)
         wav_path_str = ""
         if self._save_dir is not None and utt.pcm_bytes:
@@ -1194,4 +1259,8 @@ class AudioChannel:
             out["cancelled_human_utterances"] = cancelled_hum
         if wer_vals:
             out["mean_asr_wer"] = round(sum(wer_vals) / len(wer_vals), 4)
+        out["tts_wall_s"] = round(self.tts_wall_s, 3)
+        out["asr_wall_s"] = round(self.asr_wall_s, 3)
+        out["tts_device"] = self.tts_device
+        out["asr_device"] = self.asr_device
         return out

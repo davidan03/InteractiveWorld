@@ -1402,6 +1402,25 @@ def _write_artifacts(
         "human_action_trace": list(getattr(proto, "_human_action_trace", ())),
         "transcript": proto._transcript,
         "timing_s": {key: round(value, 2) for key, value in proto._t.items() if value},
+        "wall_time_breakdown": {
+            "wall_time_s": round(time.time() - started, 3),
+            "env_timings": (
+                env.timings(clear=False)
+                if hasattr(env, "timings") and callable(env.timings)
+                else {}
+            ),
+            "proto_timings": {
+                key: round(float(value), 3)
+                for key, value in (getattr(proto, "_t", None) or {}).items()
+                if isinstance(value, (int, float))
+            },
+            "audio_wall_s": {
+                "tts_s": round(float((counters.get("audio") or {}).get("tts_wall_s", 0.0) or 0.0), 3),
+                "asr_s": round(float((counters.get("audio") or {}).get("asr_wall_s", 0.0) or 0.0), 3),
+                "tts_device": str((counters.get("audio") or {}).get("tts_device", "") or ""),
+                "asr_device": str((counters.get("audio") or {}).get("asr_device", "") or ""),
+            },
+        },
     }
     _write_evaluation_artifacts(out_dir, tag, payload)
     return payload
