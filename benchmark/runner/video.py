@@ -800,8 +800,14 @@ def build_realtime_timeline(
                         assistant_utterance_texts.setdefault(tick, []).append(text)
             continue
 
-        if marker == "assistant_done" and done_sim_s is None:
-            done_sim_s = cur_sim_s
+        if marker == "assistant_done":
+            if ref_sim is not None:
+                cur_sim_s = max(cur_sim_s, ref_sim)
+                if isinstance(tick, int):
+                    tick_sim_t[tick] = cur_sim_s
+            if done_sim_s is None:
+                done_sim_s = cur_sim_s
+            continue
 
         if marker == "human_speech_time" and ref_sim is not None:
             dur_match = _DURATION_S_RE.search(str(ev.get("text") or ""))
@@ -895,6 +901,7 @@ def build_realtime_timeline(
 
     assistant_clips: dict[int, list[dict[str, Any]]] = {}
     assistant_cues: list[tuple[float, float, str]] = []
+    has_spoken_done_cue = False
     max_audio_end_sim_s = cur_sim_s
     counters = (
         eval_payload.get("counters")
@@ -962,6 +969,8 @@ def build_realtime_timeline(
             max_audio_end_sim_s = max(max_audio_end_sim_s, end_s)
             if text:
                 assistant_cues.append((onset_s, max(onset_s + 0.25, end_s), f"Assistant: {text}"))
+                if bool(row.get("done")) or str(row.get("mode") or "") == "done":
+                    has_spoken_done_cue = True
         else:
             frac = float(row.get("played_fraction", 0.0) or 0.0)
             onset_lat = float(
@@ -1125,7 +1134,7 @@ def build_realtime_timeline(
         caption_cues.append((prologue_offset_s + s, prologue_offset_s + e, txt))
     for s, e, txt in human_spoken_cues:
         caption_cues.append((prologue_offset_s + s, prologue_offset_s + e, txt))
-    if done_sim_s is not None:
+    if done_sim_s is not None and not has_spoken_done_cue:
         caption_cues.append(
             (
                 prologue_offset_s + done_sim_s,

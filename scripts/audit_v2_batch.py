@@ -78,6 +78,105 @@ def _parse_srt_human_windows(srt_path: Path) -> list[tuple[float, float]]:
     return windows
 
 
+def _parse_srt_assistant_windows(srt_path: Path) -> list[tuple[float, float]]:
+    text = srt_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
+    windows: list[tuple[float, float]] = []
+    prev_asst_lines: set[str] = set()
+    prev_overlap_end_s: float | None = None
+    for block in re.split(r"\n\s*\n", text.strip()):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        a_lines = {
+            ln
+            for ln in lines
+            if ln.startswith("Assistant:")
+            and not ln.startswith("Assistant: (declares the task finished)")
+        }
+        has_human = any(ln.startswith("Human:") for ln in lines)
+        m = _SRT_TS_RE.search(block)
+        if not m:
+            prev_asst_lines = set()
+            prev_overlap_end_s = None
+            continue
+        g = [int(x) for x in m.groups()]
+        raw_s0 = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000.0
+        raw_s1 = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000.0
+        if has_human:
+            prev_asst_lines = a_lines
+            prev_overlap_end_s = raw_s1
+            continue
+        if not a_lines:
+            prev_asst_lines = set()
+            prev_overlap_end_s = None
+            continue
+        is_overlap_tail = (
+            bool(prev_asst_lines)
+            and prev_overlap_end_s is not None
+            and abs(raw_s0 - prev_overlap_end_s) <= 0.05
+            and a_lines.issubset(prev_asst_lines)
+        )
+        if is_overlap_tail:
+            prev_overlap_end_s = raw_s1
+        else:
+            prev_asst_lines = set()
+            prev_overlap_end_s = None
+        s0 = raw_s0 + 0.1
+        s1 = raw_s1 - 0.1
+        min_dur = 0.35 if is_overlap_tail else 0.25
+        if s1 - s0 >= min_dur:
+            windows.append((s0, s1))
+    return windows
+
+
+def _count_silent_windows(samples: array.array, windows: list[tuple[float, float]]) -> int:
+    silent = 0
+    for s0, s1 in windows:
+        lo = max(0, int(s0 * 24000))
+        hi = min(len(samples), int(s1 * 24000))
+        if hi <= lo:
+            continue
+        seg = samples[lo:hi]
+        # Peak <= 64 int16 (< -54 dB) catches silently dropped clips even with ~5ms AAC tail bleed.
+        if max(abs(min(seg)), abs(max(seg))) <= 64:
+            silent += 1
+    return silent
+
+
+def _count_silent_av_cues(av_path: Path, srt_path: Path, ffmpeg_bin: str) -> tuple[int, int]:
+    h_windows = _parse_srt_human_windows(srt_path)
+    a_windows = _parse_srt_assistant_windows(srt_path)
+    if (not h_windows and not a_windows) or not ffmpeg_bin:
+        return 0, 0
+    proc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(av_path),
+            "-map",
+            "0:a:0",
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-ar",
+            "24000",
+            "-",
+        ],
+        capture_output=True,
+        timeout=60,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return 0, 0
+    raw = proc.stdout
+    samples = array.array("h")
+    samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
+    if not samples:
+        return len(h_windows), len(a_windows)
+    return _count_silent_windows(samples, h_windows), _count_silent_windows(samples, a_windows)
+
+
 def _count_silent_human_cues(av_path: Path, srt_path: Path, ffmpeg_bin: str) -> int:
     windows = _parse_srt_human_windows(srt_path)
     if not windows or not ffmpeg_bin:
@@ -110,17 +209,7 @@ def _count_silent_human_cues(av_path: Path, srt_path: Path, ffmpeg_bin: str) -> 
     samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
     if not samples:
         return len(windows)
-    silent = 0
-    for s0, s1 in windows:
-        lo = max(0, int(s0 * 24000))
-        hi = min(len(samples), int(s1 * 24000))
-        if hi <= lo:
-            continue
-        seg = samples[lo:hi]
-        # Peak <= 64 int16 (< -54 dB) catches silently dropped clips even with ~5ms AAC tail bleed.
-        if max(abs(min(seg)), abs(max(seg))) <= 64:
-            silent += 1
-    return silent
+    return _count_silent_windows(samples, windows)
 
 
 def _strip_xml_tags(text: str) -> str:
@@ -300,10 +389,13 @@ def _audit_av(
         flags.append("missing_external_srt")
 
     if info["has_audio"] and srt_path is not None and srt_path.is_file():
-        silent_h = _count_silent_human_cues(av_path, srt_path, ffmpeg_bin)
+        silent_h, silent_a = _count_silent_av_cues(av_path, srt_path, ffmpeg_bin)
         info["silent_human_audio_cues"] = silent_h
+        info["silent_assistant_audio_cues"] = silent_a
         if silent_h > 0:
             flags.append(f"silent_human_audio_cues({silent_h})")
+        if silent_a > 0:
+            flags.append(f"silent_assistant_audio_cues({silent_a})")
 
     return info, flags
 
@@ -471,6 +563,15 @@ def audit_episode(
         flags.append(f"short_abort_lt120ms({short_abort})")
     if from_queue_er:
         flags.append(f"from_queue_early_reaction({from_queue_er})")
+    unspoken_with_audio = sum(
+        1
+        for row in (counters.get("latency_deliveries") or [])
+        if isinstance(row, dict)
+        and float(row.get("speech_duration_s") or 0.0) > 0.0
+        and not row.get("spoken")
+    )
+    if unspoken_with_audio:
+        flags.append(f"unspoken_with_audio({unspoken_with_audio})")
     if parse_errs:
         flags.append(f"parse_errs({parse_errs})")
     if you_halluc:

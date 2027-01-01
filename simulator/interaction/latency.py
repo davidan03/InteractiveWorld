@@ -480,7 +480,10 @@ class SimulationClock:
             item.onset_latency_s if item.speech_duration_s > 0.0 else staleness_s
         )
         mode = str(item.a_out.get("mode") or "silence")
-        is_spoken = mode not in {"silence", "done"}
+        say_text = str(item.a_out.get("say") or "").strip()
+        is_spoken = (mode not in {"silence", "done"}) or (
+            mode == "done" and (bool(say_text) or item.speech_duration_s > 0.0)
+        )
         window = (
             self.config.urgent_window_s
             if mode in {"error", "errordetection"}
@@ -851,7 +854,7 @@ class SimulationClock:
             return None
         item = self.in_flight
         if (
-            str(item.a_out.get("mode") or "silence") in {"silence", "done"}
+            str(item.a_out.get("mode") or "silence") == "silence"
             or not str(item.a_out.get("say") or "").strip()
         ):
             return None
@@ -904,7 +907,15 @@ class SimulationClock:
     def summary(self) -> dict[str, Any]:
         """Return aggregate latency and simulation-time metrics for reporting."""
         n = len(self.deliveries)
-        spoken = [d for d in self.deliveries if d["mode"] not in {"silence", "done"}]
+        spoken = [
+            d
+            for d in self.deliveries
+            if (
+                bool(d["spoken"])
+                if "spoken" in d
+                else d.get("mode") not in {"silence", "done"}
+            )
+        ]
         n_spoken = len(spoken)
         return {
             "latency_mode": self.config.mode,

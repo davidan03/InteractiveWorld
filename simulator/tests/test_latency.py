@@ -3339,6 +3339,44 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         dt_idle = clk.advance_for_streaming_wait(idle=True)
         self.assertAlmostEqual(dt_idle, 6.0, places=3)
 
+    def test_spoken_done_delivery_counted_as_spoken_while_silent_done_stays_silent(self) -> None:
+        clk = SimulationClock(LatencyConfig(mode="fixed", fixed_delay_s=1.0))
+        clk.schedule_response(
+            tick=0,
+            a_out={"mode": "done", "say": "Task completed.", "done": True},
+            measured_gen_s=1.0,
+            speech_duration_s=1.2,
+        )
+        clk.advance_for_idle_wait()
+        popped_spoken = clk.pop_ready_response(1)
+        assert popped_spoken is not None
+        _, rec_spoken = popped_spoken
+        self.assertTrue(rec_spoken["spoken"])
+        self.assertTrue(rec_spoken["done"])
+        self.assertIsNotNone(rec_spoken["timeliness_score"])
+        self.assertIsNotNone(rec_spoken["completion_timeliness_score"])
+        summ = clk.summary()
+        self.assertEqual(summ["spoken_deliveries_count"], 1)
+        self.assertEqual(summ["silent_decisions_count"], 0)
+
+        # Silent mode="done" must remain spoken=False and increment silent_decisions_count
+        clk2 = SimulationClock(LatencyConfig(mode="fixed", fixed_delay_s=1.0))
+        clk2.schedule_response(
+            tick=0,
+            a_out={"mode": "done", "say": "", "done": True},
+            measured_gen_s=1.0,
+            speech_duration_s=0.0,
+        )
+        clk2.advance_for_idle_wait()
+        popped_silent = clk2.pop_ready_response(1)
+        assert popped_silent is not None
+        _, rec_silent = popped_silent
+        self.assertFalse(rec_silent["spoken"])
+        self.assertIsNone(rec_silent["timeliness_score"])
+        summ2 = clk2.summary()
+        self.assertEqual(summ2["spoken_deliveries_count"], 0)
+        self.assertEqual(summ2["silent_decisions_count"], 1)
+
     def test_openai_sse_stream_ttft_localhost_server_and_onset_wiring(self) -> None:
         import json as _json
         import threading

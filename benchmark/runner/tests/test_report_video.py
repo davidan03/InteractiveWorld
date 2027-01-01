@@ -1342,6 +1342,98 @@ class VideoTest(unittest.TestCase):
             self.assertAlmostEqual(tl.caption_cues[0][0], 0.0, places=2)
             self.assertAlmostEqual(tl.caption_cues[0][1], 3.5, places=2)
 
+            # Spoken mode="done" keeps the spoken clip/cue and omits the synthetic done caption.
+            events_spoken_done = [
+                {
+                    "seq": 0,
+                    "tick": 0,
+                    "frame": 1,
+                    "speaker": "system",
+                    "kind": "marker",
+                    "marker": "env_step",
+                    "ref": "sim_time_s=4.00",
+                },
+                {
+                    "seq": 1,
+                    "tick": 2,
+                    "frame": 1,
+                    "speaker": "assistant",
+                    "kind": "utterance",
+                    "text": "Task completed.",
+                },
+                {
+                    "seq": 2,
+                    "tick": 2,
+                    "frame": 1,
+                    "speaker": "system",
+                    "kind": "marker",
+                    "marker": "assistant_done",
+                    "ref": "sim_time_s=6.00",
+                },
+            ]
+            eval_spoken_done = {
+                "counters": {
+                    "latency_deliveries": [
+                        {
+                            "dispatched_at_tick": 2,
+                            "delivered_at_tick": 2,
+                            "dispatched_at_s": 4.0,
+                            "speech_onset_s": 4.8,
+                            "speech_duration_s": 1.2,
+                            "delivered_at_s": 6.0,
+                            "mode": "done",
+                            "spoken": True,
+                            "done": True,
+                        }
+                    ]
+                }
+            }
+            tl_spoken = build_realtime_timeline(
+                frames, events_spoken_done, eval_spoken_done, prologue_fps=4.0
+            )
+            self.assertIsNotNone(tl_spoken)
+            assert tl_spoken is not None
+            self.assertIn(2, tl_spoken.assistant_clips)
+            self.assertTrue(
+                any("Task completed." in c[2] for c in tl_spoken.caption_cues)
+            )
+            self.assertFalse(
+                any("(declares the task finished)" in c[2] for c in tl_spoken.caption_cues)
+            )
+
+            # Silent assistant_done anchors synthetic caption to ref="sim_time_s=...", not stale cur_sim_s.
+            events_silent_done = [
+                {
+                    "seq": 0,
+                    "tick": 0,
+                    "frame": 1,
+                    "speaker": "system",
+                    "kind": "marker",
+                    "marker": "env_step",
+                    "ref": "sim_time_s=4.00",
+                },
+                {
+                    "seq": 1,
+                    "tick": 2,
+                    "frame": 1,
+                    "speaker": "system",
+                    "kind": "marker",
+                    "marker": "assistant_done",
+                    "ref": "sim_time_s=6.00",
+                },
+            ]
+            tl_silent = build_realtime_timeline(
+                frames, events_silent_done, {"counters": {}}, prologue_fps=4.0
+            )
+            self.assertIsNotNone(tl_silent)
+            assert tl_silent is not None
+            done_cues = [
+                c for c in tl_silent.caption_cues if "(declares the task finished)" in c[2]
+            ]
+            self.assertEqual(len(done_cues), 1)
+            # prologue_offset_s = 0.25 + ref 6.00 = 6.25 (NOT stale 4.25)
+            self.assertAlmostEqual(done_cues[0][0], 6.25, places=2)
+
             # Without speech_duration_s -> exact legacy behavior (prologue_offset_s=0.25, opening_clip=None)
             events_legacy = [
                 {

@@ -573,6 +573,81 @@ class AuditV2BatchTest(unittest.TestCase):
             self.assertAlmostEqual(wins2[0][0], 5.1, places=2)
             self.assertAlmostEqual(wins2[1][0], 11.1, places=2)
 
+    def test_audit_flags_unspoken_with_audio_and_silent_assistant_cue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "m2" / "01_mode2_embodied" / "workers" / "gpu_0_0"
+            worker.mkdir(parents=True)
+            tag = "IW_m2_WATCH-14014_model_s0"
+            (worker / f"{tag}_taskpack_eval.json").write_text(
+                json.dumps(
+                    {
+                        "tag": tag,
+                        "task_id": "WATCH-14014",
+                        "eval_valid": True,
+                        "native_taskpack_outcome": {"strict_success": False},
+                        "counters": {
+                            "stop_reason": "assistant_done",
+                            "latency": {"sim_time_s": 10.0, "mean_inference_latency_s": 0.5},
+                            "latency_deliveries": [
+                                {
+                                    "dispatched_at_tick": 34,
+                                    "mode": "done",
+                                    "spoken": False,
+                                    "speech_duration_s": 1.069,
+                                }
+                            ],
+                            "latency_barge_ins": [],
+                            "latency_self_aborts": [],
+                        },
+                        "human_action_trace": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (worker / "results.jsonl").write_text(
+                json.dumps(
+                    {
+                        "tag": tag,
+                        "episode_valid": True,
+                        "eval_valid": True,
+                        "io_capture": {"capture_errors": [], "turns": []},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            report = audit_v2_batch.audit_roots([root], check_cfr=False, require_av=False)
+            self.assertIn("unspoken_with_audio(1)", report["episodes"][0]["bug_flags"])
+
+        ff = audit_v2_batch.find_ffmpeg()
+        if not ff:
+            self.skipTest("ffmpeg not found")
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            av = Path(tmp) / "silent_a.mp4"
+            srt = Path(tmp) / "silent_a.srt"
+            srt.write_text(
+                "1\n00:00:00,200 --> 00:00:01,500\nAssistant: Task completed.\n\n"
+                "2\n00:00:01,600 --> 00:00:03,000\nAssistant: (declares the task finished)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    ff, "-nostdin", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=12:d=4",
+                    "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+                    "-map", "0:v", "-map", "1:a",
+                    "-c:v", "libx264", "-t", "4", "-c:a", "aac", "-ar", "24000", "-ac", "1",
+                    str(av),
+                ],
+                check=True,
+            )
+            sh, sa = audit_v2_batch._count_silent_av_cues(av, srt, ff)
+            self.assertEqual(sh, 0)
+            self.assertEqual(sa, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
