@@ -2850,6 +2850,7 @@ class IsaacAgentLoop:
                     obs.get("object_desc") or {},
                     container_keys=tuple(getattr(self, "_container_keys", ()) or ()),
                     surface_keys=tuple(getattr(self, "_surface_keys", ()) or ()),
+                    nav_memory_keys=tuple(getattr(self, "_nav_memory_keys", ()) or ()),
                 )
                 self._last_nl_resolution = res
                 self._last_nl_stop_requested = bool(res.stop_requested)

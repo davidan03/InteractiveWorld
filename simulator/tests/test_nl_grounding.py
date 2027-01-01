@@ -857,6 +857,68 @@ class NLResolutionTest(unittest.TestCase):
         self.assertIsNone(env_stub._vis_spatial)
         self.assertIsNone(env_stub._vis_full)
 
+    def test_nav_memory_keys_only_for_go_to_and_no_spatial_tiebreak(self) -> None:
+        desc = {
+            "breakfast_table": "breakfast table, in dining room 0",
+            "drink_counter": "countertop, in kitchen 0",
+            "can_a": "soda can, in kitchen 0",
+            "can_b": "soda can, in kitchen 0",
+            "fridge_1": "silver fridge, in kitchen 0",
+            "mug_1": "red mug, in kitchen 0",
+        }
+        cur_obs = {
+            "objects": ["drink_counter", "mug_1"],
+            "objects_are_visible_only": True,
+            "_visible_object_keys_full": ["drink_counter"],
+            # Deliberate spatial entries for out-of-view memory keys to prove they are ignored.
+            "_visible_object_spatial": {
+                "can_a": {"ndc_x": -0.6, "ndc_y": 0.0, "dist_m": 1.0},
+                "can_b": {"ndc_x": 0.6, "ndc_y": 0.0, "dist_m": 1.0},
+            },
+            "held": [],
+        }
+        nav_mem = frozenset({"breakfast_table", "can_a", "can_b", "fridge_1", "mug_1"})
+
+        # go_to resolves previously seen out-of-view landmark
+        r_go = parse_and_resolve_nl_skills(
+            'go_to("breakfast table")', cur_obs, desc, nav_memory_keys=nav_mem
+        )
+        self.assertEqual(r_go.error_message, "")
+        self.assertEqual(r_go.sim_commands, ("[Walk] <breakfast_table> (1)",))
+        self.assertTrue(r_go.grounding_results[0].ok)
+
+        # go_to ignores current-frame spatial cues on memory targets -> ambiguous
+        r_amb = parse_and_resolve_nl_skills(
+            'go_to("left soda can")', cur_obs, desc, nav_memory_keys=nav_mem
+        )
+        self.assertEqual(r_amb.sim_commands, ())
+        self.assertEqual(r_amb.grounding_results[0].error_kind, "ambiguous")
+
+        # go_to rejects never-seen target
+        r_unseen = parse_and_resolve_nl_skills(
+            'go_to("garage shelf")', cur_obs, desc, nav_memory_keys=nav_mem
+        )
+        self.assertEqual(r_unseen.sim_commands, ())
+        self.assertEqual(r_unseen.grounding_results[0].error_kind, "not_visible")
+
+        # Non-navigation verbs MUST NOT resolve via nav_memory_keys
+        for cmd, held in (
+            ('pick("red mug")', []),
+            ('place("on breakfast table")', ["mug_1"]),
+            ('open("silver fridge")', []),
+            ('close("silver fridge")', []),
+            ('look_at("breakfast table")', []),
+        ):
+            r_no = parse_and_resolve_nl_skills(
+                cmd, {**cur_obs, "held": held}, desc, nav_memory_keys=nav_mem
+            )
+            self.assertEqual(r_no.sim_commands, (), f"unexpected resolve for {cmd!r}")
+            self.assertEqual(
+                r_no.grounding_results[0].error_kind,
+                "not_visible",
+                f"wrong error_kind for {cmd!r}: {r_no}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

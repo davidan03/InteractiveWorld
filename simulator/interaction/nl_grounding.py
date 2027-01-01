@@ -43,7 +43,7 @@ NL_SKILL_VERBS: tuple[str, ...] = (
 )
 
 NL_SKILL_SCHEMA_PROMPT = """Available skills (one skill per line inside the action tag; use plain natural language, never IDs or brackets):
-- go_to("target")              move toward a visible object, surface, or area
+- go_to("target")              move toward a visible or previously seen object, surface, or area
 - pick("target")               pick up a visible object (hands must be empty)
 - place("destination")         place the held object (e.g. "on the counter" or "in the fridge")
 - open("target")               open a visible container, drawer, appliance, or door
@@ -851,6 +851,7 @@ def parse_and_resolve_nl_skills(
     *,
     container_keys: Sequence[str] = (),
     surface_keys: Sequence[str] = (),
+    nav_memory_keys: Sequence[str] | set[str] | frozenset[str] = (),
 ) -> NLResolutionResult:
     """Parse ``<action>`` NL skills and ground targets strictly over visible objects."""
     parsed, parse_err = parse_nl_action_lines(action_text)
@@ -1034,6 +1035,29 @@ def parse_and_resolve_nl_skills(
                 container_keys=container_keys,
                 prefer_containers=(verb in ("open", "close")),
             )
+            if (
+                not gr.ok
+                and gr.error_kind == "not_visible"
+                and verb == "go_to"
+                and nav_memory_keys
+            ):
+                mem_obs = {
+                    **obs,
+                    "_visible_object_keys_full": sorted(
+                        {str(k) for k in nav_memory_keys if str(k).strip()}
+                    ),
+                    "_visible_object_spatial": None,
+                }
+                mem_gr = resolve_nl_target(
+                    act.arg,
+                    mem_obs,
+                    object_desc,
+                    exclude_keys=exclude,
+                    container_keys=container_keys,
+                    prefer_containers=False,
+                )
+                if mem_gr.ok or mem_gr.error_kind == "ambiguous":
+                    gr = mem_gr
             groundings.append(gr)
             if not gr.ok:
                 return NLResolutionResult(

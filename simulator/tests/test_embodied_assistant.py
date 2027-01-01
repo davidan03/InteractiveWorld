@@ -2426,6 +2426,8 @@ class EmbodiedAssistantTest(unittest.TestCase):
         self.assertNotIn("--exclude='*_io/turn*_request*.json'", script_text)
         self.assertNotIn("--exclude='*_io/turn*_response.txt'", script_text)
         self.assertIn("--limit-mm-per-prompt '{\"image\": 32}'", script_text)
+        self.assertIn("VLLM_STARTUP_TIMEOUT_S", script_text)
+        self.assertIn("env -u VLLM_ENV_DIR", script_text)
         env = {
             **os.environ,
             "ASSISTANT_MODEL": "test-a",
@@ -2699,6 +2701,222 @@ class EmbodiedAssistantTest(unittest.TestCase):
             self.assertTrue(
                 step_mk and (step_mk[0].get("meta") or {}).get("error"),
                 f"expected walk_no_motion error in marker: {step_mk}",
+            )
+
+    def test_preflight_45011511_regressions(self) -> None:
+        from simulator.interaction.io_capture import IOCapture
+        from simulator.interaction.nl_grounding import find_sim_id_leaks
+        from simulator.interaction.taskpack_interaction import adapt_taskpack, load_opening_catalog
+
+        fpv = _png_b64((120, 80, 40))
+        tpv = _png_b64((40, 80, 120))
+        repo_root = Path(__file__).resolve().parents[2]
+        cat = load_opening_catalog(str(repo_root / "benchmark" / "tasks" / "interaction_openings.json"))
+        tp_path = repo_root / "benchmark" / "tasks" / "taskpacks" / "accessibility" / "NARRATE-12801.taskpack.json"
+        spec = adapt_taskpack(json.loads(tp_path.read_text(encoding="utf-8")), cat)
+
+        class _NarrateInteraction:
+            def __init__(self, sp) -> None:
+                self.spec = sp
+                self.answer_key = sp.answer_key
+                self.opening = sp.opening
+                self.instruction_text = ""
+
+            def first_handoff_say(self) -> str:
+                return "Hi Assistant, I'm blind, so I may need some visual help."
+
+            def opening_utterances_before(self, _idx: int) -> tuple[str, ...]:
+                return ("Hi Assistant, I'm blind, mode1 utterance.",)
+
+            def keep_opening_frame(self, *_a) -> bool:
+                return True
+
+        inter = _NarrateInteraction(spec)
+        # Explicit goal_text still passes verbatim
+        self.assertEqual(bel._mode2_goal_texts("Explicit goal.", inter, {}), ("Explicit goal.", "Explicit goal."))
+        asst_g, sup_g = bel._mode2_goal_texts("", inter, {"object_desc": spec.object_descriptions})
+        self.assertNotIn("blind", asst_g.lower())
+        self.assertNotIn("blind", sup_g.lower())
+        self.assertIn("orange juice", asst_g.lower())
+        self.assertIn("in the kitchen", asst_g.lower())
+        self.assertIn("breakfast table in the dining room", asst_g.lower())
+        self.assertNotIn("untouched", asst_g.lower())
+        self.assertIn("untouched", sup_g.lower())
+        self.assertEqual(find_sim_id_leaks(asst_g), [])
+        self.assertEqual(find_sim_id_leaks(sup_g), [])
+
+        # Duplicate-description WATCH-14014 falls back to role-clean opening rule and replays opening.actions
+        watch_path = repo_root / "benchmark" / "tasks" / "taskpacks" / "finding" / "WATCH-14014.taskpack.json"
+        watch_spec = adapt_taskpack(json.loads(watch_path.read_text(encoding="utf-8")), cat)
+        watch_inter = types.SimpleNamespace(
+            spec=watch_spec,
+            answer_key=watch_spec.answer_key,
+            opening=watch_spec.opening,
+            instruction_text="",
+        )
+        w_asst_g, w_sup_g = bel._mode2_goal_texts("", watch_inter, {"object_desc": watch_spec.object_descriptions})
+        self.assertIn("alcohol-free drink goes to the guest table", w_asst_g.lower())
+        self.assertEqual(w_asst_g, w_sup_g)
+        self.assertEqual(find_sim_id_leaks(w_asst_g), [])
+
+        class _WatchSetupEnv:
+            action_chunk_s = 0.0
+            manip_chunk_s = 0.0
+            _counters = {"motion_frames_last": 1}
+
+            def __init__(self) -> None:
+                self.replayed: list[str] = []
+
+            def capture_score_baseline(self) -> dict:
+                return {"success": False}
+
+            def step(self, cmd: str) -> dict:
+                self.replayed.append(cmd)
+                return {
+                    "frames": [fpv],
+                    "frame": fpv,
+                    "tpv_frames": [tpv],
+                    "tpv_frame": tpv,
+                    "frame_segs": ["idle"],
+                    "objects": [],
+                    "object_desc": dict(watch_spec.object_descriptions),
+                    "objects_are_visible_only": True,
+                    "_visible_object_keys_full": [],
+                    "_visible_object_spatial": {},
+                    "held": [],
+                    "task": "",
+                    "goal": [],
+                    "score": {"success": False},
+                    "walk_in_progress": False,
+                }
+
+        with tempfile.TemporaryDirectory() as tmp_w, _MockSupervisorServer(["$silent$"] * 2) as sup_w:
+            w_env = _WatchSetupEnv()
+            w_proto = _make_proto(sup_w.url, max_ticks=2)
+            w_backend = _FakeAssistantBackend(["<reasoning>Done.</reasoning><action>done()</action><speak></speak>"])
+            w_args = _make_args(latency_mode="off", action_chunk_s=0.0)
+            w_args.assistant_object_interface = "nl_id_free"
+            w_args.human_persona = ""
+            w_dlog = DialogueLog(Path(tmp_w) / "watch_replay.json")
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    w_env, w_proto, w_backend, w_dlog, w_args, w_env.step("__init__"), interaction=watch_inter
+                )
+            w_dlog.close(stop_reason=w_proto._stop_reason)
+            self.assertEqual(w_env.replayed[1:], list(watch_spec.opening.actions))
+
+        # Episodic nav memory from opening + no Mode-1 opening utterances + supervisor_only mid-chunk turn
+        class _MemAndManipEnv:
+            def __init__(self) -> None:
+                self.action_chunk_s = 1.0
+                self.manip_chunk_s = 0.5
+                self._counters = {"motion_frames_last": 6}
+                self._step_i = 0
+                self._resume_i = 0
+                self.step_cmds: list[str] = []
+
+            def capture_score_baseline(self) -> dict:
+                return {"success": False}
+
+            def _obs(self, vis: list[str], *, walking: bool = False, manip: bool = False, held: list[str] | None = None) -> dict:
+                return {
+                    "frames": [fpv],
+                    "frame": fpv,
+                    "tpv_frames": [tpv],
+                    "tpv_frame": tpv,
+                    "frame_segs": ["walk" if walking else "idle"],
+                    "objects": list(vis),
+                    "object_desc": dict(spec.object_descriptions),
+                    "objects_are_visible_only": True,
+                    "_visible_object_keys_full": list(vis),
+                    "_visible_object_spatial": {},
+                    "held": list(held or []),
+                    "put_verb": "Put",
+                    "task": "",
+                    "goal": [],
+                    "score": {"success": False},
+                    "walk_in_progress": walking,
+                    "manip_in_progress": manip,
+                }
+
+            def step(self, cmd: str) -> dict:
+                self.step_cmds.append(cmd)
+                self._step_i += 1
+                if cmd == "[LookAt] <breakfast_table> (1)":
+                    return self._obs(["breakfast_table"])
+                if cmd == "[Grab] <orange_juice> (1)":
+                    return self._obs(["drink_counter", "orange_juice"], walking=True, manip=True)
+                return self._obs(["drink_counter", "orange_juice"])
+
+            def resume_walk(self) -> dict:
+                self._resume_i += 1
+                still = self._resume_i < 2
+                return self._obs(
+                    ["drink_counter"],
+                    walking=still,
+                    manip=still,
+                    held=[] if still else ["orange_juice"],
+                )
+
+            def cancel_walk(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(["$silent$"] * 12) as sup:
+            env = _MemAndManipEnv()
+            proto = _make_proto(sup.url, max_ticks=8)
+            backend = _FakeAssistantBackend(
+                [
+                    '<reasoning>Try picking table (not visible).</reasoning><action>pick("breakfast table")</action><speak></speak>',
+                    '<reasoning>Go to remembered breakfast table.</reasoning><action>go_to("breakfast table")</action><speak></speak>',
+                    '<reasoning>Grab orange juice.</reasoning><action>pick("orange juice")</action><speak></speak>',
+                    "<reasoning>Done.</reasoning><action>done()</action><speak></speak>",
+                ]
+            )
+            cap = IOCapture(tmp, "p14_reg")
+            backend.io_capture = cap
+            args = _make_args(latency_mode="fixed", fixed_latency_s=0.0, action_chunk_s=1.0, tts_mode="estimated")
+            args.manip_chunk_s = 0.5
+            args.assistant_poll_interval_s = 0.0
+            args.assistant_object_interface = "nl_id_free"
+            args.human_persona = ""
+            dlog_path = Path(tmp) / "p14_reg.json"
+            dlog = DialogueLog(dlog_path)
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    env,
+                    proto,
+                    backend,
+                    dlog,
+                    args,
+                    env._obs(["drink_counter", "orange_juice"]),
+                    interaction=inter,
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+            cap.close()
+
+            # Zero Mode-1 opening utterances emitted
+            dlg_blob = json.loads(dlog_path.read_text(encoding="utf-8"))
+            self.assertFalse(
+                any("blind" in str(e.get("text") or "").lower() for e in (dlg_blob.get("events") or []))
+            )
+            # pick("breakfast table") failed not_visible, go_to("breakfast table") succeeded via nav memory
+            self.assertIn("[Walk] <breakfast_table> (1)", env.step_cmds)
+            self.assertNotIn("[Grab] <breakfast_table> (1)", env.step_cmds)
+            self.assertEqual(proto._n.get("nl_grounding_not_visible", 0), 1)
+            # Chunked manip accounting matches SimulationClock
+            self.assertEqual(proto._n.get("walk_chunks_emitted", 0), 0)
+            self.assertEqual(proto._sim_clock.total_walk_chunks, 0)
+            self.assertEqual(proto._n.get("manip_chunks_emitted", 0), proto._sim_clock.total_manip_chunks)
+            self.assertEqual(proto._sim_clock.total_manip_chunks, 2)
+            grab_traces = [r for r in proto._human_action_trace if r.get("command") == "[Grab] <orange_juice> (1)"]
+            self.assertTrue(grab_traces and all(r.get("chunk_kind") == "manip" for r in grab_traces), grab_traces)
+            # Supervisor-only mid-chunk turns recorded with parsed_mode="supervisor_only"
+            idx_blob = json.loads((Path(tmp) / "p14_reg_io" / "index.json").read_text(encoding="utf-8"))
+            null_turns = [t for t in idx_blob.get("turns", []) if t.get("parsed_mode") is None]
+            self.assertEqual(null_turns, [], f"unexpected null_mode turns: {null_turns}")
+            self.assertTrue(
+                any(t.get("parsed_mode") == "supervisor_only" for t in idx_blob.get("turns", [])),
+                f"expected supervisor_only turn in {idx_blob.get('turns', [])}",
             )
 
 

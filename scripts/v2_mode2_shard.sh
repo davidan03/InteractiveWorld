@@ -24,6 +24,7 @@ GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
 export LOCAL_VLLM_MODEL_PATH="${LOCAL_VLLM_MODEL_PATH:-}"
 export LOCAL_VLLM_SERVED_NAME="${LOCAL_VLLM_SERVED_NAME:-qwen35-9b}"
 export VLLM_MEM_UTIL="${VLLM_MEM_UTIL:-0.60}"
+export VLLM_STARTUP_TIMEOUT_S="${VLLM_STARTUP_TIMEOUT_S:-1200}"
 export VLLM_ENV_DIR="${VLLM_ENV_DIR:-/mmfs1/gscratch/krishna/dan29/conda/envs/vllm}"
 export VLLM_PYTHON="${VLLM_PYTHON:-${VLLM_ENV_DIR}/bin/python}"
 if [[ -n "${LOCAL_VLLM_MODEL_PATH}" ]]; then
@@ -306,7 +307,8 @@ if [[ -n "${LOCAL_VLLM_MODEL_PATH}" ]]; then
   IFS=',' read -r -a ALLOC_GPUS <<< "${CUDA_VISIBLE_DEVICES:-0}"
   VLLM_GPU="${VLLM_GPU:-${ALLOC_GPUS[0]}}"
   echo "=== Starting local vLLM server on GPU=${VLLM_GPU}, port=${VLLM_PORT}, model=${LOCAL_VLLM_MODEL_PATH} ==="
-  CUDA_VISIBLE_DEVICES="${VLLM_GPU}" \
+  env -u VLLM_ENV_DIR -u VLLM_MEM_UTIL -u VLLM_PYTHON -u VLLM_STARTUP_TIMEOUT_S \
+    CUDA_VISIBLE_DEVICES="${VLLM_GPU}" \
     LD_LIBRARY_PATH="${VLLM_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
     "${VLLM_PYTHON}" -u -m vllm.entrypoints.openai.api_server \
     --model "${LOCAL_VLLM_MODEL_PATH}" \
@@ -324,7 +326,8 @@ if [[ -n "${LOCAL_VLLM_MODEL_PATH}" ]]; then
   VLLM_PID=$!
 
   READY=0
-  for i in $(seq 1 300); do
+  MAX_WAIT_ITERS=$(( (VLLM_STARTUP_TIMEOUT_S + 1) / 2 ))
+  for i in $(seq 1 "${MAX_WAIT_ITERS}"); do
     if ! kill -0 "${VLLM_PID}" 2>/dev/null; then
       echo "ERROR: vLLM server exited prematurely. Tail of ${VLLM_LOG}:" >&2
       tail -n 60 "${VLLM_LOG}" >&2 || true
@@ -339,7 +342,7 @@ if [[ -n "${LOCAL_VLLM_MODEL_PATH}" ]]; then
     sleep 2
   done
   if [[ "${READY}" != "1" ]]; then
-    echo "ERROR: vLLM server timed out after 600s. Tail of ${VLLM_LOG}:" >&2
+    echo "ERROR: vLLM server timed out after ${VLLM_STARTUP_TIMEOUT_S}s. Tail of ${VLLM_LOG}:" >&2
     tail -n 60 "${VLLM_LOG}" >&2 || true
     stop_vllm || true
     sync_back || true

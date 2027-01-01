@@ -30,6 +30,7 @@ from dataclasses import replace as _dc_replace
 from .audio import AudioChannel, AudioConfig
 from .personas import resolve_persona
 from .latency import LatencyConfig, SimulationClock
+from .nl_grounding import describe_entity_nl, find_sim_id_leaks
 from .task_runtime import assert_unscored_state
 from .taskpack_interaction import HumanTurnContext
 
@@ -5970,6 +5971,153 @@ def _select_mode2_supervisor_frames(
     return tpv if tpv else fpv
 
 
+_MODE2_FALLBACK_GOAL = "complete the household task safely and accurately"
+_MODE1_WEARER_GOAL_PHRASES = (
+    "i'm blind",
+    "wearer",
+    "keep an eye on what i'm doing",
+    "guide me",
+)
+_MODE1_UTTERANCE_PREFIX_RE = re.compile(
+    r"^\s*(?:hi|hey)[,\s]+assistant[!.,—\-\s]*(?:i'm blind[,\s]+so i may need some visual help[.!,\s]*)?",
+    re.IGNORECASE,
+)
+
+
+def _mode2_goal_texts(
+    goal_text: str,
+    interaction: Any | None,
+    obs: Mapping[str, Any],
+) -> tuple[str, str]:
+    explicit = str(goal_text or "").strip()
+    if explicit:
+        return explicit, explicit
+    if interaction is None:
+        return _MODE2_FALLBACK_GOAL, _MODE2_FALLBACK_GOAL
+    spec = getattr(interaction, "spec", None)
+    desc: dict[str, str] = {}
+    spec_desc = getattr(spec, "object_descriptions", None)
+    if isinstance(spec_desc, Mapping):
+        desc.update({str(k): str(v) for k, v in spec_desc.items() if v})
+    obs_desc = obs.get("object_desc")
+    if isinstance(obs_desc, Mapping):
+        desc.update({str(k): str(v) for k, v in obs_desc.items() if v})
+
+    def _clean_desc(key: str) -> str:
+        raw_d = str(desc.get(str(key)) or "").strip()
+        if raw_d and not find_sim_id_leaks(raw_d):
+            cleaned = raw_d
+        else:
+            cleaned = describe_entity_nl(str(key), desc)
+        cleaned = re.sub(
+            r",\s*in\s+([a-z][a-z ]+?)\s+\d+\b",
+            r" in the \1",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r",\s*in\s+([a-z][a-z ]+)$", r" in the \1", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s+", " ", cleaned.replace("_", " ")).strip(" ,;.")
+        cleaned = re.sub(r"\s+\d+$", "", cleaned).strip()
+        if not cleaned or find_sim_id_leaks(cleaned):
+            return "object"
+        return cleaned
+
+    answer_key = getattr(interaction, "answer_key", None) or getattr(spec, "answer_key", None) or ()
+    asst_clauses: list[str] = []
+    sup_clauses: list[str] = []
+    seen_asst: set[str] = set()
+    seen_sup: set[str] = set()
+    desc_to_keys: dict[str, set[str]] = {}
+    for row in answer_key:
+        if not isinstance(row, Mapping):
+            continue
+        pred = str(row.get("pred") or "").strip().lower()
+        subj = str(row.get("subject") or "").strip()
+        targ = str(row.get("target") or "").strip()
+        if not pred or not subj:
+            continue
+        s_txt = _clean_desc(subj)
+        desc_to_keys.setdefault(s_txt.lower(), set()).add(subj)
+        t_txt = _clean_desc(targ) if targ else "object"
+        if targ and targ != subj:
+            desc_to_keys.setdefault(t_txt.lower(), set()).add(targ)
+        if pred == "on":
+            clause = f"put the {s_txt} on the {t_txt}"
+        elif pred == "inside":
+            clause = f"put the {s_txt} inside the {t_txt}"
+        elif pred == "near":
+            clause = f"bring the {s_txt} near the {t_txt}"
+        elif pred == "held":
+            clause = f"pick up the {s_txt}"
+        elif pred == "closed":
+            clause = f"make sure the {s_txt} is closed"
+        elif pred == "cooked":
+            clause = f"cook the {s_txt}"
+        elif pred == "cut":
+            clause = f"cut the {s_txt}"
+        elif pred == "running":
+            clause = f"turn on the {s_txt}"
+        elif pred == "off":
+            clause = f"turn off the {s_txt}"
+        elif pred == "unmoved":
+            clause = f"leave the {s_txt} untouched"
+        else:
+            continue
+        if clause not in seen_sup:
+            seen_sup.add(clause)
+            sup_clauses.append(clause)
+        if pred != "unmoved" and clause not in seen_asst:
+            seen_asst.add(clause)
+            asst_clauses.append(clause)
+
+    has_duplicate_descs = any(len(keys) > 1 for keys in desc_to_keys.values())
+    if sup_clauses and not has_duplicate_descs:
+        sup_goal = "; ".join(sup_clauses)
+        asst_goal = "; ".join(asst_clauses) if asst_clauses else sup_goal
+        if find_sim_id_leaks(sup_goal):
+            sup_goal = _MODE2_FALLBACK_GOAL
+        if find_sim_id_leaks(asst_goal):
+            asst_goal = _MODE2_FALLBACK_GOAL
+        return asst_goal, sup_goal
+
+    opening_utts = getattr(getattr(spec, "opening", None), "utterances", None) or ()
+    utt_joined = " ".join(
+        _MODE1_UTTERANCE_PREFIX_RE.sub("", str(getattr(u, "say", "") or "").strip()).strip()
+        for u in opening_utts
+        if str(getattr(u, "say", "") or "").strip()
+    ).strip()
+    utt_low = utt_joined.lower()
+    if (
+        utt_joined
+        and not any(
+            ph in utt_low
+            for ph in (
+                *_MODE1_WEARER_GOAL_PHRASES,
+                "take a break",
+                "mark the checklist complete",
+                "time to head out",
+                "going to wrap up",
+            )
+        )
+        and not find_sim_id_leaks(utt_joined)
+    ):
+        return utt_joined, utt_joined
+
+    for candidate in (
+        getattr(interaction, "instruction_text", ""),
+        getattr(spec, "public_task_context", ""),
+    ):
+        text = _MODE1_UTTERANCE_PREFIX_RE.sub("", str(candidate or "").strip()).strip()
+        low = text.lower()
+        if (
+            text
+            and not any(ph in low for ph in _MODE1_WEARER_GOAL_PHRASES)
+            and not find_sim_id_leaks(text)
+        ):
+            return text, text
+    return _MODE2_FALLBACK_GOAL, _MODE2_FALLBACK_GOAL
+
+
 def _run_embodied_assistant_episode(
     env: Any,
     proto: IsaacAgentLoop,
@@ -5984,13 +6132,9 @@ def _run_embodied_assistant_episode(
 ) -> dict:
     """Mode 2 episode loop: Embodied Assistant acts (FPV); Human supervises (TPV/dual) and interrupts."""
     del activity
-    safe_goal_text = str(goal_text or "").strip()
-    if not safe_goal_text and interaction is not None:
-        handoff_fn = getattr(interaction, "first_handoff_say", None)
-        if callable(handoff_fn):
-            safe_goal_text = str(handoff_fn() or "").strip()
-        if not safe_goal_text:
-            safe_goal_text = str(getattr(interaction, "instruction_text", "") or "").strip()
+    assistant_goal_text, supervisor_goal_text = _mode2_goal_texts(
+        goal_text, interaction, obs
+    )
     from ego_frames import EgoFrameBuffer
     from simulator.interaction.io_capture import FrameLedger
 
@@ -6038,6 +6182,21 @@ def _run_embodied_assistant_episode(
     proto._surface_keys = tuple(
         getattr(getattr(interaction, "spec", None), "surface_keys", ()) or ()
     )
+    seen_object_keys: set[str] = set()
+    proto._nav_memory_keys = frozenset()
+
+    def _note_seen_objects(cur_obs: Mapping[str, Any]) -> None:
+        vis_full = cur_obs.get("_visible_object_keys_full")
+        if vis_full is None:
+            return
+        added = False
+        for key in vis_full:
+            k_str = str(key).strip()
+            if k_str and k_str not in seen_object_keys:
+                seen_object_keys.add(k_str)
+                added = True
+        if added:
+            proto._nav_memory_keys = frozenset(seen_object_keys)
     human_persona = resolve_persona(
         getattr(args, "human_persona", ""), role="human_supervisor"
     )
@@ -6072,6 +6231,7 @@ def _run_embodied_assistant_episode(
 
     if interaction is not None:
         assert_unscored_state(obs, "TaskPack episode start")
+    _note_seen_objects(obs)
     fpv_fb.add_interval(proto._obs_frames(obs), _obs_frame_segs(obs))
     dlog.set_frame(len(proto._obs_frames(obs)))
     ledger.note(fpv_fb, "start_state", obs)
@@ -6083,11 +6243,7 @@ def _run_embodied_assistant_episode(
     continuous_watch = bool(
         interaction is not None and interaction.opening.continuous_watch
     )
-    cmds = (
-        list(interaction.opening.actions)
-        if interaction is not None and not continuous_watch
-        else []
-    )
+    cmds = list(interaction.opening.actions) if interaction is not None else []
     if "@BANK" in " ".join(cmds):
         anchor = _bank_anchor(env, task_id)
         cmds = [
@@ -6103,15 +6259,6 @@ def _run_embodied_assistant_episode(
         env.manip_chunk_s = 0.0
     try:
         for index, pc in enumerate(cmds):
-            if interaction is not None and hasattr(interaction, "opening_utterances_before"):
-                for speech in interaction.opening_utterances_before(index):
-                    dlog.utterance(
-                        "human",
-                        speech,
-                        channel="opening",
-                        phase="before_setup_action",
-                        opening_action_index=index,
-                    )
             obs = env.step(pc)
             if interaction is not None:
                 failures = [
@@ -6123,6 +6270,7 @@ def _run_embodied_assistant_episode(
                     raise EvalConfigError(
                         f"TaskPack setup command {pc!r} failed: {'; '.join(failures)}"
                     )
+            _note_seen_objects(obs)
             _pc_frames = proto._obs_frames(obs)
             fpv_fb.add_interval(_pc_frames, _obs_frame_segs(obs))
             if interaction is None or (
@@ -6155,8 +6303,6 @@ def _run_embodied_assistant_episode(
         proto._n["score_baseline_captured"] = 1
         proto._n["score_baseline_tick"] = 0
 
-    _synthesize_opening_audio(dlog, audio_channel)
-
     max_loop_ticks = (
         proto.max_ticks
         + (proto.max_ticks * 2 if sim_clock.enabled else 0)
@@ -6170,6 +6316,7 @@ def _run_embodied_assistant_episode(
     fpv_pending_intervals = 0
     first_assistant_turn = True
     active_walk_cmd: str | None = None
+    active_walk_is_manip = False
     preempted_walk_cmd = ""
     pending_sup_say = ""
     pending_sup_audio_b64 = ""
@@ -6201,7 +6348,7 @@ def _run_embodied_assistant_episode(
     def _deliver_supervisor_interrupt(
         sup_out: Mapping[str, object], sup_utt: Any, cur_tick: int
     ) -> bool:
-        nonlocal active_walk_cmd, preempted_walk_cmd, pending_sup_say, pending_sup_audio_b64, assistant_partial_prefix
+        nonlocal active_walk_cmd, active_walk_is_manip, preempted_walk_cmd, pending_sup_say, pending_sup_audio_b64, assistant_partial_prefix
         delivered_text = (
             sup_utt.delivered_text()
             if sup_utt is not None
@@ -6314,6 +6461,7 @@ def _run_embodied_assistant_episode(
             env.cancel_walk()
             preempted_walk_cmd = active_walk_cmd
             active_walk_cmd = None
+            active_walk_is_manip = False
             proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
             dlog.marker(
                 "walk_preempted",
@@ -6386,7 +6534,7 @@ def _run_embodied_assistant_episode(
             "audio_wav_b64": pending_sup_audio_b64,
             "preempted_walk": preempted_walk_cmd,
             "last_cmd_error": proto._last_cmd_error,
-            "goal_text": safe_goal_text,
+            "goal_text": assistant_goal_text,
         }
         if (
             pending_sup_audio_b64
@@ -6656,7 +6804,7 @@ def _run_embodied_assistant_episode(
                     partial_prefix=assistant_partial_prefix,
                     active_action=active_walk_cmd or "",
                     supervisor_view=supervisor_view,
-                    goal_text=safe_goal_text,
+                    goal_text=supervisor_goal_text,
                 )
             else:
                 sup_sys_prompt = f"mode2_supervisor:{supervisor_view}"
@@ -6668,7 +6816,7 @@ def _run_embodied_assistant_episode(
                 partial_prefix=assistant_partial_prefix,
                 active_action=active_walk_cmd or "",
                 supervisor_view=supervisor_view,
-                goal_text=safe_goal_text,
+                goal_text=supervisor_goal_text,
             )
             sup_gen_s = max(0.0, time.perf_counter() - sup_t0)
             if cap is not None:
@@ -6788,12 +6936,14 @@ def _run_embodied_assistant_episode(
                 if hasattr(env, "cancel_walk"):
                     env.cancel_walk()
                 active_walk_cmd = None
+                active_walk_is_manip = False
                 _finish_assistant_done(tick, a_say, a_turn_captured)
                 break
             if getattr(proto, "_last_nl_stop_requested", False):
                 if hasattr(env, "cancel_walk"):
                     env.cancel_walk()
                 active_walk_cmd = None
+                active_walk_is_manip = False
                 proto._pending_cmds = []
                 proto._n["assistant_self_stop"] = (
                     proto._n.get("assistant_self_stop", 0) + 1
@@ -6809,6 +6959,7 @@ def _run_embodied_assistant_episode(
                 if hasattr(env, "cancel_walk"):
                     env.cancel_walk()
                 active_walk_cmd = None
+                active_walk_is_manip = False
                 proto._n["walk_preempted"] = proto._n.get("walk_preempted", 0) + 1
                 dlog.marker(
                     "walk_preempted",
@@ -6836,6 +6987,7 @@ def _run_embodied_assistant_episode(
                 )
                 failed_walk = active_walk_cmd
                 active_walk_cmd = None
+                active_walk_is_manip = False
                 step_succeeded_flag = False
                 if interaction is not None and hasattr(interaction, "note_step"):
                     interaction.note_step(
@@ -6857,16 +7009,17 @@ def _run_embodied_assistant_episode(
             else:
                 executed_cmd = active_walk_cmd
                 still_walking = bool(new_obs.get("walk_in_progress"))
-                is_manip_step = bool(new_obs.get("manip_in_progress"))
+                is_manip_step = bool(new_obs.get("manip_in_progress")) or active_walk_is_manip
                 is_chunk_step = still_walking
-                if is_manip_step:
-                    proto._n["manip_chunks_emitted"] = (
-                        proto._n.get("manip_chunks_emitted", 0) + 1
-                    )
-                else:
-                    proto._n["walk_chunks_emitted"] = (
-                        proto._n.get("walk_chunks_emitted", 0) + 1
-                    )
+                if is_chunk_step:
+                    if is_manip_step:
+                        proto._n["manip_chunks_emitted"] = (
+                            proto._n.get("manip_chunks_emitted", 0) + 1
+                        )
+                    else:
+                        proto._n["walk_chunks_emitted"] = (
+                            proto._n.get("walk_chunks_emitted", 0) + 1
+                        )
                 _outs_r, bad_r = _step_outcomes_and_failures(new_obs)
                 if bad_r:
                     proto._last_cmd_error = outcome_text(
@@ -6883,6 +7036,7 @@ def _run_embodied_assistant_episode(
                     still_walking = False
                     is_chunk_step = False
                     active_walk_cmd = None
+                    active_walk_is_manip = False
                     step_succeeded_flag = False
                     pending_step_marker = (executed_cmd, True, proto._last_cmd_error, False)
                     if interaction is not None and hasattr(interaction, "note_step"):
@@ -6916,6 +7070,7 @@ def _run_embodied_assistant_episode(
                     still_walking = False
                     is_chunk_step = False
                     active_walk_cmd = None
+                    active_walk_is_manip = False
                     proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
                     step_succeeded_flag = True
                     pending_step_marker = (executed_cmd, False, proto._last_cmd_error, False)
@@ -6939,6 +7094,7 @@ def _run_embodied_assistant_episode(
                 elif not still_walking:
                     proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
                     active_walk_cmd = None
+                    active_walk_is_manip = False
                     step_succeeded_flag = True
                     pending_step_marker = (executed_cmd, False, "", False)
                     if interaction is not None and hasattr(interaction, "note_step"):
@@ -7046,6 +7202,7 @@ def _run_embodied_assistant_episode(
                         active_walk_cmd = cmd
                         is_chunk_step = True
                         is_manip_step = bool(new_obs.get("manip_in_progress"))
+                        active_walk_is_manip = is_manip_step
                         if is_manip_step:
                             proto._n["manip_chunks_emitted"] = (
                                 proto._n.get("manip_chunks_emitted", 0) + 1
@@ -7114,6 +7271,7 @@ def _run_embodied_assistant_episode(
 
         if new_obs is not None:
             obs = new_obs
+            _note_seen_objects(obs)
             raw_motion_frames = int(
                 (getattr(env, "_counters", None) or {}).get("motion_frames_last", 0)
                 or 0
@@ -7212,6 +7370,17 @@ def _run_embodied_assistant_episode(
                 walk_in_progress=(active_walk_cmd is not None),
                 sim_time_s=round(sim_clock.sim_time_s, 3),
                 **_nl_trace_fields(),
+            )
+        elif cap is not None and turn_opened_for_tick:
+            cap.record(
+                parsed_mode="supervisor_only",
+                parsed_say="",
+                parsed_done=False,
+                assistant_action=executed_cmd,
+                assistant_say="",
+                is_chunk=is_chunk_step,
+                walk_in_progress=(active_walk_cmd is not None),
+                sim_time_s=round(sim_clock.sim_time_s, 3),
             )
 
     if active_walk_cmd is not None and hasattr(env, "cancel_walk"):
