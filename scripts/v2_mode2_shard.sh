@@ -53,7 +53,9 @@ export HUMAN_BASE_URL="${HUMAN_BASE_URL:-}"
 export HUMAN_API_KEY_ENV="${HUMAN_API_KEY_ENV:-}"
 export HUMAN_REACTION_MODE="${HUMAN_REACTION_MODE:-}"
 export HUMAN_REACTION_S="${HUMAN_REACTION_S:-}"
+export HUMAN_REACTION_URGENT_S="${HUMAN_REACTION_URGENT_S:-}"
 export HUMAN_REACTION_MAX_S="${HUMAN_REACTION_MAX_S:-}"
+export USE_TINKER_BRIDGE="${USE_TINKER_BRIDGE:-0}"
 export LATENCY_MODE="${LATENCY_MODE:-measured}"
 export TOKEN_RATE_TTFT_S="${TOKEN_RATE_TTFT_S:-}"
 export TOKEN_RATE_TPS="${TOKEN_RATE_TPS:-}"
@@ -105,10 +107,29 @@ LOCAL_BUDGET="${LOCAL_BASE}/job_budget_${JID}.json"
 MATRIX_JSON="${LOCAL_BASE}/arm_matrix.json"
 if [[ "${DRY_RUN}" == "1" ]]; then
   VLLM_PORT=18200
+  BRIDGE_PORT=19200
 else
   VLLM_PORT=$(( 18200 + (${SLURM_JOB_ID:-$$} % 1000) ))
+  BRIDGE_PORT=$(( 19200 + (${SLURM_JOB_ID:-$$} % 1000) ))
 fi
 VLLM_URL="http://127.0.0.1:${VLLM_PORT}/v1"
+BRIDGE_URL="http://127.0.0.1:${BRIDGE_PORT}/v1"
+if [[ "${ASSISTANT_BASE_URL}" == "tinker-bridge" ]]; then
+  USE_TINKER_BRIDGE=1
+  export ASSISTANT_BASE_URL="${BRIDGE_URL}"
+  export ASSISTANT_API_KEY_ENV="${ASSISTANT_API_KEY_ENV:-TINKER_BRIDGE_LOCAL_KEY}"
+  export TINKER_BRIDGE_LOCAL_KEY="tinker-vision-bridge"
+fi
+if [[ "${HUMAN_BASE_URL}" == "tinker-bridge" ]]; then
+  USE_TINKER_BRIDGE=1
+  export HUMAN_BASE_URL="${BRIDGE_URL}"
+  export HUMAN_API_KEY_ENV="${HUMAN_API_KEY_ENV:-TINKER_BRIDGE_LOCAL_KEY}"
+  export TINKER_BRIDGE_LOCAL_KEY="tinker-vision-bridge"
+fi
+if [[ "${DRY_RUN}" != "1" && "${USE_TINKER_BRIDGE}" == "1" && -z "${TINKER_API_KEY:-}" ]]; then
+  echo "ERROR: TINKER_API_KEY is unset for tinker-bridge" >&2
+  exit 1
+fi
 
 mkdir -p "${LOCAL_OUT}"
 
@@ -126,7 +147,7 @@ trap 'on_exit' EXIT
   "${SUPERVISOR_VIEW}" "${ASSISTANT_OBJECT_INTERFACE}" "${ASSISTANT_POLL_INTERVAL_S}" "${PERSONA}" "${HUMAN_POLICY_MODE}" \
   "${VIDEO_MODE}" "${DUPLEX_MODE}" "${IO_CAPTURE}" "${N_ROLLOUTS}" "${SEED}" "${LOCAL_VLLM_MODEL_PATH}" "${VLLM_URL}" \
   "${ASSISTANT_BASE_URL}" "${ASSISTANT_API_KEY_ENV}" "${HUMAN_BASE_URL}" "${HUMAN_API_KEY_ENV}" \
-  "${HUMAN_REACTION_MODE}" "${HUMAN_REACTION_S}" "${HUMAN_REACTION_MAX_S}" \
+  "${HUMAN_REACTION_MODE}" "${HUMAN_REACTION_S}" "${HUMAN_REACTION_URGENT_S}" "${HUMAN_REACTION_MAX_S}" \
   "${LATENCY_MODE}" "${TOKEN_RATE_TTFT_S}" "${TOKEN_RATE_TPS}" -- "${PASS_ARGS[@]}" <<'PY'
 import json, math, sys
 argv = sys.argv[1:]
@@ -138,7 +159,7 @@ fixed, extra = argv[:sep], argv[sep + 1:]
     sup_view, a_obj_iface, a_poll_s, persona, h_pol, video_mode, duplex_mode, io_capture, n_rollouts_s, seed,
     local_vllm_model, vllm_url,
     a_base_url, a_key_env, h_base_url, h_key_env,
-    h_react_mode, h_react_s, h_react_max_s,
+    h_react_mode, h_react_s, h_react_urg_s, h_react_max_s,
     lat_mode, tr_ttft_s, tr_tps,
 ) = fixed
 
@@ -219,6 +240,7 @@ if h_react_mode:
     h_react_args.extend(["--human-reaction-mode", h_react_mode])
 for env_name, flag, raw_v in (
     ("HUMAN_REACTION_S", "--human-reaction-s", h_react_s),
+    ("HUMAN_REACTION_URGENT_S", "--human-reaction-urgent-s", h_react_urg_s),
     ("HUMAN_REACTION_MAX_S", "--human-reaction-max-s", h_react_max_s),
 ):
     if raw_v != "":
@@ -360,7 +382,9 @@ export INTERACTIVEWORLD_AUDIO_DEVICE="${INTERACTIVEWORLD_AUDIO_DEVICE:-auto}"
 SYNCED=0
 CHILD_PID=""
 VLLM_PID=""
+BRIDGE_PID=""
 VLLM_LOG="${LOCAL_OUT}/vllm_server_${JID}.log"
+BRIDGE_LOG="${LOCAL_OUT}/tinker_bridge_${JID}.log"
 
 stop_vllm() {
   if [[ -n "${VLLM_PID}" ]] && kill -0 "${VLLM_PID}" 2>/dev/null; then
@@ -369,6 +393,12 @@ stop_vllm() {
     wait "${VLLM_PID}" 2>/dev/null || true
   fi
   VLLM_PID=""
+  if [[ -n "${BRIDGE_PID}" ]] && kill -0 "${BRIDGE_PID}" 2>/dev/null; then
+    echo "Stopping Tinker Vision Bridge (pid=${BRIDGE_PID})..."
+    kill "${BRIDGE_PID}" 2>/dev/null || true
+    wait "${BRIDGE_PID}" 2>/dev/null || true
+  fi
+  BRIDGE_PID=""
 }
 
 mux_av() {
@@ -473,6 +503,35 @@ if [[ -n "${LOCAL_VLLM_MODEL_PATH}" ]]; then
   if [[ "${READY}" != "1" ]]; then
     echo "ERROR: vLLM server timed out after ${VLLM_STARTUP_TIMEOUT_S}s. Tail of ${VLLM_LOG}:" >&2
     tail -n 60 "${VLLM_LOG}" >&2 || true
+    stop_vllm || true
+    sync_back || true
+    exit 1
+  fi
+fi
+
+if [[ "${USE_TINKER_BRIDGE}" == "1" ]]; then
+  echo "=== Starting localhost Tinker Vision Bridge on port=${BRIDGE_PORT} ==="
+  "${VLLM_PYTHON}" -u "${REPO_ROOT}/scripts/tinker_oai_vision_bridge.py" \
+    --host 127.0.0.1 --port "${BRIDGE_PORT}" --role tinker_bridge \
+    > "${BRIDGE_LOG}" 2>&1 &
+  BRIDGE_PID=$!
+  BRIDGE_READY=0
+  for i in $(seq 1 60); do
+    if ! kill -0 "${BRIDGE_PID}" 2>/dev/null; then
+      echo "ERROR: Tinker Vision Bridge exited prematurely. Tail of ${BRIDGE_LOG}:" >&2
+      tail -n 40 "${BRIDGE_LOG}" >&2 || true
+      sync_back || true
+      exit 1
+    fi
+    if curl -sSf "http://127.0.0.1:${BRIDGE_PORT}/v1/models" >/dev/null 2>&1; then
+      BRIDGE_READY=1
+      echo "Tinker Vision Bridge ready after ${i}s"
+      break
+    fi
+    sleep 1
+  done
+  if [[ "${BRIDGE_READY}" != "1" ]]; then
+    echo "ERROR: Tinker Vision Bridge timed out after 60s." >&2
     stop_vllm || true
     sync_back || true
     exit 1

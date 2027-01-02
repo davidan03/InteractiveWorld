@@ -10,7 +10,7 @@
 # Supported ASSISTANT_SLOT values:
 #   - qwen35_4b_local    (local vLLM Qwen3.5-4B on GPU 0, $0.00 API cost)
 #   - qwen35_9b_local    (local vLLM Qwen3.5-9B on GPU 0, $0.00 API cost)
-#   - qwen4_35b_tinker   (upper-ref Qwen/Qwen4-35B-A3B:peft:262144:serving via Tinker)
+#   - qwen4_35b_tinker   (upper-ref Qwen/Qwen4-35B-A3B via localhost Tinker Vision Bridge)
 
 set -euo pipefail
 export TMPDIR="/tmp"
@@ -49,6 +49,7 @@ done
 case "${ASSISTANT_SLOT}" in
   qwen35_4b_local)
     USE_LOCAL_VLLM=1
+    USE_TINKER_BRIDGE=0
     VLLM_MODEL_DIR="${LOCAL_VLLM_4B_MODEL_PATH}"
     VLLM_SERVED_NAME="qwen35-4b"
     A_PROV="openai-compatible"
@@ -62,6 +63,7 @@ case "${ASSISTANT_SLOT}" in
     ;;
   qwen35_9b_local)
     USE_LOCAL_VLLM=1
+    USE_TINKER_BRIDGE=0
     VLLM_MODEL_DIR="${LOCAL_VLLM_MODEL_PATH}"
     VLLM_SERVED_NAME="qwen35-9b"
     A_PROV="openai-compatible"
@@ -75,15 +77,17 @@ case "${ASSISTANT_SLOT}" in
     ;;
   qwen4_35b_tinker)
     USE_LOCAL_VLLM=0
+    USE_TINKER_BRIDGE=1
     VLLM_MODEL_DIR=""
     VLLM_SERVED_NAME=""
     A_PROV="openai-compatible"
-    A_MODEL="Qwen/Qwen4-35B-A3B:peft:262144:serving"
-    A_URL="${TINKER_BASE_URL}"
-    A_KEY_ENV="TINKER_API_KEY"
+    A_MODEL="Qwen/Qwen4-35B-A3B"
+    A_URL="http://127.0.0.1:18905/v1"
+    A_KEY_ENV="TINKER_BRIDGE_LOCAL_KEY"
     A_LAT_MODE="${LATENCY_MODE:-token_rate}"
     A_TOKENS="1024"
     A_FCAP="12"
+    export TINKER_BRIDGE_LOCAL_KEY="tinker-vision-bridge"
     ;;
   *)
     echo "ERROR: unknown ASSISTANT_SLOT=${ASSISTANT_SLOT} (expected qwen35_4b_local | qwen35_9b_local | qwen4_35b_tinker)" >&2
@@ -180,10 +184,15 @@ echo "Then open http://127.0.0.1:${INTERACTIVE_HUMAN_PORT}/ in Chrome/Edge."
 echo "Shortcuts: Enter=interrupt/silent | Alt+E=error | Alt+S=silent | Alt+D=done"
 
 VLLM_PID=""
+BRIDGE_PID=""
 cleanup() {
   if [[ -n "${VLLM_PID}" ]] && kill -0 "${VLLM_PID}" 2>/dev/null; then
     kill "${VLLM_PID}" 2>/dev/null || true
     wait "${VLLM_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${BRIDGE_PID}" ]] && kill -0 "${BRIDGE_PID}" 2>/dev/null; then
+    kill "${BRIDGE_PID}" 2>/dev/null || true
+    wait "${BRIDGE_PID}" 2>/dev/null || true
   fi
   rm -f "${MATRIX_JSON}" || true
 }
@@ -235,6 +244,35 @@ if [[ "${USE_LOCAL_VLLM}" == "1" ]]; then
   if [[ "${READY}" != "1" ]]; then
     echo "ERROR: vLLM server timed out after 600s. Tail of ${VLLM_LOG}:" >&2
     tail -n 60 "${VLLM_LOG}" >&2 || true
+    exit 1
+  fi
+fi
+
+if [[ "${USE_TINKER_BRIDGE}" == "1" ]]; then
+  if [[ -z "${TINKER_API_KEY:-}" ]]; then
+    echo "ERROR: TINKER_API_KEY must be set for ${ASSISTANT_SLOT}" >&2
+    exit 2
+  fi
+  BRIDGE_LOG="${SLOT_OUT}/tinker_bridge_${STAMP}.log"
+  "${VLLM_PYTHON}" -u "${REPO_ROOT}/scripts/tinker_oai_vision_bridge.py" \
+    --host 127.0.0.1 --port 18905 --role assistant > "${BRIDGE_LOG}" 2>&1 &
+  BRIDGE_PID=$!
+  READY=0
+  for i in $(seq 1 60); do
+    if ! kill -0 "${BRIDGE_PID}" 2>/dev/null; then
+      echo "ERROR: Tinker vision bridge exited prematurely. Tail of ${BRIDGE_LOG}:" >&2
+      tail -n 40 "${BRIDGE_LOG}" >&2 || true
+      exit 1
+    fi
+    if curl -sSf "http://127.0.0.1:18905/v1/models" >/dev/null 2>&1; then
+      READY=1
+      echo "Tinker vision bridge ready after ${i}s"
+      break
+    fi
+    sleep 1
+  done
+  if [[ "${READY}" != "1" ]]; then
+    echo "ERROR: Tinker vision bridge timed out." >&2
     exit 1
   fi
 fi
