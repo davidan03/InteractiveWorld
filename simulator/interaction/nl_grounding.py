@@ -869,6 +869,8 @@ def _unquote_arg(raw_arg: str) -> tuple[str, str]:
             return "", "Mismatched quotes in skill argument."
         inner = s[1:-1].strip()
         if s[0] in inner:
+            if "," in inner:
+                return "", 'Pass a single destination argument, e.g. place("on the counter") or place("in the fridge").'
             return "", "Unexpected quote inside skill argument."
         return inner, ""
     if s[-1] in ("'", '"'):
@@ -1081,6 +1083,38 @@ def parse_and_resolve_nl_skills(
                     error_message=gr.error_message,
                 )
             dest_phrase, prep_verb = _parse_place_destination(act.arg)
+            if prep_verb == "" and held_sim[0] not in (containers | surfaces):
+                held_gr = resolve_nl_target(
+                    dest_phrase,
+                    {**obs, "_visible_object_keys_full": held_sim, "_visible_object_spatial": None},
+                    object_desc,
+                )
+                if held_gr.ok and held_gr.score >= 0.85:
+                    dest_probe = resolve_nl_target(
+                        dest_phrase,
+                        obs,
+                        object_desc,
+                        exclude_keys=held_sim,
+                        container_keys=container_keys,
+                    )
+                    if not dest_probe.ok or dest_probe.entity_key not in (containers | surfaces):
+                        held_desc = describe_entity_nl(held_sim[0], object_desc)
+                        gr = GroundingResult(
+                            ok=False,
+                            query=act.arg,
+                            error_kind="invalid_state",
+                            error_message=(
+                                f"You are already holding {held_desc}; pass the destination to "
+                                'place(...), e.g. place("on the counter") or place("in the fridge").'
+                            ),
+                        )
+                        groundings.append(gr)
+                        return NLResolutionResult(
+                            sim_commands=(),
+                            nl_actions=tuple(parsed),
+                            grounding_results=tuple(groundings),
+                            error_message=gr.error_message,
+                        )
             gr = resolve_nl_target(
                 dest_phrase,
                 obs,

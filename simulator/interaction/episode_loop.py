@@ -5873,7 +5873,12 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
             else {}
         ),
         **(
-            {"interactive_human": proto._interactive_human_gateway.summary()}
+            {
+                "interactive_human": proto._interactive_human_gateway.summary(),
+                "interactive_human_turns": [
+                    dict(t) for t in getattr(proto._interactive_human_gateway, "turns", ())
+                ],
+            }
             if getattr(proto, "_interactive_human_gateway", None) is not None
             and hasattr(proto._interactive_human_gateway, "summary")
             else {}
@@ -6456,6 +6461,25 @@ def _run_embodied_assistant_episode_impl(
     assistant_spoke_this_turn = False
     assistant_partial_prefix = ""
     sup_in_flight: dict[str, Any] | None = None
+    _is_turn_based_mode2 = (
+        not sim_clock.config.simultaneous_talk_over
+        and not sim_clock.config.barge_in
+        and sim_clock.config.action_chunk_s <= 0.0
+        and sim_clock.config.manip_chunk_s <= 0.0
+    )
+
+    def _push_ih_live_context(text: str, utt: Any = None) -> None:
+        ih_gw = getattr(proto, "_interactive_human_gateway", None)
+        if ih_gw is None or not hasattr(ih_gw, "update_live_context"):
+            return
+        from simulator.interaction.interactive_human import wav_bytes_from_utterance
+
+        ih_gw.update_live_context(
+            sim_time_s=round(sim_clock.sim_time_s, 3),
+            task_id=task_id,
+            assistant_wav_bytes=wav_bytes_from_utterance(utt),
+            assistant_text=text,
+        )
 
     def _emit_assistant_delivery(deliv_item: Any, deliv_rec: dict[str, Any] | None, cur_tick: int) -> None:
         nonlocal last_assistant_say, assistant_spoke_this_turn, assistant_partial_prefix
@@ -6471,6 +6495,11 @@ def _run_embodied_assistant_episode_impl(
             last_assistant_say = d_text
             assistant_spoke_this_turn = True
             dlog.utterance("assistant", d_text, channel="embodied")
+            _push_ih_live_context(
+                d_text,
+                getattr(deliv_item, "audio_utterance", None)
+                or getattr(proto, "_last_assistant_audio", None),
+            )
         assistant_partial_prefix = ""
 
     def _deliver_supervisor_interrupt(
@@ -6488,6 +6517,17 @@ def _run_embodied_assistant_episode_impl(
         )
         if not delivered_text.strip():
             # Empty ASR on a short clip should not silently cancel an active walk
+            if audio_channel.enabled and sup_utt is not None:
+                audio_channel.note_barge_in_truncation(
+                    tick=(
+                        int(dispatched_at_tick)
+                        if dispatched_at_tick is not None
+                        else cur_tick
+                    ),
+                    speaker="human",
+                    played_fraction=0.0,
+                    cancelled=True,
+                )
             dlog.silence("human", channel="supervisor")
             return False
         sup_mode_d = str(sup_out.get("mode") or "interrupt")
@@ -6839,7 +6879,13 @@ def _run_embodied_assistant_episode_impl(
                         n_frames_at_dispatch=len(a_frames),
                         audio_utterance=a_utt,
                     )
-                    if sim_clock.is_delivery_ready():
+                    if _is_turn_based_mode2 and sim_clock.has_in_flight:
+                        # Strict turn-based: finish speaking before next action/supervisor turn.
+                        sim_clock.advance_for_idle_wait()
+                        popped_tb_a = sim_clock.pop_ready_response(cur_tick)
+                        if popped_tb_a is not None:
+                            _emit_assistant_delivery(popped_tb_a[0], popped_tb_a[1], cur_tick)
+                    elif sim_clock.is_delivery_ready():
                         popped_imm = sim_clock.pop_ready_response(cur_tick)
                         if popped_imm is not None:
                             _emit_assistant_delivery(popped_imm[0], popped_imm[1], cur_tick)
@@ -6848,6 +6894,7 @@ def _run_embodied_assistant_episode_impl(
                     assistant_spoke_this_turn = True
                     assistant_partial_prefix = ""
                     dlog.utterance("assistant", delivered_a_say, channel="embodied")
+                    _push_ih_live_context(delivered_a_say, a_utt)
             else:
                 dlog.silence("assistant", reason="empty_after_asr")
         return cmds_out, say_out, bool(done_out), decision_raw_s, mode_out, captured_here
@@ -6911,7 +6958,10 @@ def _run_embodied_assistant_episode_impl(
                 popped_a = sim_clock.pop_ready_response(tick)
                 if popped_a is not None:
                     _emit_assistant_delivery(popped_a[0], popped_a[1], tick)
-            elif hasattr(sim_clock, "partial_playback_state"):
+            elif (
+                sim_clock.config.streaming_speech
+                and hasattr(sim_clock, "partial_playback_state")
+            ):
                 p_state = sim_clock.partial_playback_state()
                 if p_state and p_state.get("prefix"):
                     assistant_partial_prefix = str(p_state["prefix"])
@@ -6984,6 +7034,10 @@ def _run_embodied_assistant_episode_impl(
                 goal_text=supervisor_goal_text,
             )
             sup_gen_s = max(0.0, time.perf_counter() - sup_t0)
+            if hasattr(proto, "_tadd"):
+                _hw = proto._tadd("t_human_s", sup_t0)
+                if hasattr(proto, "_tk") and isinstance(proto._tk.get("t_human_s"), list):
+                    proto._tk["t_human_s"].append(round(_hw, 3))
             if cap is not None:
                 if not turn_opened_for_tick:
                     cap.begin_turn(tick)
@@ -7056,12 +7110,6 @@ def _run_embodied_assistant_episode_impl(
                 )
                 if sim_clock.enabled:
                     sup_delay_s = sim_clock.compute_inference_delay_s(sup_gen_s)
-                    _is_turn_based_mode2 = (
-                        not sim_clock.config.simultaneous_talk_over
-                        and not sim_clock.config.barge_in
-                        and sim_clock.config.action_chunk_s <= 0.0
-                        and sim_clock.config.manip_chunk_s <= 0.0
-                    )
                     if _is_turn_based_mode2:
                         if sim_clock.has_in_flight:
                             sim_clock.advance_for_idle_wait()

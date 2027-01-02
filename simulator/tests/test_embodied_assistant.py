@@ -4177,6 +4177,100 @@ class EmbodiedAssistantTest(unittest.TestCase):
                 except ValueError:
                     pass
 
+    def test_turn_based_mode2_no_partial_prefix_no_superseded_and_live_ih_context(self) -> None:
+        from unittest import mock
+        from simulator.interaction.interactive_human import InteractiveHumanGateway
+
+        gw = InteractiveHumanGateway(mode="web", port=0)
+        gw.update_live_context = mock.MagicMock()
+        sup_partials: list[str] = []
+        sup_calls = [0]
+
+        fpv = _png_b64((150, 50, 50))
+        tpv = _png_b64((50, 50, 150))
+
+        class _TurnBasedEnv:
+            action_chunk_s = 0.0
+            manip_chunk_s = 0.0
+            render_fps = 12
+            last_action_wall_s = 0.5
+            last_action_motion_frames = 6
+
+            def _obs(self) -> dict:
+                return {
+                    "frames": [fpv],
+                    "frame": fpv,
+                    "tpv_frames": [tpv],
+                    "tpv_frame": tpv,
+                    "frame_segs": ["idle"],
+                    "objects": ["kitchen_counter"],
+                    "visible_object_keys": ["kitchen_counter"],
+                    "_visible_object_keys_full": ["kitchen_counter"],
+                    "_visible_object_spatial": {},
+                    "object_desc": {"kitchen_counter": "kitchen counter"},
+                    "held": [],
+                    "task": "Inspect the kitchen.",
+                    "goal": [],
+                    "score": {"success": False},
+                    "walk_in_progress": False,
+                }
+
+            def step(self, cmd: str) -> dict:
+                return {
+                    **self._obs(),
+                    "action_ok": True,
+                    "action_result": "succeeded",
+                    "command": cmd,
+                }
+
+            def get_action_trace(self) -> list[dict]:
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp, _MockSupervisorServer(
+            ["$silent$", "$silent$", "$done$"]
+        ) as sup:
+            proto = _make_proto(sup.url, max_ticks=6)
+            proto._interactive_human_gateway = gw
+            orig_sup_turn = proto._supervisor_turn
+
+            def _spy_sup(obs, say, frames=None, **kw):
+                sup_partials.append(str(kw.get("partial_prefix") or ""))
+                sup_calls[0] += 1
+                return orig_sup_turn(obs, say, frames, **kw)
+
+            proto._supervisor_turn = _spy_sup
+            backend = _FakeAssistantBackend(
+                [
+                    "<reasoning>Move.</reasoning><action>[Forward]</action><speak>Walking toward the kitchen counter right now.</speak>",
+                    "<reasoning>Again.</reasoning><action>[Forward]</action><speak>Still checking the counter area.</speak>",
+                    "<reasoning>Done.</reasoning><action>done()</action><speak></speak>",
+                ]
+            )
+            args = _make_args(
+                latency_mode="fixed",
+                fixed_latency_s=0.0,
+                action_chunk_s=0.0,
+                tts_mode="estimated",
+            )
+            args.manip_chunk_s = 0.0
+            args.barge_in = False
+            args.streaming_speech = False
+            args.simultaneous_talk_over = False
+            args.assistant_object_interface = "full_ids"
+            args.assistant_poll_interval_s = 0.0
+            args.human_persona = ""
+            dlog = DialogueLog(Path(tmp) / "tb_parity.jsonl")
+            with _frame_image_patch():
+                bel._run_embodied_assistant_episode(
+                    _TurnBasedEnv(), proto, backend, dlog, args, _TurnBasedEnv()._obs(), goal_text="Inspect the kitchen."
+                )
+            dlog.close(stop_reason=proto._stop_reason)
+            self.assertGreaterEqual(sup_calls[0], 1)
+            self.assertTrue(all(p == "" for p in sup_partials), f"Leaked partials: {sup_partials}")
+            self.assertEqual(proto._sim_clock.superseded, [])
+            self.assertGreater(len(proto._tk["t_human_s"]), 0)
+            self.assertTrue(gw.update_live_context.called)
+
 
 if __name__ == "__main__":
     unittest.main()

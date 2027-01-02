@@ -3318,6 +3318,8 @@ def main(argv: list[str] | None = None) -> int:
         args.human_url = args.human_base_url
         results = args.results or os.path.join(out_dir, "results.jsonl")
         for index, frozen in enumerate(frozen_tasks):
+            if human_gateway is not None and hasattr(human_gateway, "reset_episode"):
+                human_gateway.reset_episode()
             if index and args.assistant != "model":
                 assistant.close()
                 assistant = _make_assistant(args, frozen)

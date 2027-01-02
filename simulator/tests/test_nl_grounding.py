@@ -1211,6 +1211,66 @@ class NLResolutionTest(unittest.TestCase):
         self.assertNotIn("budget", out2.lower())
         self.assertNotIn("m short", out2.lower())
 
+    def test_place_naming_held_item_returns_invalid_state_not_duplicate(self) -> None:
+        desc = {
+            "glass_spiked": "water glass",
+            "glass_plain": "water glass",
+            "table_lamp": "table lamp",
+            "dining_table": "dining table",
+            "box_small": "small box",
+            "box_big": "large box",
+            "kitchen_counter": "kitchen counter",
+        }
+        # Solo held item -> invalid_state (not not_visible)
+        res_solo = parse_and_resolve_nl_skills(
+            'place("water glass")',
+            {"_visible_object_keys_full": ["kitchen_counter"], "held": ["glass_spiked"]},
+            desc,
+            surface_keys=["kitchen_counter"],
+        )
+        self.assertEqual(res_solo.sim_commands, ())
+        self.assertEqual(res_solo.grounding_results[0].error_kind, "invalid_state")
+        self.assertEqual(find_sim_id_leaks(res_solo.error_message), [])
+
+        # Duplicate water glass visible (WATCH-14014 pattern) -> MUST NOT PutInside glass_plain!
+        res_dup = parse_and_resolve_nl_skills(
+            'place("water glass")',
+            {"_visible_object_keys_full": ["glass_plain", "kitchen_counter"], "held": ["glass_spiked"]},
+            desc,
+            surface_keys=["kitchen_counter"],
+        )
+        self.assertEqual(res_dup.sim_commands, ())
+        self.assertEqual(res_dup.grounding_results[0].error_kind, "invalid_state")
+        self.assertNotIn("glass_plain", res_dup.error_message)
+
+        # Held table_lamp + place("table") -> still grounds to dining_table surface!
+        res_tbl = parse_and_resolve_nl_skills(
+            'place("table")',
+            {"_visible_object_keys_full": ["dining_table"], "held": ["table_lamp"]},
+            desc,
+            surface_keys=["dining_table"],
+        )
+        self.assertEqual(res_tbl.sim_commands, ("[Put] <table_lamp> (1) <dining_table> (1)",))
+
+        # Held box_small + place("box") -> still grounds to box_big container!
+        res_box = parse_and_resolve_nl_skills(
+            'place("box")',
+            {"_visible_object_keys_full": ["box_big"], "held": ["box_small"]},
+            desc,
+            container_keys=["box_big"],
+        )
+        self.assertEqual(res_box.sim_commands, ("[PutInside] <box_small> (1) <box_big> (1)",))
+
+        # 2-arg place("water glass", "counter") -> clean single-arg hint
+        res_2arg = parse_and_resolve_nl_skills(
+            'place("water glass", "counter")',
+            {"_visible_object_keys_full": ["kitchen_counter"], "held": ["glass_spiked"]},
+            desc,
+            surface_keys=["kitchen_counter"],
+        )
+        self.assertEqual(res_2arg.sim_commands, ())
+        self.assertIn("single destination", res_2arg.error_message.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

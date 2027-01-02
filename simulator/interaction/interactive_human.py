@@ -182,7 +182,7 @@ _UI_HTML = """<!doctype html>
       <div id="asstSay" class="asst-box">(none)</div>
       <audio id="asstAudio" controls style="width:100%;margin-top:6px;display:none;"></audio>
     </div>
-    <details>
+    <details id="taskDetails">
       <summary style="font-size:12px;color:var(--muted);cursor:pointer;">Task Instructions</summary>
       <pre id="sysText" class="obs" style="margin-top:6px;"></pre>
     </details>
@@ -290,21 +290,30 @@ document.getElementById("clearBtn").onclick = () => {
   document.getElementById("actionInput").value = "";
   document.getElementById("speakInput").value = "";
 };
+let supSubmitting = false;
 async function submitSupervisor(mode) {
-  if (currentTurnId === null) return;
+  if (currentTurnId === null || supSubmitting) return;
   const speak = document.getElementById("supSpeakInput").value;
-  const resp = await fetch("/api/submit", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ turn_id: currentTurnId, supervisor_mode: mode, speak }),
-  });
-  const data = await resp.json();
-  if (data.ok) {
-    document.getElementById("feedback").textContent = `Submitted ${mode} turn #${currentTurnId} (reaction ${data.reaction_s.toFixed(2)}s)`;
-    document.getElementById("supSpeakInput").value = "";
-    currentTurnId = null;
-  } else {
-    document.getElementById("feedback").textContent = `Error: ${data.error || "submit failed"}`;
+  if ((mode === "interrupt" || mode === "error") && !speak.trim()) {
+    mode = "silent";
+  }
+  supSubmitting = true;
+  try {
+    const resp = await fetch("/api/submit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ turn_id: currentTurnId, supervisor_mode: mode, speak }),
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      document.getElementById("feedback").textContent = `Submitted ${mode} turn #${currentTurnId} (reaction ${data.reaction_s.toFixed(2)}s)`;
+      document.getElementById("supSpeakInput").value = "";
+      currentTurnId = null;
+    } else {
+      document.getElementById("feedback").textContent = `Error: ${data.error || "submit failed"}`;
+    }
+  } finally {
+    supSubmitting = false;
   }
 }
 document.getElementById("supSilentBtn").onclick = () => submitSupervisor("silent");
@@ -313,7 +322,13 @@ document.getElementById("supErrorBtn").onclick = () => submitSupervisor("error")
 document.getElementById("supDoneBtn").onclick = () => submitSupervisor("done");
 document.addEventListener("keydown", (e) => {
   const isMode2 = document.getElementById("mode2Panel").style.display !== "none";
-  if (e.key === "Enter" && e.ctrlKey) {
+  if (isMode2 && e.altKey && (e.key === "e" || e.key === "E")) {
+    e.preventDefault(); submitSupervisor("error");
+  } else if (isMode2 && e.altKey && (e.key === "d" || e.key === "D")) {
+    e.preventDefault(); submitSupervisor("done");
+  } else if (isMode2 && e.altKey && (e.key === "s" || e.key === "S")) {
+    e.preventDefault(); submitSupervisor("silent");
+  } else if (e.key === "Enter" && e.ctrlKey) {
     e.preventDefault();
     if (isMode2) {
       submitSupervisor(document.getElementById("supSpeakInput").value.trim() ? "interrupt" : "silent");
@@ -323,7 +338,8 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "Enter" && (e.target.id === "actionInput" || e.target.id === "speakInput")) {
     e.preventDefault(); submitTurn(false);
   } else if (e.key === "Enter" && e.target.id === "supSpeakInput") {
-    e.preventDefault(); submitSupervisor("interrupt");
+    e.preventDefault();
+    submitSupervisor(document.getElementById("supSpeakInput").value.trim() ? "interrupt" : "silent");
   }
 });
 
@@ -335,8 +351,12 @@ if (SpeechRec) {
     const target = document.getElementById("mode2Panel").style.display !== "none" ? "supSpeakInput" : "speakInput";
     document.getElementById(target).value = ev.results[0][0].transcript;
   };
-  document.getElementById("micBtn").onclick = () => rec.start();
-  document.getElementById("supMicBtn").onclick = () => rec.start();
+  rec.onerror = (ev) => {
+    document.getElementById("feedback").textContent = `Mic error: ${ev.error || "unavailable"}`;
+  };
+  const safeStartMic = () => { try { rec.start(); } catch (err) {} };
+  document.getElementById("micBtn").onclick = safeStartMic;
+  document.getElementById("supMicBtn").onclick = safeStartMic;
 } else {
   document.getElementById("micBtn").style.display = "none";
   document.getElementById("supMicBtn").style.display = "none";
@@ -366,6 +386,7 @@ async function pollState() {
         document.getElementById("viewTitle").textContent = "InteractiveWorld " + (t.view_label || "FPV");
         document.getElementById("mode1Panel").style.display = isMode2 ? "none" : "block";
         document.getElementById("mode2Panel").style.display = isMode2 ? "flex" : "none";
+        document.getElementById("taskDetails").open = isMode2;
         document.getElementById("asstSay").textContent = t.assistant_say || st.live_assistant_text || "(silent)";
         document.getElementById("sysText").textContent = t.system || "";
         document.getElementById("obsText").textContent = t.user_text || "";
@@ -469,6 +490,17 @@ class InteractiveHumanGateway:
             raise RuntimeError("InteractiveHumanGateway is not running")
         host, port = self._server.server_address[:2]
         return f"http://{host}:{port}/"
+
+    def reset_episode(self) -> None:
+        with self._lock:
+            self.turns.clear()
+            self._pending = None
+            self._pending_event = None
+            self._pending_response = None
+            self._sim_time_s = 0.0
+            self._task_id = ""
+            self._live_assistant_text = ""
+            self._audio_clips.clear()
 
     def update_live_context(
         self,

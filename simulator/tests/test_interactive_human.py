@@ -375,6 +375,29 @@ class InteractiveHumanGatewayTest(unittest.TestCase):
                 self.assertEqual(out_holder[0]["mode"], expected_parsed_mode)
                 self.assertEqual(out_holder[0]["done"], sup_mode == "done")
 
+    def test_reset_episode_and_mode2_ui_controls(self) -> None:
+        from simulator.interaction.interactive_human import InteractiveHumanGateway, _UI_HTML
+
+        gw = InteractiveHumanGateway(mode="web", port=0)
+        gw.turns.append({"turn_id": 1, "supervisor_mode": "silent"})
+        gw.update_live_context(
+            sim_time_s=4.5,
+            task_id="NARRATE-12801",
+            assistant_text="Hello",
+            assistant_wav_bytes=b"RIFFfake",
+        )
+        gw.reset_episode()
+        self.assertEqual(gw.turns, [])
+        self.assertEqual(gw._task_id, "")
+        self.assertEqual(gw._sim_time_s, 0.0)
+        self.assertEqual(gw._live_assistant_text, "")
+        self.assertEqual(gw._audio_clips, {})
+        self.assertIn('id="taskDetails"', _UI_HTML)
+        self.assertIn('taskDetails").open = isMode2', _UI_HTML)
+        self.assertIn("supSubmitting", _UI_HTML)
+        self.assertIn("rec.onerror", _UI_HTML)
+        self.assertIn('submitSupervisor("error")', _UI_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()
