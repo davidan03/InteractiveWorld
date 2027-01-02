@@ -7,6 +7,7 @@ import random
 import unittest
 
 from scripts import mode2_frontier_sampler as mfs
+from scripts import mode2_passk_probe as mpp
 from scripts import mode2_reward as mr
 
 
@@ -335,6 +336,67 @@ class AdaptiveFrontierSamplerTest(unittest.TestCase):
         batch = s.sample_batch(20, rng=random.Random(7))
         n_front = sum(1 for tid in batch if tid.startswith("f"))
         self.assertGreaterEqual(n_front / len(batch), 0.80)
+
+
+class Mode2PassKProbeTest(unittest.TestCase):
+    def test_manifest_splits_and_shard_planning(self) -> None:
+        train = mpp.load_split_task_ids(split="train")
+        ood = mpp.load_split_task_ids(split="ood")
+        self.assertEqual(len(train), 59)
+        self.assertEqual(len(ood), 61)
+        self.assertEqual(set(train) & set(ood), set())
+        shards = mpp.plan_shards(train, 8)
+        self.assertEqual(len(shards), 8)
+        flat = [t for sh in shards for t in sh]
+        self.assertEqual(sorted(flat), sorted(train))
+        self.assertLessEqual(max(len(s) for s in shards) - min(len(s) for s in shards), 1)
+
+    def test_pass_at_k_and_aggregate_probe_seeding_and_ood_guard(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        self.assertAlmostEqual(mpp.estimate_pass_at_k(8, 1, 1) or 0.0, 0.125, places=6)
+        self.assertAlmostEqual(mpp.estimate_pass_at_k(8, 1, 4) or 0.0, 0.5, places=6)
+        self.assertAlmostEqual(mpp.estimate_pass_at_k(8, 1, 8) or 0.0, 1.0, places=6)
+        self.assertIsNone(mpp.estimate_pass_at_k(4, 2, 8))
+
+        train = mpp.load_split_task_ids(split="train")
+        ood = mpp.load_split_task_ids(split="ood")
+        t_mix, t_zero = train[0], train[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            w = Path(tmp) / "arm" / "workers" / "gpu0"
+            w.mkdir(parents=True)
+            for i in range(4):
+                ev = _make_ev(
+                    task_id=t_mix,
+                    dmcr=1.0 if i == 0 else 0.0,
+                    strict_pass=(i == 0),
+                    phys_ok=(i == 0),
+                )
+                (w / f"mix_{i}_eval.json").write_text(json.dumps(ev), encoding="utf-8")
+                ev0 = _make_ev(task_id=t_zero, dmcr=0.0, strict_pass=False, phys_ok=False)
+                (w / f"zero_{i}_eval.json").write_text(json.dumps(ev0), encoding="utf-8")
+            rep = mpp.aggregate_probe([tmp], k_values=(1, 4), group_size=4)
+            self.assertEqual(rep["summary"]["n_covered_tasks"], 2)
+            self.assertEqual(rep["summary"]["n_episodes"], 8)
+            self.assertAlmostEqual(rep["per_task"][t_mix]["pass_at_k"]["pass@1"], 0.25, places=4)
+            self.assertAlmostEqual(rep["per_task"][t_mix]["pass_at_k"]["pass@4"], 1.0, places=4)
+            self.assertIn(t_mix, rep["summary"]["mixed_signal_tasks"])
+            self.assertIn(t_zero, rep["summary"]["zero_pass_tasks"])
+            restored = mfs.AdaptiveFrontierSampler.from_dict(rep["sampler_state"])
+            self.assertEqual(restored.units[t_mix].regime, "frontier")
+            self.assertEqual(restored.units[t_mix].n_groups, 1)
+
+            # OOD leak must fail closed unless allow_ood=True
+            (w / "ood_0_eval.json").write_text(
+                json.dumps(_make_ev(task_id=ood[0], dmcr=1.0, strict_pass=True, phys_ok=True)),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                mpp.aggregate_probe([tmp])
+            rep_ood = mpp.aggregate_probe([tmp], allow_ood=True)
+            self.assertEqual(rep_ood["summary"]["n_covered_tasks"], 3)
 
 
 if __name__ == "__main__":
