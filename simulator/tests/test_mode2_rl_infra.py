@@ -9,6 +9,7 @@ import unittest
 from scripts import mode2_frontier_sampler as mfs
 from scripts import mode2_passk_probe as mpp
 from scripts import mode2_reward as mr
+from scripts import mode2_rl_trajectories as mrt
 
 
 def _make_ev(
@@ -397,6 +398,96 @@ class Mode2PassKProbeTest(unittest.TestCase):
                 mpp.aggregate_probe([tmp])
             rep_ood = mpp.aggregate_probe([tmp], allow_ood=True)
             self.assertEqual(rep_ood["summary"]["n_covered_tasks"], 3)
+
+
+class Mode2RLTrajectoriesTest(unittest.TestCase):
+    def test_fold_rewards_onto_decision_ticks_avoids_chunk_discount_distortion(self) -> None:
+        raw = [
+            {"tick": 0, "r_t": 0.0, "events": []},
+            {"tick": 1, "r_t": -1.0, "events": ["forbidden_cmd"]},  # walk chunk after tick 0
+            {"tick": 2, "r_t": 0.0, "events": []},
+            {"tick": 5, "r_t": 0.35, "events": ["preemption_compliance"]},
+            {"tick": 9, "r_t": 2.0, "events": ["strict_pass"]},  # terminal tick after last decision
+        ]
+        # Assistant only queried at ticks 0 and 5 (ticks 1,2,9 are walk/supervisor ticks)
+        folded_g1 = mrt.fold_rewards_onto_decision_ticks(raw, [0, 5], gamma=1.0)
+        self.assertEqual([f["tick"] for f in folded_g1], [0, 5])
+        self.assertAlmostEqual(folded_g1[0]["r_t"], -1.0, places=4)
+        self.assertAlmostEqual(folded_g1[1]["r_t"], 2.35, places=4)
+        self.assertAlmostEqual(folded_g1[0]["g_t"], 1.35, places=4)
+        # At gamma=0.5, discount is 1 decision hop (not 9 ticks!)
+        folded_g05 = mrt.fold_rewards_onto_decision_ticks(raw, [0, 5], gamma=0.5)
+        self.assertAlmostEqual(folded_g05[0]["g_t"], -1.0 + 0.5 * 2.35, places=4)
+
+    def test_build_dataset_parses_real_io_layout_filters_leaks_and_computes_drgrpo(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            w = Path(tmp) / "arm" / "workers" / "gpu0"
+            w.mkdir(parents=True)
+            for idx, (dmcr, strict, raw_resp) in enumerate(
+                [
+                    (1.0, True, "<reasoning>ok</reasoning><action>pick(\"mug\")</action><speak>Picking up the mug now.</speak>"),
+                    (0.0, False, "<reasoning>bad</reasoning><action>pick(\"mug\")</action><speak></speak>"),
+                ]
+            ):
+                tag = f"ep{idx}"
+                ev = _make_ev(task_id="FIND-16000", dmcr=dmcr, strict_pass=strict, phys_ok=strict)
+                (w / f"{tag}_eval.json").write_text(json.dumps(ev), encoding="utf-8")
+                (w / f"{tag}_dialogue.json").write_text(
+                    json.dumps({"events": [{"tick": 0, "marker": "env_step", "text": "[Grab] <mug> (1)", "refused": False}]}),
+                    encoding="utf-8",
+                )
+                io_d = w / f"{tag}_io"
+                io_d.mkdir()
+                (io_d / "turn00_request.json").write_text(
+                    json.dumps(
+                        {
+                            "turn": 0,
+                            "images": [{"file": "turn00_img00.png"}],
+                            "payload_as_sent": {"system": "sys", "messages": [{"role": "user", "text": "go"}]},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (io_d / "turn00_img00.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+                (io_d / "index.json").write_text(
+                    json.dumps(
+                        {
+                            "turns": [
+                                {
+                                    "turn": 0,
+                                    "sim_time_s": 1.0,
+                                    "requests": [{"file": "turn00_request.json"}],
+                                    "response": {"raw": raw_resp, "error": ""},
+                                    "assistant_say": "Picking up the mug now." if idx == 0 else "",
+                                    "nl_actions": [{"verb": "pick", "arg": "mug"}],
+                                    "nl_stop_requested": False,
+                                    "latency": {"inference_latency_s": 0.6, "staleness_s": 1.2},
+                                },
+                                {
+                                    "turn": 1,
+                                    "sim_time_s": 1.5,
+                                    "requests": [],
+                                    "response": None,
+                                },
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            recs, summary = mrt.build_dataset([tmp], gamma=0.95, policy_step=3, require_images=True)
+            self.assertEqual(summary["n_episodes"], 2)
+            self.assertEqual(summary["n_turns"], 2)
+            self.assertEqual(summary["n_signal_turns"], 2)
+            self.assertAlmostEqual(summary["proactive_narration_rate"], 0.5, places=4)
+            self.assertEqual(summary["sim_id_leak_turns"], 0)
+            self.assertGreater(recs[0]["adv_drgrpo"], 0.0)
+            self.assertLess(recs[1]["adv_drgrpo"], 0.0)
+            self.assertAlmostEqual(recs[0]["adv_drgrpo"] + recs[1]["adv_drgrpo"], 0.0, places=5)
+            self.assertTrue(recs[0]["images_present"])
 
 
 if __name__ == "__main__":
