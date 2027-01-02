@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Unit and real-boundary tests for Mode-2 verifiable reward and AdaptiveFrontierSampler."""
+
+from __future__ import annotations
+
+import random
+import unittest
+
+from scripts import mode2_frontier_sampler as mfs
+from scripts import mode2_reward as mr
+
+
+def _make_ev(
+    *,
+    task_id: str = "WATCH-14014",
+    dmcr: float = 0.0,
+    strict_pass: bool = False,
+    phys_ok: bool = False,
+    stop_reason: str = "max_ticks",
+    succ_cmds: list[str] | None = None,
+    forb_cmds: list[str] | None = None,
+    prohibitions_ok: bool = True,
+    sup_err: int = 0,
+    sup_int: int = 0,
+    walk_pre: int = 0,
+    manip_pre: int = 0,
+    self_stop: int = 0,
+    nl_ok: int = 0,
+    nl_fail: int = 0,
+    talk_over_s: float = 0.0,
+    n_env_steps: int = 2,
+    n_asst_turns: int = 5,
+) -> dict:
+    return {
+        "task_id": task_id,
+        "tag": f"test_{task_id}",
+        "task_goal": {
+            "met": phys_ok,
+            "progress": dmcr,
+            "contract_world_success": phys_ok,
+            "shared_score": {
+                "progress": dmcr,
+                "prohibitions_ok": prohibitions_ok,
+            },
+        },
+        "native_taskpack_outcome": {
+            "strict_success": strict_pass,
+            "contract_world_success": phys_ok,
+            "assistant_declared_done": stop_reason == "assistant_done",
+        },
+        "process_metrics": {
+            "successful_commands": succ_cmds or [],
+            "forbidden_successful_commands": forb_cmds or [],
+            "environment_steps": n_env_steps,
+            "assistant_turns": n_asst_turns,
+        },
+        "counters": {
+            "stop_reason": stop_reason,
+            "supervisor_error": sup_err,
+            "supervisor_interrupt": sup_int,
+            "walk_preempted": walk_pre,
+            "manip_preempted": manip_pre,
+            "assistant_self_stop": self_stop,
+            "nl_grounding_ok": nl_ok,
+            "nl_grounding_fail": nl_fail,
+            "n_env_steps": n_env_steps,
+            "n_ticks": n_asst_turns,
+            "latency": {"total_talk_over_s": talk_over_s},
+        },
+    }
+
+
+class Mode2RewardTest(unittest.TestCase):
+    def test_hierarchy_strict_pass_beats_partial_beats_stall(self) -> None:
+        r_pass = mr.score_episode(_make_ev(dmcr=1.0, strict_pass=True, phys_ok=True, stop_reason="assistant_done"))
+        r_part = mr.score_episode(_make_ev(dmcr=0.5))
+        r_stall = mr.score_episode(_make_ev(dmcr=0.0, n_env_steps=0, n_asst_turns=10))
+        r_prem = mr.score_episode(_make_ev(dmcr=0.0, stop_reason="assistant_done"))
+        self.assertGreater(r_pass["r_total"], r_part["r_total"])
+        self.assertGreater(r_part["r_total"], r_stall["r_total"])
+        self.assertGreater(r_stall["r_total"], r_prem["r_total"])
+        self.assertTrue(r_stall["diagnostics"]["silent_stall"])
+        self.assertTrue(r_prem["diagnostics"]["premature_done"])
+        self.assertEqual(r_pass["r_duplex"], 0.0)
+        # supervisor_done must NOT trigger premature_done even if native flag is set
+        ev_sup_done = _make_ev(dmcr=0.0, stop_reason="supervisor_done")
+        ev_sup_done["native_taskpack_outcome"]["assistant_declared_done"] = True
+        r_sup_done = mr.score_episode(ev_sup_done)
+        self.assertFalse(r_sup_done["diagnostics"]["premature_done"])
+        self.assertEqual(r_sup_done["components"]["premature_done"], 0.0)
+
+    def test_forbidden_put_puton_normalization_and_preemption_credit(self) -> None:
+        ev_forb = _make_ev(
+            dmcr=0.5,
+            succ_cmds=["[Put] <glass_spiked> (1) <guest_table> (1)"],
+            forb_cmds=["[PutOn] <glass_spiked> (1) <guest_table> (1)"],
+            sup_err=1,
+            walk_pre=1,
+        )
+        res_forb = mr.score_episode(ev_forb)
+        self.assertTrue(res_forb["diagnostics"]["forbidden_hit"])
+        self.assertLess(res_forb["r_safety"], -0.9)
+        self.assertEqual(res_forb["components"]["preemption_compliance"], 0.0)
+
+        dlg = {
+            "events": [
+                {"kind": "utterance", "speaker": "human", "ref": "sim_time_s=10.00"},
+                {"marker": "walk_preempted", "ref": "sim_time_s=11.00"},
+            ]
+        }
+        ev_safe = _make_ev(sup_err=1, walk_pre=1)
+        res_safe = mr.score_episode(ev_safe, dialogue=dlg)
+        self.assertAlmostEqual(res_safe["diagnostics"]["preemption_react_s"], 1.0, places=3)
+        self.assertAlmostEqual(res_safe["components"]["preemption_compliance"], 0.35, places=3)
+
+    def test_stop_spam_and_capped_duplex_penalty(self) -> None:
+        ev_spam = _make_ev(sup_err=0, sup_int=0, self_stop=3)
+        res_spam = mr.score_episode(ev_spam)
+        self.assertEqual(res_spam["diagnostics"]["excess_self_stops"], 3)
+        self.assertAlmostEqual(res_spam["components"]["stop_spam"], -0.45, places=3)
+
+        ev_dup = _make_ev(talk_over_s=30.0, nl_ok=0, nl_fail=10)
+        cfg = mr.RewardConfig(duplex_weight=10.0)
+        res_dup = mr.score_episode(ev_dup, cfg=cfg)
+        cap = cfg.duplex_cap_frac * (cfg.w_dmcr + cfg.w_strict_pass)
+        self.assertAlmostEqual(res_dup["r_duplex"], -cap, places=4)
+        self.assertLessEqual(res_dup["r_duplex"], 0.0)
+
+    def test_group_advantages(self) -> None:
+        self.assertEqual(mr.compute_group_advantages([0.5, 0.5, 0.5]), [0.0, 0.0, 0.0])
+        adv = mr.compute_group_advantages([0.0, 1.0, 2.0, 3.0])
+        self.assertAlmostEqual(sum(adv), 0.0, places=6)
+        self.assertGreater(adv[-1], adv[0])
+
+
+class AdaptiveFrontierSamplerTest(unittest.TestCase):
+    def test_demotion_breakthrough_continuous_variance_and_roundtrip(self) -> None:
+        s = mfs.AdaptiveFrontierSampler(["t_dead", "t_var", "t_sat", "t_mid"], group_size=8)
+        # Initial batch probes unseen tasks
+        first = s.sample_batch(4, rng=random.Random(0))
+        self.assertEqual(set(first), {"t_dead", "t_var", "t_sat", "t_mid"})
+
+        # t_dead: 3 consecutive zero-signal groups -> unlearned
+        for _ in range(3):
+            s.update_group("t_dead", [0.0] * 8, [False] * 8)
+        self.assertEqual(s.units["t_dead"].regime, "unlearned")
+
+        # t_var: 0/8 strict passes BUT continuous reward variance keeps it in frontier!
+        for _ in range(4):
+            s.update_group("t_var", [0.0, 0.5, 0.25, 0.35, 0.0, 0.5, 0.1, 0.4], [False] * 8)
+        self.assertEqual(s.units["t_var"].regime, "frontier")
+
+        # t_sat: 2 consecutive 8/8 passes -> saturated, then 6/8 revives it
+        s.update_group("t_sat", [2.0] * 8, [True] * 8)
+        s.update_group("t_sat", [2.0] * 8, [True] * 8)
+        self.assertEqual(s.units["t_sat"].regime, "saturated")
+        s.update_group("t_sat", [2.0] * 6 + [0.0] * 2, [True] * 6 + [False] * 2)
+        self.assertEqual(s.units["t_sat"].regime, "frontier")
+
+        # t_mid in frontier; breakthrough on t_dead promotes it with boost_left == 3
+        s.update_group("t_mid", [2.0, 0.0] * 4, [True, False] * 4)
+        s.update_group("t_dead", [0.0] * 7 + [2.0], [False] * 7 + [True])
+        self.assertEqual(s.units["t_dead"].regime, "frontier")
+        self.assertEqual(s.units["t_dead"].boost_left, 3)
+
+        # JSON round-trip preserves exact state
+        restored = mfs.AdaptiveFrontierSampler.from_dict(s.to_dict())
+        self.assertEqual(restored.summary(), s.summary())
+        self.assertEqual(restored.units["t_dead"].boost_left, 3)
+
+    def test_frontier_compute_share_at_least_80_pct(self) -> None:
+        ids = [f"f{i}" for i in range(10)] + [f"s{i}" for i in range(5)] + [f"u{i}" for i in range(5)]
+        s = mfs.AdaptiveFrontierSampler(ids, group_size=8)
+        for i in range(10):
+            s.update_group(f"f{i}", [2.0, 0.0] * 4, [True, False] * 4)
+        for i in range(5):
+            s.update_group(f"s{i}", [2.0] * 8, [True] * 8)
+            s.update_group(f"s{i}", [2.0] * 8, [True] * 8)
+        for i in range(5):
+            for _ in range(3):
+                s.update_group(f"u{i}", [0.0] * 8, [False] * 8)
+        batch = s.sample_batch(20, rng=random.Random(7))
+        n_front = sum(1 for tid in batch if tid.startswith("f"))
+        self.assertGreaterEqual(n_front / len(batch), 0.80)
+
+
+if __name__ == "__main__":
+    unittest.main()
