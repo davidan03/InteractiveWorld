@@ -102,14 +102,30 @@ class Mode2RewardTest(unittest.TestCase):
         self.assertLess(res_forb["r_safety"], -0.9)
         self.assertEqual(res_forb["components"]["preemption_compliance"], 0.0)
 
-        dlg = {
+        # System-only walk_preempted/manip_preempted (self_stop=0) must NOT earn preemption bonus.
+        dlg_sys_only = {
             "events": [
-                {"kind": "utterance", "speaker": "human", "ref": "sim_time_s=10.00"},
-                {"marker": "walk_preempted", "ref": "sim_time_s=11.00"},
+                {"marker": "walk_preempted", "ref": "sim_time_s=9.30"},
+                {"kind": "utterance", "speaker": "human", "ref": None},
+                {"marker": "human_speech_time", "ref": "sim_time_s=11.00"},
             ]
         }
-        ev_safe = _make_ev(sup_err=1, walk_pre=1)
-        res_safe = mr.score_episode(ev_safe, dialogue=dlg)
+        res_sys_only = mr.score_episode(_make_ev(sup_err=1, walk_pre=1, self_stop=0), dialogue=dlg_sys_only)
+        self.assertEqual(res_sys_only["components"]["preemption_compliance"], 0.0)
+        self.assertIsNone(res_sys_only["diagnostics"]["preemption_react_s"])
+        self.assertEqual(res_sys_only["diagnostics"]["n_system_preempted"], 1)
+
+        # Real episode_loop.py ordering with explicit assistant_self_stop 1.0s after human_speech_time.
+        dlg_real_order = {
+            "events": [
+                {"marker": "walk_preempted", "ref": "sim_time_s=9.30"},
+                {"kind": "utterance", "speaker": "human", "ref": None},
+                {"marker": "human_speech_time", "ref": "sim_time_s=11.00"},
+                {"marker": "assistant_self_stop", "ref": "sim_time_s=12.00"},
+            ]
+        }
+        ev_safe = _make_ev(sup_err=1, walk_pre=1, self_stop=1)
+        res_safe = mr.score_episode(ev_safe, dialogue=dlg_real_order)
         self.assertAlmostEqual(res_safe["diagnostics"]["preemption_react_s"], 1.0, places=3)
         self.assertAlmostEqual(res_safe["components"]["preemption_compliance"], 0.35, places=3)
 
