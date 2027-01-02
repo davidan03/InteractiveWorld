@@ -162,10 +162,12 @@ def _add_runtime_arguments(parser: argparse.ArgumentParser) -> None:
     runtime.add_argument("--io-capture", choices=("auto", "off"))
     runtime.add_argument(
         "--latency-mode",
-        choices=("off", "fixed", "measured"),
+        choices=("off", "fixed", "measured", "token_rate"),
         help="assistant response latency simulation mode (default: off)",
     )
     runtime.add_argument("--fixed-latency-s", type=float)
+    runtime.add_argument("--token-rate-ttft-s", type=float)
+    runtime.add_argument("--token-rate-tps", type=float)
     runtime.add_argument("--latency-scale", type=float)
     runtime.add_argument("--render-fps", type=float)
     runtime.add_argument("--min-action-duration-s", type=float)

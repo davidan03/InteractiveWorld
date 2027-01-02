@@ -55,6 +55,7 @@ case "${ASSISTANT_SLOT}" in
     A_MODEL="qwen35-4b"
     A_URL="http://127.0.0.1:18765/v1"
     A_KEY_ENV="LOCAL_VLLM_DUMMY_KEY"
+    A_LAT_MODE="${LATENCY_MODE:-measured}"
     A_TOKENS="1024"
     A_FCAP="12"
     export LOCAL_VLLM_DUMMY_KEY="local-vllm-no-cost"
@@ -67,6 +68,7 @@ case "${ASSISTANT_SLOT}" in
     A_MODEL="qwen35-9b"
     A_URL="http://127.0.0.1:18765/v1"
     A_KEY_ENV="LOCAL_VLLM_DUMMY_KEY"
+    A_LAT_MODE="${LATENCY_MODE:-measured}"
     A_TOKENS="1024"
     A_FCAP="12"
     export LOCAL_VLLM_DUMMY_KEY="local-vllm-no-cost"
@@ -79,6 +81,7 @@ case "${ASSISTANT_SLOT}" in
     A_MODEL="Qwen/Qwen4-35B-A3B:peft:262144:serving"
     A_URL="${TINKER_BASE_URL}"
     A_KEY_ENV="TINKER_API_KEY"
+    A_LAT_MODE="${LATENCY_MODE:-token_rate}"
     A_TOKENS="1024"
     A_FCAP="12"
     ;;
@@ -95,13 +98,13 @@ trap 'rm -f "${MATRIX_JSON}" || true' EXIT
 
 /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 - \
   "${MATRIX_JSON}" "${SLOT_OUT}" "${TASK_IDS}" "${STAMP}" "${ASSISTANT_SLOT}" \
-  "${A_PROV}" "${A_MODEL}" "${A_URL}" "${A_KEY_ENV}" "${A_TOKENS}" "${A_FCAP}" \
+  "${A_PROV}" "${A_MODEL}" "${A_URL}" "${A_KEY_ENV}" "${A_LAT_MODE}" "${A_TOKENS}" "${A_FCAP}" \
   "${INTERACTIVE_HUMAN_HOST}" "${INTERACTIVE_HUMAN_PORT}" "${INTERACTIVE_HUMAN_TIMEOUT_S}" \
   "${HUMAN_REACTION_MODE}" "${HUMAN_REACTION_S}" "${SUPERVISOR_VIEW}" "${SEED}" "${VIDEO_MODE}" <<'PY'
 import json, sys
 (
     matrix_json, out_root, task_ids_s, stamp, slot,
-    a_prov, a_mod, a_url, a_key_env, a_toks, a_fcap,
+    a_prov, a_mod, a_url, a_key_env, a_lat_mode, a_toks, a_fcap,
     ih_host, ih_port, ih_timeout, h_rmode, h_rs, sup_view, seed, video_mode,
 ) = sys.argv[1:]
 
@@ -135,7 +138,7 @@ spec = {
                 "--role-mode", "embodied_assistant",
                 "--supervisor-view", sup_view,
                 "--assistant-object-interface", "nl_id_free",
-                "--latency-mode", "measured",
+                "--latency-mode", a_lat_mode,
                 "--human-reaction-mode", h_rmode,
                 "--human-reaction-s", h_rs,
                 "--tts-mode", "kokoro",

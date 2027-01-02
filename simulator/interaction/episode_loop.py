@@ -6941,8 +6941,13 @@ def _run_embodied_assistant_episode_impl(
                     a_turn_meta: dict[str, Any] = {}
                     last_ttft_fn = getattr(backend, "last_ttft_s", None)
                     ttft_s = last_ttft_fn() if callable(last_ttft_fn) else None
+                    last_tok_fn = getattr(backend, "last_output_tokens", None)
+                    out_toks = last_tok_fn() if callable(last_tok_fn) else None
+                    if isinstance(out_toks, int) and out_toks >= 0:
+                        a_turn_meta["output_tokens"] = out_toks
                     if (
-                        bool(getattr(args, "assistant_stream_ttft", False))
+                        sim_clock.config.mode != "token_rate"
+                        and bool(getattr(args, "assistant_stream_ttft", False))
                         and isinstance(ttft_s, (int, float))
                         and ttft_s > 0.0
                     ):
@@ -7003,6 +7008,7 @@ def _run_embodied_assistant_episode_impl(
                         heard_at_dispatch=heard_for_cap,
                         n_frames_at_dispatch=len(a_frames),
                         audio_utterance=a_utt,
+                        output_tokens=out_toks if isinstance(out_toks, int) else None,
                     )
                     if _is_turn_based_mode2 and sim_clock.has_in_flight:
                         # Strict turn-based: finish speaking before next action/supervisor turn.

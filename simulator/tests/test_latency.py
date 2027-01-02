@@ -5066,6 +5066,55 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
             int(proto_co._n.get("streaming_artifact_speech_suppressed", 0)),
         )
 
+    def test_token_rate_latency_mode_strips_api_rtt_and_scales_with_tokens(self) -> None:
+        from benchmark.evaluation import run_taskpack as rt
+
+        cfg = LatencyConfig(mode="token_rate", token_rate_ttft_s=0.20, token_rate_tps=60.0)
+        clock = SimulationClock(cfg)
+        # Arbitrary cloud RTT (12.5s vs 0.05s) must yield identical delay for same output_tokens.
+        d_slow_net = clock.compute_inference_delay_s(12.5, output_tokens=60)
+        d_fast_net = clock.compute_inference_delay_s(0.05, output_tokens=60)
+        self.assertAlmostEqual(d_slow_net, 1.20, places=6)
+        self.assertEqual(d_slow_net, d_fast_net)
+        # Concise reply (12 tok) is strictly faster than verbose ramble (120 tok).
+        self.assertLess(
+            clock.compute_inference_delay_s(5.0, output_tokens=12),
+            clock.compute_inference_delay_s(0.1, output_tokens=120),
+        )
+        # Deterministic word-count fallback when provider omits usage tokens.
+        d_words = clock.compute_inference_delay_s(9.0, raw_text="one two three four five six seven eight nine ten")
+        self.assertAlmostEqual(d_words, 0.20 + 13.0 / 60.0, places=6)
+        # Invalid tps/ttft rejected cleanly.
+        with self.assertRaises(ValueError):
+            LatencyConfig(mode="token_rate", token_rate_tps=0.0)
+        with self.assertRaises(ValueError):
+            LatencyConfig(mode="token_rate", token_rate_ttft_s=-0.1)
+        # Summary includes token_rate calibration fields only in token_rate mode.
+        summ = clock.summary()
+        self.assertEqual(summ["latency_mode"], "token_rate")
+        self.assertAlmostEqual(summ["token_rate_ttft_s"], 0.20)
+        self.assertAlmostEqual(summ["token_rate_tps"], 60.0)
+        self.assertNotIn("token_rate_tps", SimulationClock(LatencyConfig(mode="measured")).summary())
+        # CLI parser accepts token_rate flags.
+        parsed = rt._parse_args(
+            [
+                "--task-id",
+                "NARRATE-12801",
+                "--assistant",
+                "silent",
+                "--latency-mode",
+                "token_rate",
+                "--token-rate-ttft-s",
+                "0.25",
+                "--token-rate-tps",
+                "75.0",
+            ]
+        )
+        cfg_ns = LatencyConfig.from_namespace(parsed)
+        self.assertEqual(cfg_ns.mode, "token_rate")
+        self.assertAlmostEqual(cfg_ns.token_rate_ttft_s, 0.25)
+        self.assertAlmostEqual(cfg_ns.token_rate_tps, 75.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -660,6 +660,7 @@ class HttpJsonAssistant(AssistantBackend):
         self._last_native_audio: dict[str, Any] | None = None
         self.stream_ttft: bool = False
         self._last_ttft_s: float | None = None
+        self._last_output_tokens: int | None = None
 
     def reset(self) -> None:
         self.system = ""
@@ -667,12 +668,16 @@ class HttpJsonAssistant(AssistantBackend):
         self._frame_provenance_batches = []
         self._last_native_audio = None
         self._last_ttft_s = None
+        self._last_output_tokens = None
 
     def last_native_audio(self) -> dict[str, Any] | None:
         return self._last_native_audio
 
     def last_ttft_s(self) -> float | None:
         return self._last_ttft_s
+
+    def last_output_tokens(self) -> int | None:
+        return self._last_output_tokens
 
     def notify_barge_in(self, played_ms: int) -> bool:
         del played_ms
@@ -837,6 +842,7 @@ class HttpJsonAssistant(AssistantBackend):
             request["stream_ttft"] = True
         self._last_native_audio = None
         self._last_ttft_s = None
+        self._last_output_tokens = None
         self._capture_request(request, selected_provenance)
 
         started = time.perf_counter()
@@ -877,6 +883,23 @@ class HttpJsonAssistant(AssistantBackend):
         ttft_val = response.get("provider_ttft_s")
         if isinstance(ttft_val, (int, float)) and ttft_val > 0.0:
             self._last_ttft_s = float(ttft_val)
+        p_usage = response.get("provider_usage")
+        if isinstance(p_usage, Mapping):
+            raw_out_tok = (
+                p_usage.get("completion_tokens")
+                if p_usage.get("completion_tokens") is not None
+                else (
+                    p_usage.get("output_tokens")
+                    if p_usage.get("output_tokens") is not None
+                    else p_usage.get("candidatesTokenCount")
+                )
+            )
+            if (
+                isinstance(raw_out_tok, (int, float))
+                and not isinstance(raw_out_tok, bool)
+                and int(raw_out_tok) >= 0
+            ):
+                self._last_output_tokens = int(raw_out_tok)
         native_pcm_b64 = response.get("native_audio_pcm_b64")
         if isinstance(native_pcm_b64, str) and native_pcm_b64:
             self._last_native_audio = {

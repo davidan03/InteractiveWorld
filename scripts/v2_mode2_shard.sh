@@ -54,6 +54,9 @@ export HUMAN_API_KEY_ENV="${HUMAN_API_KEY_ENV:-}"
 export HUMAN_REACTION_MODE="${HUMAN_REACTION_MODE:-}"
 export HUMAN_REACTION_S="${HUMAN_REACTION_S:-}"
 export HUMAN_REACTION_MAX_S="${HUMAN_REACTION_MAX_S:-}"
+export LATENCY_MODE="${LATENCY_MODE:-measured}"
+export TOKEN_RATE_TTFT_S="${TOKEN_RATE_TTFT_S:-}"
+export TOKEN_RATE_TPS="${TOKEN_RATE_TPS:-}"
 export SUPERVISOR_VIEW="${SUPERVISOR_VIEW:-tpv}"
 export ASSISTANT_OBJECT_INTERFACE="${ASSISTANT_OBJECT_INTERFACE:-nl_id_free}"
 export ASSISTANT_POLL_INTERVAL_S="${ASSISTANT_POLL_INTERVAL_S:-}"
@@ -123,7 +126,8 @@ trap 'on_exit' EXIT
   "${SUPERVISOR_VIEW}" "${ASSISTANT_OBJECT_INTERFACE}" "${ASSISTANT_POLL_INTERVAL_S}" "${PERSONA}" "${HUMAN_POLICY_MODE}" \
   "${VIDEO_MODE}" "${DUPLEX_MODE}" "${IO_CAPTURE}" "${N_ROLLOUTS}" "${SEED}" "${LOCAL_VLLM_MODEL_PATH}" "${VLLM_URL}" \
   "${ASSISTANT_BASE_URL}" "${ASSISTANT_API_KEY_ENV}" "${HUMAN_BASE_URL}" "${HUMAN_API_KEY_ENV}" \
-  "${HUMAN_REACTION_MODE}" "${HUMAN_REACTION_S}" "${HUMAN_REACTION_MAX_S}" -- "${PASS_ARGS[@]}" <<'PY'
+  "${HUMAN_REACTION_MODE}" "${HUMAN_REACTION_S}" "${HUMAN_REACTION_MAX_S}" \
+  "${LATENCY_MODE}" "${TOKEN_RATE_TTFT_S}" "${TOKEN_RATE_TPS}" -- "${PASS_ARGS[@]}" <<'PY'
 import json, math, sys
 argv = sys.argv[1:]
 sep = argv.index("--")
@@ -135,6 +139,7 @@ fixed, extra = argv[:sep], argv[sep + 1:]
     local_vllm_model, vllm_url,
     a_base_url, a_key_env, h_base_url, h_key_env,
     h_react_mode, h_react_s, h_react_max_s,
+    lat_mode, tr_ttft_s, tr_tps,
 ) = fixed
 
 if duplex_mode not in ("full_duplex", "turn_based"):
@@ -246,12 +251,31 @@ common = [
     *extra,
 ]
 
+if lat_mode not in ("off", "fixed", "measured", "token_rate"):
+    sys.stderr.write(f"ERROR: LATENCY_MODE must be off/fixed/measured/token_rate (got {lat_mode!r})\n")
+    sys.exit(2)
+lat_args = ["--latency-mode", lat_mode]
+for env_name, flag, raw_v, strictly_pos in (
+    ("TOKEN_RATE_TTFT_S", "--token-rate-ttft-s", tr_ttft_s, False),
+    ("TOKEN_RATE_TPS", "--token-rate-tps", tr_tps, True),
+):
+    if raw_v != "":
+        try:
+            fv = float(raw_v)
+        except ValueError:
+            sys.stderr.write(f"ERROR: {env_name} must be finite (got {raw_v!r})\n")
+            sys.exit(2)
+        if not math.isfinite(fv) or (fv <= 0.0 if strictly_pos else fv < 0.0):
+            sys.stderr.write(f"ERROR: {env_name} out of range (got {raw_v!r})\n")
+            sys.exit(2)
+        lat_args.extend([flag, str(fv)])
+
 base_arm_extra = [
     "--role-mode", "embodied_assistant",
     "--supervisor-view", sup_view,
     "--assistant-object-interface", a_obj_iface,
     *poll_args,
-    "--latency-mode", "measured",
+    *lat_args,
     "--tts-mode", "kokoro",
     "--audio-tokenizer-mode", "whisper",
     "--whisper-model", "small.en",

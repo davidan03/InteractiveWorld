@@ -26,7 +26,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
-LATENCY_MODES: tuple[str, ...] = ("off", "fixed", "measured")
+LATENCY_MODES: tuple[str, ...] = ("off", "fixed", "measured", "token_rate")
 HUMAN_REACTION_MODES: tuple[str, ...] = ("off", "fixed", "measured", "persona")
 ROLE_MODES: tuple[str, ...] = ("wearable_assistant", "embodied_assistant")
 SUPERVISOR_VIEWS: tuple[str, ...] = ("tpv", "fpv", "both")
@@ -34,6 +34,8 @@ ASSISTANT_OBJECT_INTERFACES: tuple[str, ...] = ("full_ids", "nl_id_free")
 DEFAULT_RENDER_FPS: float = 12.0
 DEFAULT_MIN_ACTION_DURATION_S: float = 0.5
 DEFAULT_FIXED_DELAY_S: float = 2.0
+DEFAULT_TOKEN_RATE_TTFT_S: float = 0.20
+DEFAULT_TOKEN_RATE_TPS: float = 60.0
 DEFAULT_REPLY_WINDOW_S: tuple[float, float] = (1.0, 5.0)
 DEFAULT_URGENT_WINDOW_S: tuple[float, float] = (0.5, 2.0)
 
@@ -66,6 +68,8 @@ class LatencyConfig:
 
     mode: str = "off"
     fixed_delay_s: float = DEFAULT_FIXED_DELAY_S
+    token_rate_ttft_s: float = DEFAULT_TOKEN_RATE_TTFT_S
+    token_rate_tps: float = DEFAULT_TOKEN_RATE_TPS
     latency_scale: float = 1.0
     min_delay_s: float = 0.0
     max_delay_s: float = 0.0
@@ -121,6 +125,8 @@ class LatencyConfig:
             )
         for name in (
             "fixed_delay_s",
+            "token_rate_ttft_s",
+            "token_rate_tps",
             "latency_scale",
             "min_delay_s",
             "max_delay_s",
@@ -149,6 +155,10 @@ class LatencyConfig:
             raise ValueError("human_reaction_max_s must be >= human_reaction_min_s")
         if self.fixed_delay_s < 0.0:
             raise ValueError("fixed_delay_s must be >= 0")
+        if self.token_rate_ttft_s < 0.0:
+            raise ValueError("token_rate_ttft_s must be >= 0")
+        if self.token_rate_tps <= 0.0:
+            raise ValueError("token_rate_tps must be > 0")
         if self.latency_scale < 0.0:
             raise ValueError("latency_scale must be >= 0")
         if self.min_delay_s < 0.0 or self.max_delay_s < 0.0:
@@ -192,6 +202,16 @@ class LatencyConfig:
                 getattr(args, "fixed_latency_s", DEFAULT_FIXED_DELAY_S)
                 if getattr(args, "fixed_latency_s", None) is not None
                 else DEFAULT_FIXED_DELAY_S
+            ),
+            token_rate_ttft_s=float(
+                getattr(args, "token_rate_ttft_s", DEFAULT_TOKEN_RATE_TTFT_S)
+                if getattr(args, "token_rate_ttft_s", None) is not None
+                else DEFAULT_TOKEN_RATE_TTFT_S
+            ),
+            token_rate_tps=float(
+                getattr(args, "token_rate_tps", DEFAULT_TOKEN_RATE_TPS)
+                if getattr(args, "token_rate_tps", None) is not None
+                else DEFAULT_TOKEN_RATE_TPS
             ),
             latency_scale=float(
                 getattr(args, "latency_scale", 1.0)
@@ -358,12 +378,32 @@ class SimulationClock:
     def has_in_flight(self) -> bool:
         return self.in_flight is not None
 
-    def compute_inference_delay_s(self, measured_gen_s: float) -> float:
+    def compute_inference_delay_s(
+        self,
+        measured_gen_s: float,
+        *,
+        output_tokens: int | None = None,
+        raw_text: str = "",
+    ) -> float:
         """Compute simulated inference delay in seconds for the configured mode."""
         if self.config.mode == "off":
             return 0.0
         if self.config.mode == "fixed":
             delay = self.config.fixed_delay_s
+        elif self.config.mode == "token_rate":
+            if (
+                output_tokens is not None
+                and not isinstance(output_tokens, bool)
+                and int(output_tokens) >= 0
+            ):
+                n_tok = int(output_tokens)
+            else:
+                words = (raw_text or "").split()
+                n_tok = int(round(len(words) * 1.3)) if words else 0
+            delay = (
+                self.config.token_rate_ttft_s
+                + float(n_tok) / self.config.token_rate_tps
+            ) * self.config.latency_scale
         else:
             delay = max(0.0, float(measured_gen_s)) * self.config.latency_scale
         if self.config.min_delay_s > 0.0:
@@ -393,13 +433,16 @@ class SimulationClock:
         n_frames_at_dispatch: int = 0,
         audio_utterance: Any = None,
         dispatched_msgs: list[dict[str, Any]] | None = None,
+        output_tokens: int | None = None,
     ) -> InFlightResponse:
         """Buffer an assistant response to arrive at ``sim_time_s + total_delay``."""
         if self.in_flight is not None:
             raise RuntimeError(
                 "cannot schedule a new assistant response while one is already in flight"
             )
-        infer_s = self.compute_inference_delay_s(measured_gen_s)
+        infer_s = self.compute_inference_delay_s(
+            measured_gen_s, output_tokens=output_tokens, raw_text=raw
+        )
         speech_s = max(0.0, float(speech_duration_s)) if self.enabled else 0.0
         deliver_at = self.sim_time_s + infer_s + speech_s
         item = InFlightResponse(
@@ -919,6 +962,14 @@ class SimulationClock:
         n_spoken = len(spoken)
         return {
             "latency_mode": self.config.mode,
+            **(
+                {
+                    "token_rate_ttft_s": self.config.token_rate_ttft_s,
+                    "token_rate_tps": self.config.token_rate_tps,
+                }
+                if self.config.mode == "token_rate"
+                else {}
+            ),
             "render_fps": self.config.render_fps,
             "sim_time_s": round(self.sim_time_s, 3),
             "total_action_time_s": round(self.total_action_time_s, 3),

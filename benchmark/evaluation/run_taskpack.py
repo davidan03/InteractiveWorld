@@ -2374,7 +2374,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--latency-mode",
         default="off",
-        choices=("off", "fixed", "measured"),
+        choices=("off", "fixed", "measured", "token_rate"),
         help="assistant response latency simulation mode (default: off)",
     )
     parser.add_argument(
@@ -2382,6 +2382,18 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=float,
         default=2.0,
         help="fixed assistant delay in seconds when --latency-mode=fixed",
+    )
+    parser.add_argument(
+        "--token-rate-ttft-s",
+        type=float,
+        default=0.20,
+        help="calibrated local TTFT/prefill delay in seconds when --latency-mode=token_rate (default: 0.20)",
+    )
+    parser.add_argument(
+        "--token-rate-tps",
+        type=float,
+        default=60.0,
+        help="calibrated local decode throughput in tokens/sec when --latency-mode=token_rate (default: 60.0)",
     )
     parser.add_argument(
         "--latency-scale",
