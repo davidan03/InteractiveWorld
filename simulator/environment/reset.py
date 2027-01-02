@@ -13,7 +13,10 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from simulator.physical_world.scene_state import Role
+try:
+    from scene_state import Role
+except ImportError:
+    from simulator.physical_world.scene_state import Role
 
 if TYPE_CHECKING:
     from simulator.physical_world.scene_state import Entity, SceneState
@@ -167,9 +170,14 @@ def _snap_entity(stage, xc, e: "Entity") -> _EntitySnap:
     )
 
 
+def _role_name(role: object) -> str:
+    return str(getattr(role, "name", role)).upper()
+
+
 def _is_movable_entity(entity: "Entity") -> bool:
-    return entity.role is Role.GRASPABLE or any(
-        role in entity.affordances for role in (Role.PUSHABLE, Role.PULLABLE)
+    return _role_name(entity.role) == "GRASPABLE" or any(
+        _role_name(role) in ("PUSHABLE", "PULLABLE")
+        for role in entity.affordances
     )
 
 
@@ -375,7 +383,7 @@ def snapshot_graspable_poses(scene: "SceneState") -> dict[str, object]:
     xc = _xform_cache(stage)
     out = {}
     for entity in scene.entities.values():
-        if entity.role is not Role.GRASPABLE or not entity.prim_path:
+        if _role_name(entity.role) != "GRASPABLE" or not entity.prim_path:
             continue
         prim = stage.GetPrimAtPath(entity.prim_path)
         pose = _read_prim_pose(stage, xc, entity.prim_path)
@@ -448,7 +456,7 @@ def freeze_graspables(
     saved: dict[str, object] = {}
     excluded = {str(path).rstrip("/") for path in exclude_paths}
     for e in scene.entities.values():
-        if e.role is not Role.GRASPABLE or not e.prim_path:
+        if _role_name(e.role) != "GRASPABLE" or not e.prim_path:
             continue
         if str(e.prim_path).rstrip("/") in excluded:
             continue

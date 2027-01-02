@@ -3973,6 +3973,108 @@ class EmbodiedAssistantTest(unittest.TestCase):
             done_idx = next(i for i, e in enumerate(events) if e.get("marker") == "supervisor_done")
             self.assertLess(asst_idx, done_idx)
 
+    def test_reset_handles_dual_imported_scene_state_role(self) -> None:
+        import sys
+        import types
+        from unittest import mock
+
+        pw_dir = str(Path(__file__).resolve().parents[1] / "physical_world")
+        added = pw_dir not in sys.path
+        if added:
+            sys.path.insert(0, pw_dir)
+        try:
+            try:
+                from scene_state import Role as RuntimeRole
+                from simulator.environment import reset as env_reset
+                from simulator.physical_world.scene_state import Role as PkgRole
+            except ModuleNotFoundError as exc:
+                self.skipTest(f"scene_state unavailable in this env: {exc}")
+
+            class _FakeAttr:
+                def HasAuthoredValue(self) -> bool:
+                    return True
+
+                def Get(self) -> bool:
+                    return False
+
+            class _FakeRigid:
+                def __init__(self, _prim: object) -> None:
+                    pass
+
+                def GetKinematicEnabledAttr(self) -> _FakeAttr:
+                    return _FakeAttr()
+
+            class _FakePrim:
+                def IsValid(self) -> bool:
+                    return True
+
+            class _FakeStage:
+                def GetPrimAtPath(self, path: str) -> _FakePrim:
+                    return _FakePrim()
+
+            fake_pxr = types.SimpleNamespace(
+                UsdPhysics=types.SimpleNamespace(RigidBodyAPI=_FakeRigid)
+            )
+            sentinel = ((1.0, 2.0, 3.0), (1.0, 0.0, 0.0, 0.0))
+
+            for role_cls in (RuntimeRole, PkgRole):
+                graspable = types.SimpleNamespace(
+                    name="orange_juice",
+                    role=role_cls.GRASPABLE,
+                    affordances=(),
+                    prim_path="/World/orange_juice",
+                )
+                pushable = types.SimpleNamespace(
+                    name="cart",
+                    role=role_cls.SURFACE,
+                    affordances=(role_cls.PUSHABLE,),
+                    prim_path="/World/cart",
+                )
+                static = types.SimpleNamespace(
+                    name="counter",
+                    role=role_cls.SURFACE,
+                    affordances=(),
+                    prim_path="/World/counter",
+                )
+                self.assertTrue(env_reset._is_movable_entity(graspable))
+                self.assertTrue(env_reset._is_movable_entity(pushable))
+                self.assertFalse(env_reset._is_movable_entity(static))
+
+                fake_scene = types.SimpleNamespace(
+                    stage=_FakeStage(),
+                    entities={
+                        "orange_juice": graspable,
+                        "cart": pushable,
+                        "counter": static,
+                    },
+                )
+                with (
+                    mock.patch.dict(sys.modules, {"pxr": fake_pxr}),
+                    mock.patch.object(env_reset, "_xform_cache", return_value=object()),
+                    mock.patch.object(env_reset, "_read_prim_pose", return_value=sentinel),
+                    mock.patch.object(
+                        env_reset, "_read_rigid_motion", return_value=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+                    ),
+                ):
+                    snapped = env_reset.snapshot_graspable_poses(fake_scene)
+                self.assertEqual(
+                    snapped,
+                    {
+                        "/World/orange_juice": (
+                            False,
+                            sentinel,
+                            (0.0, 0.0, 0.0),
+                            (0.0, 0.0, 0.0),
+                        )
+                    },
+                )
+        finally:
+            if added:
+                try:
+                    sys.path.remove(pw_dir)
+                except ValueError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()
