@@ -274,6 +274,12 @@ class ApiBudgetTest(unittest.TestCase):
             bud.pricing_for_model("deepseek-ai/DeepSeek-V4.1-Flash-1214:peft:262144:serving"),
             (0.35, 0.035, 1.40),
         )
+        from simulator.interaction.assistant_backend import _billed_provider_host, _official_provider_host
+
+        tinker_ep = "https://serving.thinkingmachines.dev/prod/oai/api/v1/chat/completions"
+        self.assertTrue(_billed_provider_host("openai-compatible", tinker_ep))
+        self.assertFalse(_official_provider_host("openai-compatible", tinker_ep))
+        self.assertFalse(_billed_provider_host("openai-compatible", "http://127.0.0.1:18200/v1/chat/completions"))
 
 
 if __name__ == "__main__":

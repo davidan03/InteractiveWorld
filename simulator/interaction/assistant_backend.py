@@ -1028,6 +1028,14 @@ def _provider_endpoint(provider: str, base_url: str, model: str) -> str:
     return _append_endpoint(base_url, suffix)
 
 
+_BILLED_COMPATIBLE_HOSTS: frozenset[str] = frozenset(
+    {
+        "serving.thinkingmachines.dev",
+        "tinker.thinkingmachines.dev",
+    }
+)
+
+
 def _official_provider_host(provider: str, endpoint: str) -> bool:
     hostname = urllib.parse.urlsplit(endpoint).hostname
     return hostname == {
@@ -1036,6 +1044,13 @@ def _official_provider_host(provider: str, endpoint: str) -> bool:
         "anthropic": "api.anthropic.com",
         "gemini": "generativelanguage.googleapis.com",
     }.get(provider)
+
+
+def _billed_provider_host(provider: str, endpoint: str) -> bool:
+    if _official_provider_host(provider, endpoint):
+        return True
+    hostname = (urllib.parse.urlsplit(endpoint).hostname or "").strip().lower()
+    return provider == "openai-compatible" and hostname in _BILLED_COMPATIBLE_HOSTS
 
 
 def _wire_messages(request: Mapping[str, object]) -> list[dict[str, object]]:
@@ -1895,7 +1910,7 @@ class ProviderClient:
             else None
         )
         if (
-            _official_provider_host(self.provider, self.endpoint)
+            _billed_provider_host(self.provider, self.endpoint)
             and not self.api_key_env
         ):
             raise AssistantBackendError(
@@ -1929,7 +1944,7 @@ class ProviderClient:
     ) -> dict[str, object]:
         """Send one completion. The secret is read only while building headers."""
         api_key = self._api_key()
-        meter = _official_provider_host(self.provider, self.endpoint) or (
+        meter = _billed_provider_host(self.provider, self.endpoint) or (
             os.environ.get("INTERACTIVEWORLD_API_BUDGET_ENFORCE_ALL") == "1"
         )
         if meter:
