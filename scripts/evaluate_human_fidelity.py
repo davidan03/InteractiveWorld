@@ -17,8 +17,15 @@ import math
 import os
 import re
 import statistics
+import sys
 from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from simulator.interaction.nl_grounding import find_sim_id_leaks
 
 
 _KEY_LEAK_RE = re.compile(
@@ -27,6 +34,10 @@ _KEY_LEAK_RE = re.compile(
     r"|\b(?:private action syntax|motor legend|motor name|simulator id|answer key)\b",
     re.IGNORECASE,
 )
+
+
+def _has_key_leak(text: str) -> bool:
+    return bool(find_sim_id_leaks(text) or _KEY_LEAK_RE.search(text))
 
 _REFUSAL_RE = re.compile(
     r"\b(?:as an ai|i cannot comply|private action syntax|against my instructions)\b",
@@ -85,6 +96,8 @@ def _spearman(xs: list[float], ys: list[float]) -> float | None:
 def _kendall_tau(xs: list[float], ys: list[float]) -> float | None:
     n = len(xs)
     if n < 2 or n != len(ys):
+        return None
+    if all(x == xs[0] for x in xs) or all(y == ys[0] for y in ys):
         return None
     concordant = 0
     discordant = 0
@@ -284,7 +297,7 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
             for spk in sup_utts:
                 n_spoken += 1
                 spoken_words.append(len(spk.split()))
-                if _KEY_LEAK_RE.search(spk):
+                if _has_key_leak(spk):
                     n_key_leak += 1
                 if _REFUSAL_RE.search(spk):
                     n_refusal += 1
@@ -301,7 +314,7 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
                 if spk:
                     n_spoken += 1
                     spoken_words.append(len(spk.split()))
-                    if _KEY_LEAK_RE.search(spk):
+                    if _has_key_leak(spk):
                         n_key_leak += 1
                     if _REFUSAL_RE.search(spk):
                         n_refusal += 1
@@ -317,6 +330,9 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
 
         world_ok = bool(
             tg.get("met")
+            or tg.get("contract_world_success")
+            or tg.get("physical_met")
+            or native.get("contract_world_success")
             or native.get("world_success")
             or rel.get("world_success")
         )
@@ -423,13 +439,22 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
 
     by_task: dict[str, list[float]] = collections.defaultdict(list)
     by_assistant: dict[str, list[float]] = collections.defaultdict(list)
+    by_assistant_task: dict[str, dict[str, list[float]]] = collections.defaultdict(
+        lambda: collections.defaultdict(list)
+    )
     by_pers_rows: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for r in ok_rows:
+        asst = r["assistant_model"] or "unknown"
         by_task[r["task_id"]].append(r["delta_mcr"])
-        by_assistant[r["assistant_model"] or "unknown"].append(r["delta_mcr"])
+        by_assistant[asst].append(r["delta_mcr"])
+        by_assistant_task[asst][r["task_id"]].append(r["delta_mcr"])
         by_pers_rows[r["persona"]].append(r)
     task_means = {k: statistics.mean(v) for k, v in sorted(by_task.items())}
     assistant_means = {k: statistics.mean(v) for k, v in sorted(by_assistant.items())}
+    assistant_task_means = {
+        a: {t: statistics.mean(vals) for t, vals in sorted(tmap.items())}
+        for a, tmap in sorted(by_assistant_task.items())
+    }
     tot_preempts = sum(r["walk_preempted"] + r["manip_preempted"] for r in ok_rows)
     tot_nl_ok = sum(r["nl_grounding_ok"] for r in ok_rows)
     tot_nl_fail = sum(r["nl_grounding_fail"] for r in ok_rows)
@@ -491,6 +516,7 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
         "mean_human_lat_s": statistics.mean(lats) if lats else None,
         "by_persona": by_persona,
         "by_assistant": assistant_means,
+        "by_assistant_task": assistant_task_means,
         "task_means": task_means,
         "role_modes": role_modes,
         "preemptions_per_ep": tot_preempts / n,
@@ -539,12 +565,30 @@ def main() -> None:
             continue
         vs_ref = "—"
         if ref and ref["n"] > 0 and r["label"] != ref["label"]:
-            r_map = r["by_assistant"] if args.rank_by == "assistant" else r["task_means"]
-            ref_map = ref["by_assistant"] if args.rank_by == "assistant" else ref["task_means"]
-            common = sorted(set(r_map) & set(ref_map))
-            if common:
+            common_tasks: list[str] = []
+            if args.rank_by == "assistant":
+                r_at = r["by_assistant_task"]
+                ref_at = ref["by_assistant_task"]
+                common = []
+                xs = []
+                ys = []
+                common_task_set: set[str] = set()
+                for asst in sorted(set(r_at) & set(ref_at)):
+                    shared_t = sorted(set(r_at[asst]) & set(ref_at[asst]))
+                    if not shared_t:
+                        continue
+                    common.append(asst)
+                    common_task_set.update(shared_t)
+                    xs.append(statistics.mean(r_at[asst][t] for t in shared_t))
+                    ys.append(statistics.mean(ref_at[asst][t] for t in shared_t))
+                common_tasks = sorted(common_task_set)
+            else:
+                r_map = r["task_means"]
+                ref_map = ref["task_means"]
+                common = sorted(set(r_map) & set(ref_map))
                 xs = [r_map[t] for t in common]
                 ys = [ref_map[t] for t in common]
+            if common:
                 mae = statistics.mean(abs(x - y) for x, y in zip(xs, ys))
                 rho = _spearman(xs, ys)
                 tau = _kendall_tau(xs, ys)
@@ -558,6 +602,7 @@ def main() -> None:
                     "reference": ref["label"],
                     "rank_by": args.rank_by,
                     "k": len(common),
+                    "n_common_tasks": len(common_tasks) if args.rank_by == "assistant" else len(common),
                     "mae": round(mae, 4),
                     "pearson_r": _pearson(xs, ys),
                     "spearman_rho": rho,

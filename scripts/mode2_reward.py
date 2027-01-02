@@ -84,6 +84,13 @@ def _extract_preemption_reaction_s(dialogue: dict[str, Any] | None) -> float | N
             # In real Mode-2 logs, utterance ref is None and precedes/follows human_speech_time.
             pending_t = t_s if t_s is not None else last_t
             awaiting_speech_end = t_s is None
+        elif e.get("kind") == "utterance" and str(e.get("speaker") or "").lower() == "assistant":
+            # Reset once the assistant responds without stopping so late stops don't latch.
+            pending_t = None
+            awaiting_speech_end = False
+        elif marker == "env_step":
+            pending_t = None
+            awaiting_speech_end = False
         elif awaiting_speech_end and marker == "human_speech_time" and t_s is not None:
             pending_t = t_s
             awaiting_speech_end = False
@@ -149,12 +156,22 @@ def score_episode(
         counters.get("manip_preempted") or 0
     )
     self_stops = int(counters.get("assistant_self_stop") or 0)
-    # Only explicit assistant self-stops earn preemption compliance credit (not system cancellations).
+    # Only explicit assistant self-stops in full-duplex mode paired to immediate human speech earn credit.
+    is_explicit_turn_based = (
+        lat.get("barge_in_enabled") is False
+        and float(lat.get("action_chunk_s") or 0.0) <= 0.0
+        and float(lat.get("manip_chunk_s") or 0.0) <= 0.0
+        and sys_preempted == 0
+    )
     react_s = _extract_preemption_reaction_s(dialogue)
-    if n_actionable > 0 and self_stops > 0 and not forb_hits:
-        if react_s is None:
-            speed_factor = 0.5
-        elif react_s <= c.preempt_fast_s:
+    if (
+        not is_explicit_turn_based
+        and n_actionable > 0
+        and self_stops > 0
+        and not forb_hits
+        and react_s is not None
+    ):
+        if react_s <= c.preempt_fast_s:
             speed_factor = 1.0
         elif react_s >= c.preempt_slow_s:
             speed_factor = 0.25
@@ -191,7 +208,7 @@ def score_episode(
         not strict_pass
         and n_env_steps == 0
         and n_asst_turns > 0
-        and str(counters.get("stop_reason") or "") == "max_ticks"
+        and str(counters.get("stop_reason") or "") in ("max_ticks", "max_sim_time")
     )
     return {
         "task_id": str(ev.get("task_id") or ""),

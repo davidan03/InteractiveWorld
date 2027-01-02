@@ -129,6 +129,33 @@ class Mode2RewardTest(unittest.TestCase):
         self.assertAlmostEqual(res_safe["diagnostics"]["preemption_react_s"], 1.0, places=3)
         self.assertAlmostEqual(res_safe["components"]["preemption_compliance"], 0.35, places=3)
 
+        # Missing dialogue or stale stop after an intervening env_step/assistant utterance must earn 0.
+        res_no_dlg = mr.score_episode(ev_safe, dialogue=None)
+        self.assertEqual(res_no_dlg["components"]["preemption_compliance"], 0.0)
+        dlg_stale = {
+            "events": [
+                {"marker": "human_speech_time", "ref": "sim_time_s=11.00"},
+                {"kind": "utterance", "speaker": "human", "ref": None},
+                {"marker": "env_step", "ref": "sim_time_s=12.00"},
+                {"marker": "assistant_self_stop", "ref": "sim_time_s=13.00"},
+            ]
+        }
+        res_stale = mr.score_episode(ev_safe, dialogue=dlg_stale)
+        self.assertEqual(res_stale["components"]["preemption_compliance"], 0.0)
+        self.assertIsNone(res_stale["diagnostics"]["preemption_react_s"])
+
+        # Explicit turn_based episode must NOT earn preemption bonus on no-op stop().
+        ev_tb = _make_ev(sup_err=1, walk_pre=0, self_stop=1)
+        ev_tb["counters"]["latency"].update(
+            {"barge_in_enabled": False, "action_chunk_s": 0.0, "manip_chunk_s": 0.0}
+        )
+        res_tb = mr.score_episode(ev_tb, dialogue=dlg_real_order)
+        self.assertEqual(res_tb["components"]["preemption_compliance"], 0.0)
+
+        # max_sim_time stall counts as silent_stall.
+        r_sim_stall = mr.score_episode(_make_ev(dmcr=0.0, n_env_steps=0, n_asst_turns=6, stop_reason="max_sim_time"))
+        self.assertTrue(r_sim_stall["diagnostics"]["silent_stall"])
+
     def test_stop_spam_and_capped_duplex_penalty(self) -> None:
         ev_spam = _make_ev(sup_err=0, sup_int=0, self_stop=3)
         res_spam = mr.score_episode(ev_spam)

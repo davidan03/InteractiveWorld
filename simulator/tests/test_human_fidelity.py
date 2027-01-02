@@ -145,6 +145,49 @@ class HumanFidelityTest(unittest.TestCase):
             self.assertAlmostEqual(res["act_ok_rate"], 0.5, places=3)
             self.assertAlmostEqual(res["by_assistant"]["model_a"], 0.25, places=3)
             self.assertAlmostEqual(res["by_assistant"]["model_b"], 0.75, places=3)
+            self.assertTrue(ehf._has_key_leak("avoid fridge_dszchb_0 right there"))
+            self.assertTrue(ehf._has_key_leak("grab <glass_spiked> now"))
+            self.assertTrue(ehf._has_key_leak("use [Walk] to go there"))
+            self.assertIsNone(ehf._kendall_tau([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]))
+
+    def test_rank_by_assistant_intersects_common_tasks_and_contract_world_success(self) -> None:
+        import subprocess, sys
+        with tempfile.TemporaryDirectory() as tmp:
+            cand = Path(tmp) / "cand" / "workers" / "w0"
+            ref = Path(tmp) / "ref" / "workers" / "w0"
+            cand.mkdir(parents=True)
+            ref.mkdir(parents=True)
+            for base, items in (
+                (cand, [("t1", "A", "T1", 0.2, True), ("t2", "B", "T1", 0.8, True), ("t3", "A", "T_ONLY_CAND", 1.0, False)]),
+                (ref, [("t1", "A", "T1", 0.3, True), ("t2", "B", "T1", 0.9, False), ("t3", "B", "T_ONLY_REF", 0.0, False)]),
+            ):
+                for tag, asst, tid, dmcr, cws in items:
+                    (base / f"{tag}_eval.json").write_text(
+                        json.dumps({
+                            "task_id": tid,
+                            "role_mode": "embodied_assistant",
+                            "assistant_model": asst,
+                            "eval_valid": True,
+                            "task_goal": {"met": False, "progress": dmcr},
+                            "native_taskpack_outcome": {"contract_world_success": cws},
+                            "counters": {"role_mode": "embodied_assistant"},
+                        }),
+                        encoding="utf-8",
+                    )
+            out_json = Path(tmp) / "out.json"
+            subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parents[2] / "scripts" / "evaluate_human_fidelity.py"), "--group", f"cand={tmp}/cand", "--group", f"ref={tmp}/ref", "--reference", "ref", "--rank-by", "assistant", "--json-out", str(out_json)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            c = [d for d in data if d["label"] == "cand"][0]
+            self.assertEqual(c["world_ok_n"], 2)
+            # Only T1 is shared for both A (0.2 vs 0.3) and B (0.8 vs 0.9) => MAE = 0.1, NOT polluted by T_ONLY_*.
+            self.assertEqual(c["vs_reference"]["n_common_tasks"], 1)
+            self.assertAlmostEqual(c["vs_reference"]["mae"], 0.1, places=4)
+            self.assertAlmostEqual(c["vs_reference"]["spearman_rho"], 1.0, places=4)
 
 
 if __name__ == "__main__":

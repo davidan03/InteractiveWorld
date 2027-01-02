@@ -764,6 +764,68 @@ class AuditV2BatchTest(unittest.TestCase):
         self.assertIn("env_steps_actions_mismatch(env=20,timed=21)", _run(20, 21))
         self.assertEqual(_run(21, 21), [])
 
+    def test_mode2_supervisor_id_leaks_and_latency_superseded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "m2" / "01_mode2_embodied" / "workers" / "gpu_0_0"
+            worker.mkdir(parents=True)
+            tag = "IW_m2_sup_leak_WATCH-14014_model_s0"
+            (worker / f"{tag}_taskpack_eval.json").write_text(
+                json.dumps(
+                    {
+                        "tag": tag,
+                        "task_id": "WATCH-14014",
+                        "role_mode": "embodied_assistant",
+                        "assistant_object_interface": "nl_id_free",
+                        "eval_valid": True,
+                        "native_taskpack_outcome": {"strict_success": False},
+                        "counters": {
+                            "role_mode": "embodied_assistant",
+                            "assistant_object_interface": "nl_id_free",
+                            "stop_reason": "max_ticks",
+                            "latency": {"sim_time_s": 5.0, "mean_inference_latency_s": 0.5},
+                            "latency_barge_ins": [],
+                            "latency_self_aborts": [],
+                            "latency_superseded": [{"dispatched_at_tick": 1}],
+                        },
+                        "human_action_trace": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (worker / "results.jsonl").write_text(
+                json.dumps(
+                    {
+                        "tag": tag,
+                        "task_id": "WATCH-14014",
+                        "episode_valid": True,
+                        "eval_valid": True,
+                        "io_capture": {
+                            "capture_errors": [],
+                            "turns": [
+                                {
+                                    "turn": 1,
+                                    "parsed_mode": None,
+                                    "human_inputs": [
+                                        {
+                                            "system_prompt": "Use <reasoning>...</reasoning> and never say [Walk].",
+                                            "user_prompt": "Respond with $silent$ or $interrupt$ <text> (no fridge_dszchb_0).",
+                                            "spoken": "Avoid <glass_spiked> (1).",
+                                        }
+                                    ],
+                                },
+                                {"turn": 2, "parsed_mode": "silence"},
+                            ],
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            flags = audit_v2_batch.audit_roots([root], check_cfr=False, require_av=False)["episodes"][0]["bug_flags"]
+            self.assertIn("supervisor_id_leaks(2)", flags)
+            self.assertIn("unannotated_aborted_turns(1:[1])", flags)
+
 
 if __name__ == "__main__":
     unittest.main()

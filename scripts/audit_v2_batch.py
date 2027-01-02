@@ -433,7 +433,11 @@ def audit_episode(
     seen_iv: set[Any] = set()
     last_turn_num = max((int(t.get("turn", -1)) for t in io_turns if type(t.get("turn")) is int), default=-1)
     aborted_ticks_from_counters: set[int] = set()
-    for row in (counters.get("latency_barge_ins") or []) + (counters.get("latency_self_aborts") or []):
+    for row in (
+        (counters.get("latency_barge_ins") or [])
+        + (counters.get("latency_self_aborts") or [])
+        + (counters.get("latency_superseded") or [])
+    ):
         if isinstance(row, dict) and type(row.get("dispatched_at_tick")) is int:
             aborted_ticks_from_counters.add(int(row["dispatched_at_tick"]))
 
@@ -646,6 +650,21 @@ def audit_episode(
             flags.append(f"nl_prompt_leaks({nl_prompt_leaks})")
         if nl_rubric_or_pose_leaks > 0:
             flags.append(f"nl_rubric_or_pose_leak({nl_rubric_or_pose_leaks})")
+        if role_mode == "embodied_assistant":
+            sup_leaks = 0
+            for t in io_turns:
+                for hi in (t.get("human_inputs") or ()):
+                    if not isinstance(hi, dict):
+                        continue
+                    sp_hits = find_sim_id_leaks(str(hi.get("spoken") or ""))
+                    if sp_hits:
+                        sup_leaks += len(sp_hits)
+                    for pk in ("system_prompt", "user_prompt"):
+                        for h in find_sim_id_leaks(str(hi.get(pk) or "")):
+                            if h.startswith(("hash_key:", "pseudo_id:", "objlist_header:", "guard_enum:")):
+                                sup_leaks += 1
+            if sup_leaks > 0:
+                flags.append(f"supervisor_id_leaks({sup_leaks})")
 
     if role_mode == "embodied_assistant":
         aud = counters.get("audio")
