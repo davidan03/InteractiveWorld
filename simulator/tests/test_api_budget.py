@@ -50,6 +50,17 @@ class ApiBudgetTest(unittest.TestCase):
         self.assertEqual(pricing_for_model("gpt-6.3-astra"), (8.00, 0.40, 40.00))
         self.assertEqual(pricing_for_model("gpt-6-astra"), (8.00, 0.40, 40.00))
         self.assertEqual(pricing_for_model("gpt-6.1-sol"), (2.50, 0.625, 15.00))
+        self.assertEqual(pricing_for_model("Qwen/Qwen4-35B-A3B"), (0.12, 0.012, 0.96))
+        self.assertEqual(pricing_for_model("Qwen/Qwen3.5-4B"), (0.10, 0.02, 0.50))
+        self.assertEqual(
+            pricing_for_model("nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16"),
+            (0.57, 0.114, 1.44),
+        )
+        self.assertEqual(
+            pricing_for_model("deepseek-ai/DeepSeek-V4.1-Flash-1214:peft:262144"),
+            (0.35, 0.035, 1.40),
+        )
+        self.assertEqual(pricing_for_model("moonshotai/Kimi-K2.6"), (2.205, 0.441, 5.49))
         self.assertEqual(pricing_for_model("unknown-frontier-model"), (2.50, 0.625, 10.00))
 
         # OpenAI usage with cached tokens

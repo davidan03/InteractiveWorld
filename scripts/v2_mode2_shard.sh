@@ -47,6 +47,13 @@ else
   export ASSISTANT_TOKENS="${ASSISTANT_TOKENS:-0}"
   export ASSISTANT_FRAME_CAP="${ASSISTANT_FRAME_CAP:-32}"
 fi
+export ASSISTANT_BASE_URL="${ASSISTANT_BASE_URL:-}"
+export ASSISTANT_API_KEY_ENV="${ASSISTANT_API_KEY_ENV:-}"
+export HUMAN_BASE_URL="${HUMAN_BASE_URL:-}"
+export HUMAN_API_KEY_ENV="${HUMAN_API_KEY_ENV:-}"
+export HUMAN_REACTION_MODE="${HUMAN_REACTION_MODE:-}"
+export HUMAN_REACTION_S="${HUMAN_REACTION_S:-}"
+export HUMAN_REACTION_MAX_S="${HUMAN_REACTION_MAX_S:-}"
 export SUPERVISOR_VIEW="${SUPERVISOR_VIEW:-tpv}"
 export ASSISTANT_OBJECT_INTERFACE="${ASSISTANT_OBJECT_INTERFACE:-nl_id_free}"
 export ASSISTANT_POLL_INTERVAL_S="${ASSISTANT_POLL_INTERVAL_S:-}"
@@ -114,7 +121,9 @@ trap 'on_exit' EXIT
   "${ASSISTANT_PROVIDER}" "${ASSISTANT_MODEL}" "${ASSISTANT_TOKENS}" "${ASSISTANT_FRAME_CAP}" \
   "${HUMAN_PROVIDER}" "${HUMAN_MODEL}" \
   "${SUPERVISOR_VIEW}" "${ASSISTANT_OBJECT_INTERFACE}" "${ASSISTANT_POLL_INTERVAL_S}" "${PERSONA}" "${HUMAN_POLICY_MODE}" \
-  "${VIDEO_MODE}" "${DUPLEX_MODE}" "${IO_CAPTURE}" "${N_ROLLOUTS}" "${SEED}" "${LOCAL_VLLM_MODEL_PATH}" "${VLLM_URL}" -- "${PASS_ARGS[@]}" <<'PY'
+  "${VIDEO_MODE}" "${DUPLEX_MODE}" "${IO_CAPTURE}" "${N_ROLLOUTS}" "${SEED}" "${LOCAL_VLLM_MODEL_PATH}" "${VLLM_URL}" \
+  "${ASSISTANT_BASE_URL}" "${ASSISTANT_API_KEY_ENV}" "${HUMAN_BASE_URL}" "${HUMAN_API_KEY_ENV}" \
+  "${HUMAN_REACTION_MODE}" "${HUMAN_REACTION_S}" "${HUMAN_REACTION_MAX_S}" -- "${PASS_ARGS[@]}" <<'PY'
 import json, math, sys
 argv = sys.argv[1:]
 sep = argv.index("--")
@@ -123,7 +132,9 @@ fixed, extra = argv[:sep], argv[sep + 1:]
     matrix_json, out_root, task_ids_s, stamp,
     a_prov, a_mod, a_toks, a_fcap, h_prov, h_mod,
     sup_view, a_obj_iface, a_poll_s, persona, h_pol, video_mode, duplex_mode, io_capture, n_rollouts_s, seed,
-    local_vllm_model, vllm_url
+    local_vllm_model, vllm_url,
+    a_base_url, a_key_env, h_base_url, h_key_env,
+    h_react_mode, h_react_s, h_react_max_s,
 ) = fixed
 
 if duplex_mode not in ("full_duplex", "turn_based"):
@@ -181,11 +192,40 @@ if a_poll_s != "":
         poll_args = ["--assistant-poll-interval-s", str(val)]
 
 a_url_args = []
-if a_prov == "openai-compatible" and local_vllm_model:
+if a_base_url:
+    a_url_args.extend(["--assistant-base-url", a_base_url])
+    if a_key_env:
+        a_url_args.extend(["--assistant-api-key-env", a_key_env])
+elif a_prov == "openai-compatible" and local_vllm_model:
     a_url_args = ["--assistant-base-url", vllm_url, "--assistant-api-key-env", "LOCAL_VLLM_DUMMY_KEY"]
 h_url_args = []
-if h_prov == "openai-compatible" and local_vllm_model:
+if h_base_url:
+    h_url_args.extend(["--human-base-url", h_base_url])
+    if h_key_env:
+        h_url_args.extend(["--human-api-key-env", h_key_env])
+elif h_prov == "openai-compatible" and local_vllm_model:
     h_url_args = ["--human-base-url", vllm_url, "--human-api-key-env", "LOCAL_VLLM_DUMMY_KEY"]
+
+h_react_args = []
+if h_react_mode:
+    if h_react_mode not in ("off", "fixed", "measured", "persona"):
+        sys.stderr.write(f"ERROR: HUMAN_REACTION_MODE must be off/fixed/measured/persona (got {h_react_mode!r})\n")
+        sys.exit(2)
+    h_react_args.extend(["--human-reaction-mode", h_react_mode])
+for env_name, flag, raw_v in (
+    ("HUMAN_REACTION_S", "--human-reaction-s", h_react_s),
+    ("HUMAN_REACTION_MAX_S", "--human-reaction-max-s", h_react_max_s),
+):
+    if raw_v != "":
+        try:
+            fv = float(raw_v)
+        except ValueError:
+            sys.stderr.write(f"ERROR: {env_name} must be finite >= 0 (got {raw_v!r})\n")
+            sys.exit(2)
+        if not math.isfinite(fv) or fv < 0.0:
+            sys.stderr.write(f"ERROR: {env_name} must be finite >= 0 (got {raw_v!r})\n")
+            sys.exit(2)
+        h_react_args.extend([flag, str(fv)])
 
 common = [
     "--assistant", "model",
@@ -223,6 +263,7 @@ base_arm_extra = [
     "--max-sim-time-s", "0.0",
     *persona_args,
     *policy_args,
+    *h_react_args,
 ]
 
 arms = []

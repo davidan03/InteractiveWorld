@@ -58,6 +58,19 @@ MODEL_PRICING_PER_1M_USD: dict[str, tuple[float, float, float]] = {
     "gemini-2.0-flash": (0.10, 0.025, 0.40),
     "gemini-1.5-pro": (1.25, 0.3125, 5.00),
     "gemini-1.5-flash": (0.075, 0.01875, 0.30),
+    # Tinker multimodal models (verified from tinker-docs.thinkingmachines.ai/tinker/models.json)
+    "qwen3.5-4b": (0.10, 0.02, 0.50),
+    "qwen3.5-9b": (0.30, 0.06, 0.807),
+    "qwen4-35b-a3b": (0.12, 0.012, 0.96),
+    "qwen3.5-397b-a17b": (1.65, 0.33, 7.50),
+    "nvidia-nemotron-3.5-super-vl-120b-a12b": (0.57, 0.114, 1.44),
+    "deepseek-v4.1-flash-1214": (0.35, 0.035, 1.40),
+    "deepseek-v4.1-flash-1017": (0.35, 0.035, 1.40),
+    "deepseek-v4.1-flash": (0.60, 0.12, 3.60),
+    "glm-5.3-flash": (0.60, 0.12, 1.40),
+    "kimi-k2.6": (2.205, 0.441, 5.49),
+    "kimi-k3.1-pro": (4.00, 0.80, 15.00),
+    "inkling-small": (0.58, 0.116, 1.44),
 }
 
 _MEM_LOCK = threading.Lock()

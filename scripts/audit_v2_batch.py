@@ -238,6 +238,20 @@ def _delta_mcr(payload: dict[str, Any]) -> float:
     if isinstance(rel, dict) and isinstance(rel.get("delta_mcr"), (int, float)):
         return float(rel["delta_mcr"])
     tg = payload.get("task_goal") or {}
+    if tg.get("verification_points_define_success") and isinstance(
+        tg.get("verification_points"), list
+    ):
+        vps = [vp for vp in tg["verification_points"] if isinstance(vp, dict)]
+        ach_vps = [
+            vp
+            for vp in vps
+            if str(vp.get("pred") or vp.get("predicate") or "").strip().lower()
+            not in {"unmoved", "closed"}
+            and str(vp.get("kind") or "").strip().lower() != "world_state_not"
+        ]
+        target_vps = ach_vps or vps
+        if target_vps:
+            return sum(1 for vp in target_vps if vp.get("ok") is True) / len(target_vps)
     shared = tg.get("shared_score")
     if isinstance(shared, dict) and isinstance(shared.get("progress"), (int, float)):
         return float(shared["progress"])
@@ -707,8 +721,31 @@ def audit_episode(
         ):
             flags.append(f"env_steps_actions_mismatch(env={n_env_steps},timed={n_timed})")
 
-    shared_sc = (ev.get("task_goal") or {}).get("shared_score") or {}
-    if (
+    tg_ev = ev.get("task_goal") or {}
+    shared_sc = tg_ev.get("shared_score") or {}
+    if tg_ev.get("verification_points_define_success") and isinstance(
+        tg_ev.get("verification_points"), list
+    ):
+        vps = [vp for vp in tg_ev["verification_points"] if isinstance(vp, dict)]
+        ach_vps = [
+            vp
+            for vp in vps
+            if str(vp.get("pred") or vp.get("predicate") or "").strip().lower()
+            not in {"unmoved", "closed"}
+            and str(vp.get("kind") or "").strip().lower() != "world_state_not"
+        ]
+        prohib_n = len(vps) - len(ach_vps)
+        if ach_vps:
+            ok_ach = sum(1 for vp in ach_vps if vp.get("ok") is True)
+            sub_goals_display = (
+                f"{ok_ach}/{len(ach_vps)}(+{prohib_n}excl)"
+                if prohib_n > 0
+                else f"{ok_ach}/{len(ach_vps)}"
+            )
+        else:
+            ok_all = sum(1 for vp in vps if vp.get("ok") is True)
+            sub_goals_display = f"{ok_all}/{len(vps)}" if vps else "—"
+    elif (
         isinstance(shared_sc, dict)
         and isinstance(shared_sc.get("n_achievements"), int)
         and isinstance(shared_sc.get("n_achievements_ok"), int)

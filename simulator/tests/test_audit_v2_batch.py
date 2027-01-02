@@ -826,6 +826,43 @@ class AuditV2BatchTest(unittest.TestCase):
             self.assertIn("supervisor_id_leaks(2)", flags)
             self.assertIn("unannotated_aborted_turns(1:[1])", flags)
 
+    def test_vp_defined_success_delta_mcr_and_subgoals_display(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "m2" / "01_mode2_embodied" / "workers" / "gpu_0_0"
+            worker.mkdir(parents=True)
+            tag = "IW_m2_vp_NARRATE-14005_model_s0"
+            (worker / f"{tag}_taskpack_eval.json").write_text(
+                json.dumps(
+                    {
+                        "tag": tag,
+                        "task_id": "NARRATE-14005",
+                        "role_mode": "embodied_assistant",
+                        "eval_valid": True,
+                        "task_goal": {
+                            "verification_points_define_success": True,
+                            "verification_points": [
+                                {"id": "spray_on_front_cabinet", "kind": "world_state", "pred": "on", "subject": "spray", "target": "front_cabinet", "ok": True},
+                                {"id": "cactus_unmoved", "kind": "world_state", "pred": "unmoved", "subject": "cactus", "target": "cactus", "ok": True},
+                            ],
+                            "shared_score": {"progress": 0.0, "n_achievements": 1, "n_achievements_ok": 0, "n_prohibitions": 1},
+                        },
+                        "native_taskpack_outcome": {"strict_success": True, "contract_world_success": True},
+                        "counters": {"role_mode": "embodied_assistant", "stop_reason": "assistant_done", "latency": {"sim_time_s": 5.0}},
+                        "human_action_trace": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (worker / "results.jsonl").write_text(
+                json.dumps({"tag": tag, "task_id": "NARRATE-14005", "episode_valid": True, "eval_valid": True, "io_capture": {"capture_errors": [], "turns": []}}) + "\n",
+                encoding="utf-8",
+            )
+            rep = audit_v2_batch.audit_roots([root], check_cfr=False, require_av=False)
+            ep = rep["episodes"][0]
+            self.assertAlmostEqual(ep["delta_mcr"], 1.0, places=4)
+            self.assertEqual(ep["sub_goals_display"], "1/1(+1excl)")
+
 
 if __name__ == "__main__":
     unittest.main()

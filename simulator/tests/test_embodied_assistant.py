@@ -4380,6 +4380,20 @@ class EmbodiedAssistantTest(unittest.TestCase):
         self.assertIn("put the spray bottle in the bedroom on the front cabinet in the bedroom", sup_goal.lower())
         self.assertIn("leave the cactus in the bedroom untouched", sup_goal.lower())
 
+    def test_mode2_decoupled_human_reaction_mode_overrides_cloud_rtt(self) -> None:
+        from simulator.interaction.latency import LatencyConfig, SimulationClock
+
+        clk = SimulationClock(
+            LatencyConfig(
+                mode="measured",
+                human_reaction_mode="fixed",
+                human_reaction_s=0.8,
+            )
+        )
+        # Assistant still uses raw measured latency (5.0s), while human reaction stays at 0.8s.
+        self.assertAlmostEqual(clk.compute_inference_delay_s(5.0), 5.0, places=4)
+        self.assertAlmostEqual(clk.compute_human_reaction_s(5.0), 0.8, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

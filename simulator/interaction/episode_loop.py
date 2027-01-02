@@ -7143,7 +7143,15 @@ def _run_embodied_assistant_episode_impl(
                     str(sup_out["say"]), speaker="human", tick=tick
                 )
                 if sim_clock.enabled:
-                    sup_delay_s = sim_clock.compute_inference_delay_s(sup_gen_s)
+                    if sim_clock.config.human_reaction_mode != "off":
+                        sup_delay_s = sim_clock.compute_human_reaction_s(
+                            sup_gen_s,
+                            persona_speed=float(
+                                getattr(human_persona, "kokoro_speed", 1.0) or 1.0
+                            ),
+                        )
+                    else:
+                        sup_delay_s = sim_clock.compute_inference_delay_s(sup_gen_s)
                     if _is_turn_based_mode2:
                         if sim_clock.has_in_flight:
                             sim_clock.advance_for_idle_wait()
