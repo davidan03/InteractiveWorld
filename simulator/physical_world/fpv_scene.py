@@ -179,6 +179,49 @@ def set_world_pose(
     xform.SetXformOpOrder([t_op, o_op, s_op] + _extras)
 
 
+def _rot3_to_quat_wxyz(r) -> tuple[float, float, float, float]:
+    tr = float(r[0, 0] + r[1, 1] + r[2, 2])
+    if tr > 0.0:
+        s = float((tr + 1.0) ** 0.5) * 2.0
+        return (0.25 * s, float(r[2, 1] - r[1, 2]) / s, float(r[0, 2] - r[2, 0]) / s, float(r[1, 0] - r[0, 1]) / s)
+    if r[0, 0] > r[1, 1] and r[0, 0] > r[2, 2]:
+        s = float((1.0 + r[0, 0] - r[1, 1] - r[2, 2]) ** 0.5) * 2.0
+        return (float(r[2, 1] - r[1, 2]) / s, 0.25 * s, float(r[0, 1] + r[1, 0]) / s, float(r[0, 2] + r[2, 0]) / s)
+    if r[1, 1] > r[2, 2]:
+        s = float((1.0 + r[1, 1] - r[0, 0] - r[2, 2]) ** 0.5) * 2.0
+        return (float(r[0, 2] - r[2, 0]) / s, float(r[0, 1] + r[1, 0]) / s, 0.25 * s, float(r[1, 2] + r[2, 1]) / s)
+    s = float((1.0 + r[2, 2] - r[0, 0] - r[1, 1]) ** 0.5) * 2.0
+    return (float(r[1, 0] - r[0, 1]) / s, float(r[0, 2] + r[2, 0]) / s, float(r[1, 2] + r[2, 1]) / s, 0.25 * s)
+
+
+def set_world_pose_matrix(prim: "Usd.Prim", col_mat4) -> None:
+    """Write a column-vector 4x4 world transform using TRS ops so PhysX stays synced."""
+    import numpy as np
+
+    m = np.asarray(col_mat4, dtype=np.float64)
+    if m.shape != (4, 4):
+        raise ValueError(f"expected 4x4 matrix, got {m.shape}")
+    pos = (float(m[0, 3]), float(m[1, 3]), float(m[2, 3]))
+    rot = m[:3, :3]
+    sx = float(np.linalg.norm(rot[:, 0]))
+    sy = float(np.linalg.norm(rot[:, 1]))
+    sz = float(np.linalg.norm(rot[:, 2]))
+    if min(sx, sy, sz) <= 1e-12:
+        raise ValueError(f"degenerate scale in transform matrix: {(sx, sy, sz)}")
+    scale = (sx, sy, sz)
+    r_unit = np.column_stack((rot[:, 0] / sx, rot[:, 1] / sy, rot[:, 2] / sz))
+    # Polar-style orthonormalize (handles tiny shear) via SVD
+    u, _sv, vt = np.linalg.svd(r_unit)
+    r_ortho = u @ vt
+    if float(np.linalg.det(r_ortho)) < 0.0:
+        u[:, -1] *= -1.0
+        r_ortho = u @ vt
+    q = _rot3_to_quat_wxyz(r_ortho)
+    qn = float(sum(x * x for x in q) ** 0.5)
+    quat_wxyz = tuple(float(x / qn) for x in q)
+    set_world_pose(prim, pos, quat_wxyz=quat_wxyz, scale=scale)
+
+
 def _is_single_precision(op) -> bool:
     """True if the xform op's value typeName is single-precision (float), so we must Set float types."""
     try:

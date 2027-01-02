@@ -965,14 +965,7 @@ def _resettle_object(
     if rest_array.shape == (4, 4):
         release_pose = rest_array.copy()
         release_pose[:3, 3] = release_xyz
-        previous_path = getattr(rig, "_obj_path", _DEFAULT_OBJ)
-        previous_xform = getattr(rig, "_obj_xf", None)
-        try:
-            rig._obj_path = path
-            core.set_object_world(rig, release_pose)
-        finally:
-            rig._obj_path = previous_path
-            rig._obj_xf = previous_xform
+        fpv_scene.set_world_pose_matrix(prim, release_pose)
     elif path == _DEFAULT_OBJ:
         core.place_obj_resting(rig, np.asarray(release_xyz, dtype=np.float64))
     else:

@@ -244,14 +244,7 @@ def _restore(ph, stage, rig, core, path: str, rest_value, rest_xyz) -> None:
         return
     rest_array = np.asarray(rest_value, dtype=np.float64)
     if rest_array.shape == (4, 4):
-        previous_path = getattr(rig, "_obj_path", "/World/Obj")
-        previous_xform = getattr(rig, "_obj_xf", None)
-        try:
-            rig._obj_path = path
-            core.set_object_world(rig, rest_array.copy())
-        finally:
-            rig._obj_path = previous_path
-            rig._obj_xf = previous_xform
+        fpv_scene.set_world_pose_matrix(prim, rest_array)
     elif path == "/World/Obj":
         core.place_obj_resting(rig, np.asarray(rest_xyz, dtype=np.float64))
     else:

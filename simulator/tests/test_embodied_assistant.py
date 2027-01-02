@@ -4075,6 +4075,108 @@ class EmbodiedAssistantTest(unittest.TestCase):
                 except ValueError:
                     pass
 
+    def test_resettle_and_restore_use_trs_not_make_matrix_xform(self) -> None:
+        import math
+        import sys
+        import types
+        from unittest import mock
+
+        pw_dir = str(Path(__file__).resolve().parents[1] / "physical_world")
+        added = pw_dir not in sys.path
+        if added:
+            sys.path.insert(0, pw_dir)
+        try:
+            try:
+                import numpy as np
+                import action_check
+                import fpv_scene
+                from simulator.environment import settle_guard
+            except ModuleNotFoundError as exc:
+                self.skipTest(f"numpy/physical_world unavailable in this env: {exc}")
+
+            yaw = math.radians(35.0)
+            c, s = math.cos(yaw), math.sin(yaw)
+            sx, sy, sz = 1.2, 0.8, 1.5
+            mat = np.array(
+                [
+                    [c * sx, -s * sy, 0.0, 2.5],
+                    [s * sx, c * sy, 0.0, -1.25],
+                    [0.0, 0.0, sz, 0.98],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                dtype=np.float64,
+            )
+            captured_trs: list[tuple] = []
+            with mock.patch.object(
+                fpv_scene,
+                "set_world_pose",
+                side_effect=lambda _prim, pos, quat_wxyz=None, scale=None: captured_trs.append(
+                    (pos, quat_wxyz, scale)
+                ),
+            ):
+                fpv_scene.set_world_pose_matrix(object(), mat)
+                # Also verify 180-deg flip branch (trace <= 0)
+                mat_180 = np.diag([-1.0, -1.0, 1.0, 1.0])
+                mat_180[:3, 3] = [0.1, 0.2, 0.3]
+                fpv_scene.set_world_pose_matrix(object(), mat_180)
+            self.assertEqual(len(captured_trs), 2)
+            pos, quat_wxyz, scale = captured_trs[0]
+            self.assertEqual(pos, (2.5, -1.25, 0.98))
+            self.assertAlmostEqual(scale[0], sx, places=6)
+            self.assertAlmostEqual(scale[1], sy, places=6)
+            self.assertAlmostEqual(scale[2], sz, places=6)
+            q_expected = (math.cos(yaw / 2.0), 0.0, 0.0, math.sin(yaw / 2.0))
+            dot = abs(sum(a * b for a, b in zip(quat_wxyz, q_expected)))
+            self.assertAlmostEqual(dot, 1.0, places=6)
+            _, q180, s180 = captured_trs[1]
+            self.assertEqual(s180, (1.0, 1.0, 1.0))
+            self.assertAlmostEqual(abs(q180[3]), 1.0, places=6)
+
+            class _FakePrim:
+                def IsValid(self) -> bool:
+                    return True
+
+            class _FakeStage:
+                def GetPrimAtPath(self, _path: str) -> _FakePrim:
+                    return _FakePrim()
+
+            fake_ph = types.SimpleNamespace(
+                set_rigid_kinematic=lambda *_a, **_kw: None,
+                zero_body_velocity=lambda *_a, **_kw: "ok",
+                release_to_dynamic=lambda *_a, **_kw: None,
+            )
+            fake_core = types.SimpleNamespace(
+                set_object_world=mock.MagicMock(side_effect=AssertionError("must not call set_object_world")),
+            )
+            fake_ophys = types.SimpleNamespace(
+                settle_bodies=lambda *_a, **_kw: {"/World/Obj_vodka": ((2.5, -1.25, 0.98), 10.0, True)},
+            )
+            matrix_calls: list[np.ndarray] = []
+            with (
+                mock.patch.dict(sys.modules, {"object_physics": fake_ophys}),
+                mock.patch.object(
+                    fpv_scene,
+                    "set_world_pose_matrix",
+                    side_effect=lambda _prim, m: matrix_calls.append(np.array(m, copy=True)),
+                ),
+            ):
+                action_check._resettle_object(
+                    fake_ph, _FakeStage(), types.SimpleNamespace(), fake_core, None, "/World/Obj_vodka", mat
+                )
+                settle_guard._restore(
+                    fake_ph, _FakeStage(), types.SimpleNamespace(), fake_core, "/World/Obj_vodka", mat, mat[:3, 3]
+                )
+            self.assertEqual(len(matrix_calls), 2)
+            self.assertAlmostEqual(matrix_calls[0][2, 3], 0.98 + action_check._RELEASE_CLEARANCE_M, places=6)
+            self.assertAlmostEqual(matrix_calls[1][2, 3], 0.98, places=6)
+            fake_core.set_object_world.assert_not_called()
+        finally:
+            if added:
+                try:
+                    sys.path.remove(pw_dir)
+                except ValueError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()
