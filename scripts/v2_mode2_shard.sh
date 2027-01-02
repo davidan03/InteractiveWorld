@@ -154,6 +154,11 @@ if n_rollouts < 1:
     sys.stderr.write(f"ERROR: N_ROLLOUTS must be >= 1 (got {n_rollouts!r})\n")
     sys.exit(2)
 
+if io_capture not in ("", "auto", "off"):
+    sys.stderr.write(
+        f"ERROR: IO_CAPTURE must be one of '', 'auto', 'off' (got {io_capture!r})\n"
+    )
+    sys.exit(2)
 io_cap_args = []
 if io_capture:
     io_cap_args = ["--io-capture", io_capture]

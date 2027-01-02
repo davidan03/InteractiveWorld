@@ -3857,6 +3857,16 @@ class EmbodiedAssistantTest(unittest.TestCase):
         self.assertEqual(tb_extra[tb_extra.index("--action-chunk-s") + 1], "0.0")
         self.assertEqual(tb_extra[tb_extra.index("--manip-chunk-s") + 1], "0.0")
 
+        p_bad_io = subprocess.run(
+            ["bash", str(script), "--dry-run"],
+            env={**base_env, "IO_CAPTURE": "full"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_bad_io.returncode, 2)
+        self.assertIn("IO_CAPTURE", p_bad_io.stderr)
+
     def test_mode2_turn_based_waits_for_assistant_speech_before_supervisor_speaks(self) -> None:
         from simulator.interaction import episode_loop as bel
 
