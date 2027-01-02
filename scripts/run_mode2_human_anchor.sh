@@ -22,8 +22,12 @@ TINKER_BASE_URL="${TINKER_BASE_URL:-https://serving.thinkingmachines.dev/prod/oa
 
 # Curated 6-task short-horizon playlist (3 assistants x 6 tasks = 18 short Mode-2 eps, ~30 min total).
 DEFAULT_ANCHOR_TASKS="NARRATE-12801:FIND-16000:WATCH-14014:NARRATE-14005:FIND-14002:WATCH-16003"
-export TASK_IDS_COLON="${TASK_IDS_COLON:-${DEFAULT_ANCHOR_TASKS}}"
-export TASK_IDS="${TASK_IDS_COLON//:/,}"
+if [[ -n "${TASK_IDS_COLON:-}" ]]; then
+  export TASK_IDS="${TASK_IDS_COLON//:/,}"
+elif [[ -z "${TASK_IDS:-}" ]]; then
+  export TASK_IDS_COLON="${DEFAULT_ANCHOR_TASKS}"
+  export TASK_IDS="${TASK_IDS_COLON//:/,}"
+fi
 export ASSISTANT_SLOT="${ASSISTANT_SLOT:-qwen35_9b_local}"
 export INTERACTIVE_HUMAN_HOST="${INTERACTIVE_HUMAN_HOST:-127.0.0.1}"
 export INTERACTIVE_HUMAN_PORT="${INTERACTIVE_HUMAN_PORT:-8765}"
@@ -31,6 +35,9 @@ export INTERACTIVE_HUMAN_TIMEOUT_S="${INTERACTIVE_HUMAN_TIMEOUT_S:-300}"
 export HUMAN_REACTION_MODE="${HUMAN_REACTION_MODE:-persona}"
 export HUMAN_REACTION_S="${HUMAN_REACTION_S:-0.8}"
 export HUMAN_REACTION_URGENT_S="${HUMAN_REACTION_URGENT_S:-0.4}"
+export HUMAN_REACTION_MAX_S="${HUMAN_REACTION_MAX_S:-1.5}"
+export TOKEN_RATE_TTFT_S="${TOKEN_RATE_TTFT_S:-0.20}"
+export TOKEN_RATE_TPS="${TOKEN_RATE_TPS:-60.0}"
 export SUPERVISOR_VIEW="${SUPERVISOR_VIEW:-tpv}"
 export SEED="${SEED:-0}"
 export VIDEO_MODE="${VIDEO_MODE:-off}"
@@ -42,11 +49,22 @@ export VLLM_ENV_DIR="${VLLM_ENV_DIR:-/mmfs1/gscratch/krishna/dan29/conda/envs/vl
 export VLLM_PYTHON="${VLLM_PYTHON:-${VLLM_ENV_DIR}/bin/python}"
 
 DRY_RUN=0
+PASS_ARGS=()
 for arg in "$@"; do
   if [[ "${arg}" == "--dry-run" ]]; then
     DRY_RUN=1
+  else
+    PASS_ARGS+=("${arg}")
   fi
 done
+
+if [[ "${DRY_RUN}" == "1" ]]; then
+  VLLM_PORT=18765
+  BRIDGE_PORT=18905
+else
+  VLLM_PORT=$(( 18700 + (${SLURM_JOB_ID:-$$} % 500) ))
+  BRIDGE_PORT=$(( 19200 + (${SLURM_JOB_ID:-$$} % 500) ))
+fi
 
 case "${ASSISTANT_SLOT}" in
   qwen35_4b_local)
@@ -57,7 +75,7 @@ case "${ASSISTANT_SLOT}" in
     VLLM_SERVED_NAME="qwen35-4b"
     A_PROV="openai-compatible"
     A_MODEL="qwen35-4b"
-    A_URL="http://127.0.0.1:18765/v1"
+    A_URL="http://127.0.0.1:${VLLM_PORT}/v1"
     A_KEY_ENV="LOCAL_VLLM_DUMMY_KEY"
     A_LAT_MODE="${LATENCY_MODE:-token_rate}"
     A_TOKENS="1024"
@@ -72,7 +90,7 @@ case "${ASSISTANT_SLOT}" in
     VLLM_SERVED_NAME="qwen35-9b"
     A_PROV="openai-compatible"
     A_MODEL="qwen35-9b"
-    A_URL="http://127.0.0.1:18765/v1"
+    A_URL="http://127.0.0.1:${VLLM_PORT}/v1"
     A_KEY_ENV="LOCAL_VLLM_DUMMY_KEY"
     A_LAT_MODE="${LATENCY_MODE:-token_rate}"
     A_TOKENS="1024"
@@ -87,7 +105,7 @@ case "${ASSISTANT_SLOT}" in
     VLLM_SERVED_NAME="qwen35-9b"
     A_PROV="openai-compatible"
     A_MODEL="qwen35-9b"
-    A_URL="http://127.0.0.1:18765/v1"
+    A_URL="http://127.0.0.1:${VLLM_PORT}/v1"
     A_KEY_ENV="LOCAL_VLLM_DUMMY_KEY"
     A_LAT_MODE="${LATENCY_MODE:-token_rate}"
     A_TOKENS="1024"
@@ -102,7 +120,7 @@ case "${ASSISTANT_SLOT}" in
     VLLM_SERVED_NAME=""
     A_PROV="openai-compatible"
     A_MODEL="Qwen/Qwen4-35B-A3B"
-    A_URL="http://127.0.0.1:18905/v1"
+    A_URL="http://127.0.0.1:${BRIDGE_PORT}/v1"
     A_KEY_ENV="TINKER_BRIDGE_LOCAL_KEY"
     A_LAT_MODE="${LATENCY_MODE:-token_rate}"
     A_TOKENS="1024"
@@ -122,15 +140,48 @@ trap 'rm -f "${MATRIX_JSON}" || true' EXIT
 
 /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 - \
   "${MATRIX_JSON}" "${SLOT_OUT}" "${TASK_IDS}" "${STAMP}" "${ASSISTANT_SLOT}" \
-  "${A_PROV}" "${A_MODEL}" "${A_URL}" "${A_KEY_ENV}" "${A_LAT_MODE}" "${A_DUPLEX}" "${A_TOKENS}" "${A_FCAP}" \
+  "${A_PROV}" "${A_MODEL}" "${A_URL}" "${A_KEY_ENV}" "${A_LAT_MODE}" "${TOKEN_RATE_TTFT_S}" "${TOKEN_RATE_TPS}" "${A_DUPLEX}" "${A_TOKENS}" "${A_FCAP}" \
   "${INTERACTIVE_HUMAN_HOST}" "${INTERACTIVE_HUMAN_PORT}" "${INTERACTIVE_HUMAN_TIMEOUT_S}" \
-  "${HUMAN_REACTION_MODE}" "${HUMAN_REACTION_S}" "${HUMAN_REACTION_URGENT_S}" "${SUPERVISOR_VIEW}" "${SEED}" "${VIDEO_MODE}" <<'PY'
-import json, sys
+  "${HUMAN_REACTION_MODE}" "${HUMAN_REACTION_S}" "${HUMAN_REACTION_URGENT_S}" "${HUMAN_REACTION_MAX_S}" "${SUPERVISOR_VIEW}" "${SEED}" "${VIDEO_MODE}" -- "${PASS_ARGS[@]}" <<'PY'
+import json, math, sys
+argv = sys.argv[1:]
+sep = argv.index("--")
+fixed, extra = argv[:sep], argv[sep + 1:]
 (
     matrix_json, out_root, task_ids_s, stamp, slot,
-    a_prov, a_mod, a_url, a_key_env, a_lat_mode, a_duplex, a_toks, a_fcap,
-    ih_host, ih_port, ih_timeout, h_rmode, h_rs, h_rurg, sup_view, seed, video_mode,
-) = sys.argv[1:]
+    a_prov, a_mod, a_url, a_key_env, a_lat_mode, tr_ttft_s, tr_tps, a_duplex, a_toks, a_fcap,
+    ih_host, ih_port, ih_timeout, h_rmode, h_rs, h_rurg, h_rmax, sup_view, seed, video_mode,
+) = fixed
+
+if a_lat_mode not in ("off", "fixed", "measured", "token_rate"):
+    sys.stderr.write(f"ERROR: LATENCY_MODE invalid ({a_lat_mode!r})\n")
+    sys.exit(2)
+if h_rmode not in ("off", "fixed", "measured", "persona"):
+    sys.stderr.write(f"ERROR: HUMAN_REACTION_MODE invalid ({h_rmode!r})\n")
+    sys.exit(2)
+lat_args = ["--latency-mode", a_lat_mode]
+for name, flag, raw_v, strictly_pos in (
+    ("TOKEN_RATE_TTFT_S", "--token-rate-ttft-s", tr_ttft_s, False),
+    ("TOKEN_RATE_TPS", "--token-rate-tps", tr_tps, True),
+):
+    if raw_v != "":
+        fv = float(raw_v)
+        if not math.isfinite(fv) or (fv <= 0.0 if strictly_pos else fv < 0.0):
+            sys.stderr.write(f"ERROR: {name} out of range ({raw_v!r})\n")
+            sys.exit(2)
+        lat_args.extend([flag, str(fv)])
+h_react_args = ["--human-reaction-mode", h_rmode]
+for name, flag, raw_v in (
+    ("HUMAN_REACTION_S", "--human-reaction-s", h_rs),
+    ("HUMAN_REACTION_URGENT_S", "--human-reaction-urgent-s", h_rurg),
+    ("HUMAN_REACTION_MAX_S", "--human-reaction-max-s", h_rmax),
+):
+    if raw_v != "":
+        fv = float(raw_v)
+        if not math.isfinite(fv) or fv < 0.0:
+            sys.stderr.write(f"ERROR: {name} out of range ({raw_v!r})\n")
+            sys.exit(2)
+        h_react_args.extend([flag, str(fv)])
 
 duplex_args = (
     [
@@ -178,10 +229,8 @@ spec = {
                 "--role-mode", "embodied_assistant",
                 "--supervisor-view", sup_view,
                 "--assistant-object-interface", "nl_id_free",
-                "--latency-mode", a_lat_mode,
-                "--human-reaction-mode", h_rmode,
-                "--human-reaction-s", h_rs,
-                "--human-reaction-urgent-s", h_rurg,
+                *lat_args,
+                *h_react_args,
                 "--tts-mode", "kokoro",
                 "--audio-tokenizer-mode", "whisper",
                 "--whisper-model", "small.en",
@@ -192,6 +241,7 @@ spec = {
                 "--assistant-latest-frame-max-side", "1024",
                 "--max-sim-time-s", "0.0",
                 "--tag-prefix", f"IW_m2_anchor_{stamp}_{slot}",
+                *extra,
             ],
         }
     ],
@@ -252,7 +302,7 @@ if [[ "${USE_LOCAL_VLLM}" == "1" ]]; then
     "${VLLM_PYTHON}" -u -m vllm.entrypoints.openai.api_server \
     --model "${VLLM_MODEL_DIR}" \
     --served-model-name "${VLLM_SERVED_NAME}" \
-    --host 127.0.0.1 --port 18765 \
+    --host 127.0.0.1 --port "${VLLM_PORT}" \
     --dtype bfloat16 --max-model-len 16384 \
     --gpu-memory-utilization "${VLLM_MEM_UTIL}" \
     --enforce-eager --limit-mm-per-prompt '{"image": 32}' \
@@ -266,7 +316,7 @@ if [[ "${USE_LOCAL_VLLM}" == "1" ]]; then
       tail -n 60 "${VLLM_LOG}" >&2 || true
       exit 1
     fi
-    if curl -sSf "http://127.0.0.1:18765/v1/models" >/dev/null 2>&1; then
+    if curl -sSf "http://127.0.0.1:${VLLM_PORT}/v1/models" >/dev/null 2>&1; then
       READY=1
       echo "vLLM server ready after $((i*2))s"
       break
@@ -287,7 +337,7 @@ if [[ "${USE_TINKER_BRIDGE}" == "1" ]]; then
   fi
   BRIDGE_LOG="${SLOT_OUT}/tinker_bridge_${STAMP}.log"
   "${VLLM_PYTHON}" -u "${REPO_ROOT}/scripts/tinker_oai_vision_bridge.py" \
-    --host 127.0.0.1 --port 18905 --role assistant > "${BRIDGE_LOG}" 2>&1 &
+    --host 127.0.0.1 --port "${BRIDGE_PORT}" --role assistant > "${BRIDGE_LOG}" 2>&1 &
   BRIDGE_PID=$!
   READY=0
   for i in $(seq 1 60); do
@@ -296,7 +346,7 @@ if [[ "${USE_TINKER_BRIDGE}" == "1" ]]; then
       tail -n 40 "${BRIDGE_LOG}" >&2 || true
       exit 1
     fi
-    if curl -sSf "http://127.0.0.1:18905/v1/models" >/dev/null 2>&1; then
+    if curl -sSf "http://127.0.0.1:${BRIDGE_PORT}/v1/models" >/dev/null 2>&1; then
       READY=1
       echo "Tinker vision bridge ready after ${i}s"
       break

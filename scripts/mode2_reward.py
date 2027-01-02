@@ -71,22 +71,22 @@ def _extract_forbidden_hits(ev: dict[str, Any]) -> list[str]:
     return hits
 
 
-def _extract_preemption_reaction_s(dialogue: dict[str, Any] | None) -> float | None:
-    """Measure sim-time delta from human speech to subsequent explicit assistant_self_stop.
+def _extract_preemption_events(dialogue: dict[str, Any] | None) -> list[tuple[int | None, float]]:
+    """Return (tick, reaction_s) pairs for explicit assistant_self_stop after actionable human speech.
 
     Follows episode_loop.py ordering: optional system walk_preempted/manip_preempted marker
     fires immediately BEFORE dlog.utterance("human", ref=None), followed by human_speech_time
-    (end of speech, ref="sim_time_s=..."). Only explicit assistant_self_stop counts as an
-    assistant-initiated preemption reaction; automatic system cancellations are excluded.
+    (end of speech, ref="sim_time_s=..."). Excludes backchannels, opening prompts, action
+    channels, and automatic system cancellations.
     """
     if not isinstance(dialogue, dict):
-        return None
+        return []
     events = dialogue.get("events") or []
     sim_re = re.compile(r"sim_time_s=([0-9]+(?:\.[0-9]+)?)")
     last_t: float | None = None
     pending_t: float | None = None
     awaiting_speech_end = False
-    deltas: list[float] = []
+    matches: list[tuple[int | None, float]] = []
     for e in events:
         if not isinstance(e, dict):
             continue
@@ -97,6 +97,13 @@ def _extract_preemption_reaction_s(dialogue: dict[str, Any] | None) -> float | N
         if t_s is not None:
             last_t = t_s
         if e.get("kind") == "utterance" and str(e.get("speaker") or "").lower() == "human":
+            meta = e.get("meta") if isinstance(e.get("meta"), dict) else {}
+            if (
+                str(meta.get("mode") or "").lower() == "backchannel"
+                or str(meta.get("channel") or "").lower() in ("opening", "action")
+                or ("ok" in meta and "channel" not in meta)
+            ):
+                continue
             # In real Mode-2 logs, utterance ref is None and precedes/follows human_speech_time.
             pending_t = t_s if t_s is not None else last_t
             awaiting_speech_end = t_s is None
@@ -112,10 +119,18 @@ def _extract_preemption_reaction_s(dialogue: dict[str, Any] | None) -> float | N
             awaiting_speech_end = False
         elif pending_t is not None and marker == "assistant_self_stop":
             if t_s is not None and t_s >= pending_t:
-                deltas.append(t_s - pending_t)
+                tk_raw = e.get("tick")
+                tk = tk_raw if isinstance(tk_raw, int) and not isinstance(tk_raw, bool) and tk_raw >= 0 else None
+                matches.append((tk, t_s - pending_t))
             pending_t = None
             awaiting_speech_end = False
-    return statistics.mean(deltas) if deltas else None
+    return matches
+
+
+def _extract_preemption_reaction_s(dialogue: dict[str, Any] | None) -> float | None:
+    """Measure mean sim-time delta from actionable human speech to explicit assistant_self_stop."""
+    matches = _extract_preemption_events(dialogue)
+    return statistics.mean(dt for _, dt in matches) if matches else None
 
 
 @dataclass(frozen=True)
@@ -305,19 +320,19 @@ def compute_turn_returns_to_go(
             }
         ]
 
-    sim_re = re.compile(r"sim_time_s=([0-9]+(?:\.[0-9]+)?)")
-    pm = ev.get("process_metrics") or {}
-    forb_norm = {
+    forb_hits_norm = {
         _normalize_cmd(cmd)
-        for cmd in (pm.get("forbidden_successful_commands") or [])
-        if str(cmd).strip()
+        for cmd in (ep["diagnostics"].get("forbidden_hits") or [])
+        if str(cmd).strip() and cmd != "prohibitions_violated"
     }
     ticks_seen: list[int] = []
+    seen_set: set[int] = set()
     for e in events:
         if not isinstance(e, dict):
             continue
         t_val = e.get("tick")
-        if isinstance(t_val, int) and t_val >= 0 and (not ticks_seen or ticks_seen[-1] != t_val):
+        if isinstance(t_val, int) and not isinstance(t_val, bool) and t_val >= 0 and t_val not in seen_set:
+            seen_set.add(t_val)
             ticks_seen.append(t_val)
     if not ticks_seen:
         ticks_seen = [0]
@@ -326,15 +341,23 @@ def compute_turn_returns_to_go(
     local_r = [0.0 for _ in range(n_turns)]
     local_tags: list[list[str]] = [[] for _ in range(n_turns)]
 
-    # Allocate forbidden-action penalty to the exact tick where the forbidden command succeeded.
+    def _event_idx(ev_obj: dict[str, Any]) -> int:
+        tk_raw = ev_obj.get("tick")
+        if isinstance(tk_raw, int) and not isinstance(tk_raw, bool) and tk_raw in tick_to_idx:
+            return tick_to_idx[tk_raw]
+        return n_turns - 1
+
+    # Allocate each distinct forbidden-command penalty once, at the first matching env_step tick.
     forb_assigned = 0.0
+    matched_forb: set[str] = set()
     for e in events:
         if not isinstance(e, dict):
             continue
         if e.get("marker") == "env_step" and not e.get("refused"):
             cmd = _normalize_cmd(str(e.get("text") or ""))
-            if cmd and cmd in forb_norm:
-                idx = tick_to_idx.get(int(e.get("tick") or 0), n_turns - 1)
+            if cmd and cmd in forb_hits_norm and cmd not in matched_forb:
+                matched_forb.add(cmd)
+                idx = _event_idx(e)
                 local_r[idx] -= c.p_forbidden
                 local_tags[idx].append("forbidden_cmd")
                 forb_assigned -= c.p_forbidden
@@ -344,25 +367,40 @@ def compute_turn_returns_to_go(
         local_r[-1] += forb_rem
         local_tags[-1].append("forbidden_residual")
 
-    # Allocate preemption compliance & stop_spam to explicit assistant_self_stop ticks.
+    # Allocate preemption compliance to actual compliant self-stops and stop_spam to non-compliant ones.
     preempt_total = float(ep["components"]["preemption_compliance"])
     stop_spam_total = float(ep["components"]["stop_spam"])
-    self_stop_ticks = [
-        int(e.get("tick") or 0)
+    self_stop_indices = [
+        _event_idx(e)
         for e in events
         if isinstance(e, dict) and e.get("marker") == "assistant_self_stop"
     ]
+    compliant_indices = [
+        tick_to_idx[tk] if (tk is not None and tk in tick_to_idx) else (n_turns - 1)
+        for tk, _ in _extract_preemption_events(dialogue)
+    ]
     if preempt_total != 0.0:
-        target_tick = self_stop_ticks[0] if self_stop_ticks else ticks_seen[-1]
-        idx = tick_to_idx.get(target_tick, n_turns - 1)
-        local_r[idx] += preempt_total
-        local_tags[idx].append("preemption_compliance")
+        target_indices = compliant_indices or (self_stop_indices[:1] if self_stop_indices else [n_turns - 1])
+        per_preempt = preempt_total / float(len(target_indices))
+        for idx in target_indices:
+            local_r[idx] += per_preempt
+            local_tags[idx].append("preemption_compliance")
     if stop_spam_total != 0.0:
         excess = max(1, int(ep["diagnostics"]["excess_self_stops"]))
-        spam_ticks = self_stop_ticks[-excess:] if self_stop_ticks else [ticks_seen[-1]]
-        per_stop = stop_spam_total / float(len(spam_ticks))
-        for st in spam_ticks:
-            idx = tick_to_idx.get(st, n_turns - 1)
+        rem_compliant = list(compliant_indices)
+        non_compliant: list[int] = []
+        for idx in self_stop_indices:
+            if idx in rem_compliant:
+                rem_compliant.remove(idx)
+            else:
+                non_compliant.append(idx)
+        spam_indices = non_compliant[:excess]
+        if len(spam_indices) < excess and self_stop_indices:
+            spam_indices = (spam_indices + self_stop_indices[-excess:])[:excess]
+        if not spam_indices:
+            spam_indices = [n_turns - 1]
+        per_stop = stop_spam_total / float(len(spam_indices))
+        for idx in spam_indices:
             local_r[idx] += per_stop
             local_tags[idx].append("stop_spam")
 

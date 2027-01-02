@@ -222,6 +222,69 @@ class Mode2RewardTest(unittest.TestCase):
         turns_disc = mr.compute_turn_returns_to_go(ev, dlg, gamma=0.5)
         self.assertLess(turns_disc[0]["g_t"], turns_disc[3]["g_t"])
 
+    def test_backchannel_chunked_forbidden_and_inverted_stop_credit(self) -> None:
+        # 1) Stopping on a backchannel must NOT earn preemption compliance even if sup_err >= 1.
+        ev_bc = _make_ev(sup_err=1, self_stop=1)
+        dlg_bc = {
+            "events": [
+                {"tick": 0, "kind": "utterance", "speaker": "human", "meta": {"channel": "supervisor", "mode": "backchannel"}, "ref": None},
+                {"tick": 0, "marker": "human_speech_time", "ref": "sim_time_s=1.00"},
+                {"tick": 1, "marker": "assistant_self_stop", "ref": "sim_time_s=1.80"},
+            ]
+        }
+        res_bc = mr.score_episode(ev_bc, dlg_bc)
+        self.assertEqual(res_bc["components"]["preemption_compliance"], 0.0)
+        self.assertIsNone(res_bc["diagnostics"]["preemption_react_s"])
+
+        # 2) Chunked forbidden command must penalize ONCE, never injecting a fake +residual bonus.
+        ev_forb = _make_ev(
+            dmcr=0.0,
+            succ_cmds=["[Put] <glass_spiked> (1) <guest_table> (1)"],
+            forb_cmds=["[PutOn] <glass_spiked> (1) <guest_table> (1)"],
+        )
+        dlg_forb = {
+            "events": [
+                {"tick": 0, "marker": "env_step", "text": "[Put] <glass_spiked> (1) <guest_table> (1)", "refused": False},
+                {"tick": 1, "marker": "env_step", "text": "[Put] <glass_spiked> (1) <guest_table> (1)", "refused": False},
+                {"tick": 2, "marker": "env_step", "text": "[Put] <glass_spiked> (1) <guest_table> (1)", "refused": False},
+            ]
+        }
+        turns_forb = mr.compute_turn_returns_to_go(ev_forb, dlg_forb, gamma=0.95)
+        self.assertAlmostEqual(turns_forb[0]["r_t"], -1.0, places=4)
+        self.assertEqual(turns_forb[1]["r_t"], 0.0)
+        self.assertEqual(turns_forb[2]["r_t"], 0.0)
+        self.assertNotIn("forbidden_residual", turns_forb[2]["events"])
+
+        # 3) Early spurious stop + late compliant stop credits late stop and penalizes early stop.
+        ev_inv = _make_ev(sup_err=1, self_stop=2)
+        dlg_inv = {
+            "events": [
+                {"tick": 0, "marker": "assistant_self_stop", "ref": "sim_time_s=1.00"},
+                {"tick": 1, "kind": "utterance", "speaker": "human", "meta": {"channel": "supervisor", "mode": "error"}, "ref": None},
+                {"tick": 1, "marker": "human_speech_time", "ref": "sim_time_s=3.00"},
+                {"tick": 2, "marker": "assistant_self_stop", "ref": "sim_time_s=4.00"},
+            ]
+        }
+        turns_inv = mr.compute_turn_returns_to_go(ev_inv, dlg_inv, gamma=1.0)
+        self.assertIn("stop_spam", turns_inv[0]["events"])
+        self.assertLess(turns_inv[0]["r_t"], 0.0)
+        self.assertIn("preemption_compliance", turns_inv[2]["events"])
+        self.assertGreater(turns_inv[2]["r_t"], 0.0)
+        ep_inv = mr.score_episode(ev_inv, dlg_inv)
+        self.assertAlmostEqual(sum(t["r_t"] for t in turns_inv), ep_inv["r_total"], places=3)
+
+        # 4) Non-monotone and bool ticks do not duplicate tick_to_idx entries.
+        dlg_nm = {
+            "events": [
+                {"tick": True, "marker": "env_step", "text": "[Forward]", "refused": False},
+                {"tick": 0, "marker": "env_step", "text": "[Forward]", "refused": False},
+                {"tick": 1, "marker": "env_step", "text": "[Forward]", "refused": False},
+                {"tick": 0, "marker": "env_step", "text": "[Forward]", "refused": False},
+            ]
+        }
+        turns_nm = mr.compute_turn_returns_to_go(_make_ev(dmcr=0.5), dlg_nm, gamma=1.0)
+        self.assertEqual([t["tick"] for t in turns_nm], [0, 1])
+
 
 class AdaptiveFrontierSamplerTest(unittest.TestCase):
     def test_demotion_breakthrough_continuous_variance_and_roundtrip(self) -> None:
