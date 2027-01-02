@@ -225,6 +225,57 @@ class HumanFidelityTest(unittest.TestCase):
             self.assertEqual(res["pass_n"], 0)
             self.assertEqual(res["mean_dmcr"], 0.0)
 
+    def test_fd_vs_tb_separate_assistant_buckets_and_backchannel_opening_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            w = Path(tmp) / "workers" / "w0"
+            w.mkdir(parents=True)
+            for tag, barge_in, chunk_s, dmcr in (
+                ("fd1", True, 1.0, 0.8),
+                ("tb1", False, 0.0, 0.4),
+            ):
+                (w / f"{tag}_eval.json").write_text(
+                    json.dumps(
+                        {
+                            "task_id": "NARRATE-12801",
+                            "role_mode": "embodied_assistant",
+                            "assistant_model": "qwen35-9b",
+                            "eval_valid": True,
+                            "task_goal": {"met": False, "progress": dmcr},
+                            "counters": {
+                                "role_mode": "embodied_assistant",
+                                "supervisor_calls": 2,
+                                "supervisor_interrupt": 1,
+                                "supervisor_silence": 1,
+                                "latency": {
+                                    "sim_time_s": 20.0,
+                                    "barge_in_enabled": barge_in,
+                                    "action_chunk_s": chunk_s,
+                                },
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (w / f"{tag}_dialogue.json").write_text(
+                    json.dumps(
+                        {
+                            "events": [
+                                {"kind": "utterance", "speaker": "human", "text": "Opening prompt with <mug> (1).", "meta": {"channel": "opening"}},
+                                {"kind": "utterance", "speaker": "human", "text": "Uh-huh, keep going.", "meta": {"channel": "supervisor", "mode": "backchannel"}},
+                                {"kind": "utterance", "speaker": "human", "text": "Stop now!", "meta": {"channel": "supervisor", "mode": "error"}},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            res = ehf.analyze_group("mixed", [tmp])
+            self.assertEqual(sorted(res["by_assistant"].keys()), ["qwen35-9b (fd)", "qwen35-9b (tb)"])
+            self.assertAlmostEqual(res["by_assistant"]["qwen35-9b (fd)"], 0.8, places=4)
+            self.assertAlmostEqual(res["by_assistant"]["qwen35-9b (tb)"], 0.4, places=4)
+            # Only the 1 real supervisor utterance per episode should be counted (not opening/backchannel).
+            self.assertAlmostEqual(res["spoken_per_ep"], 1.0, places=4)
+            self.assertEqual(res["key_leak_rate"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

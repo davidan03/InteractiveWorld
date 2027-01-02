@@ -7,11 +7,12 @@
 #   ASSISTANT_SLOT=qwen35_9b_local FINAL_OUT_ROOT=/mmfs1/gscratch/scrubbed/dan29/iw_v2_runs/human_anchor \
 #     bash scripts/run_mode2_human_anchor.sh [--dry-run]
 #
-# Supported ASSISTANT_SLOT values:
-#   - qwen35_4b_local    (local vLLM Qwen3.5-4B FD on GPU 0, $0.00 API cost)
-#   - qwen35_9b_local    (local vLLM Qwen3.5-9B FD on GPU 0, $0.00 API cost)
-#   - qwen35_9b_tb_local (local vLLM Qwen3.5-9B TB close-pair on GPU 0, $0.00 API cost)
-#   - qwen4_35b_tinker   (upper-ref Qwen/Qwen4-35B-A3B FD via localhost Tinker Vision Bridge)
+# Supported ASSISTANT_SLOT values (5-slot Hard Gate 2 ladder = 1-to-1 with Phase 2.3):
+#   - qwen35_4b_local      (local vLLM Qwen3.5-4B FD on GPU 0, $0.00 API cost)
+#   - qwen35_9b_local      (local vLLM Qwen3.5-9B FD on GPU 0, $0.00 API cost)
+#   - qwen35_9b_tb_local   (local vLLM Qwen3.5-9B TB close-pair on GPU 0, $0.00 API cost)
+#   - qwen4_35b_tinker     (upper-ref Qwen/Qwen4-35B-A3B FD via localhost Tinker Vision Bridge)
+#   - qwen4_35b_tb_tinker  (upper-ref Qwen/Qwen4-35B-A3B TB close-pair via Tinker Vision Bridge)
 
 set -euo pipefail
 export TMPDIR="/tmp"
@@ -20,8 +21,8 @@ REPO_ROOT="${REPO_ROOT:-/mmfs1/gscratch/krishna/dan29/interaction-models}"
 ASSETS_ENV="/mmfs1/gscratch/krishna/dan29/interactiveworld-assets/env.sh"
 TINKER_BASE_URL="${TINKER_BASE_URL:-https://serving.thinkingmachines.dev/prod/oai/api/v1}"
 
-# Curated 6-task short-horizon playlist (3 assistants x 6 tasks = 18 short Mode-2 eps, ~30 min total).
-DEFAULT_ANCHOR_TASKS="NARRATE-12801:FIND-16000:WATCH-14014:NARRATE-14005:FIND-14002:WATCH-16003"
+# Curated 4-task short-horizon playlist (5 slots x 4 tasks = 20 short Mode-2 eps, ~30 min total; matches Phase 2.3).
+DEFAULT_ANCHOR_TASKS="NARRATE-12801:FIND-16000:WATCH-14014:NARRATE-14005"
 if [[ -n "${TASK_IDS_COLON:-}" ]]; then
   export TASK_IDS="${TASK_IDS_COLON//:/,}"
 elif [[ -z "${TASK_IDS:-}" ]]; then
@@ -127,8 +128,23 @@ case "${ASSISTANT_SLOT}" in
     A_FCAP="12"
     export TINKER_BRIDGE_LOCAL_KEY="tinker-vision-bridge"
     ;;
+  qwen4_35b_tb_tinker)
+    USE_LOCAL_VLLM=0
+    USE_TINKER_BRIDGE=1
+    A_DUPLEX="turn_based"
+    VLLM_MODEL_DIR=""
+    VLLM_SERVED_NAME=""
+    A_PROV="openai-compatible"
+    A_MODEL="Qwen/Qwen4-35B-A3B"
+    A_URL="http://127.0.0.1:${BRIDGE_PORT}/v1"
+    A_KEY_ENV="TINKER_BRIDGE_LOCAL_KEY"
+    A_LAT_MODE="${LATENCY_MODE:-token_rate}"
+    A_TOKENS="1024"
+    A_FCAP="12"
+    export TINKER_BRIDGE_LOCAL_KEY="tinker-vision-bridge"
+    ;;
   *)
-    echo "ERROR: unknown ASSISTANT_SLOT=${ASSISTANT_SLOT} (expected qwen35_4b_local | qwen35_9b_local | qwen35_9b_tb_local | qwen4_35b_tinker)" >&2
+    echo "ERROR: unknown ASSISTANT_SLOT=${ASSISTANT_SLOT} (expected qwen35_4b_local | qwen35_9b_local | qwen35_9b_tb_local | qwen4_35b_tinker | qwen4_35b_tb_tinker)" >&2
     exit 2
     ;;
 esac

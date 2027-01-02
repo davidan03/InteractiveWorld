@@ -16,10 +16,10 @@
 - **Policy Backbone & Voice Boundary:**
   - *Current default:* Local cached `Qwen3.5-9B` (1× L40S, `$0.00`, frozen vision + LoRA) with streaming faster-Whisper ASR + Kokoro TTS (~140–350ms TTFT; raw `audio_wav_b64` / `audio_only` hooks preserved).
   - *Sub-step 3.2 1-day backbone spike:* Benchmark `MiniCPM-o 4.5` (~9B dense omni), `Qwen3-Omni-30B-A3B` Thinker (`--audio-boundary-mode audio_only`), and **`Qwen/Qwen4-35B-A3B`** MoE (~3B active; NOT Qwen3 MoE). Switch **only** if a candidate co-hosts cleanly at ≤400ms TTFT and LoRA-trains cleanly (or via Tinker RL for `Qwen4-35B-A3B`).
-- **Assistant Eval Ladder (2.3–2.4):**
-  1. Weak anchor: `Qwen/Qwen3.5-4B` (local 1× L40S, `$0.00`).
-  2. Student base: `Qwen/Qwen3.5-9B` (local 1× L40S, `$0.00`, primary RL student).
-  3. Upper reference: `Qwen/Qwen4-35B-A3B` (via Tinker).
+- **Assistant Eval Ladder (2.3–2.4, 5 slots for Hard Gate 2):**
+  1. Weak anchor: `Qwen/Qwen3.5-4B` FD (local 1× L40S, `$0.00`).
+  2. Student base: `Qwen/Qwen3.5-9B` FD + TB close-pair (local 1× L40S, `$0.00`, primary RL student).
+  3. Upper reference: `Qwen/Qwen4-35B-A3B` FD + TB close-pair (via Tinker `SamplingClient` bridge).
 - **Cross-Family Human Supervisor Pool & Splits (NO `Qwen3.5-9B` self-supervision in main runs):**
   - *3 live-verified non-Qwen Tinker Vision VLMs:* `thinkingmachines/Inkling-2-Small:peft:262144:serving` (`$0.30/$1.00`, direct HTTP), `deepseek-ai/DeepSeek-V4.1-Flash-1214:peft:262144` (`$0.35/$1.40`), `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16` (`$0.57/$1.44`) — plus optional `moonshotai/Kimi-K2.6` (`$2.205/$5.49`) OOD holdout *(all vision-verified via `scripts/tinker_oai_vision_bridge.py` + `tinker` SDK; `GLM-5.3-Flash` dropped after live probe confirmed Tinker has no vision renderer for it)*.
   - *Train / OOD split:* Rotate **2 non-Qwen supervisor models + 7 personas + 7 Kokoro train voices** during RL; hold out **1 unseen supervisor model family + 2 unseen personas** (`quiet_perfectionist`, `eager_parallel_novice`) **+ 2 unseen voices** (`am_onyx`, `af_nova`) strictly for OOD eval (exact 2/1 model split locked after Hard Gate 2 GAUGE). Test `Qwen3.5-9B` self-supervision only as a Sub-step 3.4 bias ablation.
@@ -44,7 +44,7 @@
 
 ## 3. Real-Human Fidelity Protocol (`scripts/evaluate_human_fidelity.py`)
 
-- **Pillar 1 — Real-Human Anchor (Hard Gate 2, before RL 3.3):** User runs 15–25 short Mode-2 `interactive_human` episodes (~30 min via `scripts/run_mode2_human_anchor.sh`) across spaced reference assistants (`4B`, `9B`, `Qwen4-35B-A3B` under L40S `token_rate`) **plus ≥1 close-capability pair** (e.g., `9B` FD vs `9B` TB or two latency settings, #3). Add a tiny **10–15 ep post-RL real-human spot-check** on the final RL checkpoint.
+- **Pillar 1 — Real-Human Anchor (Hard Gate 2, before RL 3.3):** User runs 20 short Mode-2 `interactive_human` episodes (~30 min via `scripts/run_mode2_human_anchor.sh`: 4 tasks × 5 slots) across spaced reference assistants (`4B` FD, `9B` FD/TB, `Qwen4-35B-A3B` FD/TB under L40S `token_rate`, yielding two matched FD-vs-TB close pairs, #3). Add a tiny **10–15 ep post-RL real-human spot-check** on the final RL checkpoint.
 - **Pillar 2 — GAUGE Quantitative Gate:** Candidate Tinker supervisors must match the real-human anchor on macro rank-order ($\rho \ge 0.85$, zero inversions), **close-pair agreement (`close_acc` at $|\Delta r| \le 0.15$)**, ΔMCR / safety-violation MAE, mid-action barge-in rate & timing distribution (interrupts *before* mistakes complete), speech/silence ratio, and `_KEY_LEAK_RE == 0`.
 - **Pillar 3 — Diversity & Holdouts:** ≥2 non-Qwen train supervisors + 7 personas; ≥1 unseen family + 2 unseen personas held out strictly for OOD eval.
 - **Pillar 4 — Conditional Escalation:** Keep unfinetuned if Pillars 1–2 pass; otherwise (a) tighten urgency/persona prompts, (b) swap stronger cross-family model, (c) targeted LoRA SFT on real-human transcripts only if still failing.

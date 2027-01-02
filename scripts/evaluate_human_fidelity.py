@@ -295,7 +295,11 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
                         if dev.get("kind") != "utterance" or str(dev.get("speaker") or "").lower() != "human":
                             continue
                         meta = dev.get("meta") if isinstance(dev.get("meta"), dict) else {}
-                        if meta.get("channel") == "action" or ("ok" in meta and "channel" not in meta):
+                        if (
+                            meta.get("channel") in ("action", "opening")
+                            or str(meta.get("mode") or "").lower() == "backchannel"
+                            or ("ok" in meta and "channel" not in meta)
+                        ):
                             continue
                         txt = str(dev.get("text") or "").strip()
                         if txt and not txt.startswith(("<reasoning>", "<action>")):
@@ -380,6 +384,13 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
             else None
         )
 
+        if lat.get("barge_in_enabled") is False and float(lat.get("action_chunk_s") or 0.0) <= 0.0:
+            duplex_mode = "tb"
+        elif lat.get("barge_in_enabled") is True or float(lat.get("action_chunk_s") or 0.0) > 0.0:
+            duplex_mode = "fd"
+        else:
+            duplex_mode = ""
+
         rows.append(
             {
                 "path": p,
@@ -387,6 +398,7 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
                 "family": str(ev.get("task_id") or "").split("-")[0],
                 "persona": str((counters.get("persona") or {}).get("name") or "none"),
                 "role_mode": role_mode,
+                "duplex_mode": duplex_mode,
                 "assistant_model": str(ev.get("assistant_model") or ""),
                 "human_model": str(ev.get("human_model") or ""),
                 "eval_valid": bool(ev.get("eval_valid")),
@@ -462,7 +474,9 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
     )
     by_pers_rows: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for r in ok_rows:
-        asst = r["assistant_model"] or "unknown"
+        base_asst = r["assistant_model"] or "unknown"
+        dmode = str(r.get("duplex_mode") or "")
+        asst = f"{base_asst} ({dmode})" if dmode else base_asst
         by_task[r["task_id"]].append(r["delta_mcr"])
         by_assistant[asst].append(r["delta_mcr"])
         by_assistant_task[asst][r["task_id"]].append(r["delta_mcr"])
