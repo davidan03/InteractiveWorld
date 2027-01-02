@@ -2064,6 +2064,7 @@ class ProviderClient:
                     )
                 break
             except urllib.error.HTTPError as exc:
+                self._maybe_raise_budget_exceeded(exc, api_key)
                 if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
                     _reset_requests_session()
                     time.sleep(0.5 * (2**attempt))
@@ -2197,6 +2198,7 @@ class ProviderClient:
                         payload_out["usage"] = usage
                     return payload_out, (ttft_s if ttft_s is not None else first_tok_s)
             except urllib.error.HTTPError as exc:
+                self._maybe_raise_budget_exceeded(exc, api_key)
                 if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
                     _reset_requests_session()
                     time.sleep(0.5 * (2**attempt))
@@ -2225,9 +2227,27 @@ class ProviderClient:
                 ) from exc
         raise AssistantBackendError(f"{self.provider} SSE request failed after retries")
 
+    def _maybe_raise_budget_exceeded(
+        self, error: urllib.error.HTTPError, api_key: str
+    ) -> None:
+        if int(getattr(error, "code", 0) or 0) != 429:
+            return
+        try:
+            raw = _read_http_response(error, "provider error response")
+            # Rewind/preserve body in case caller inspects it later.
+            error.fp = io.BytesIO(raw)
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return
+        err_obj = payload.get("error") if isinstance(payload, Mapping) else None
+        if isinstance(err_obj, Mapping) and str(err_obj.get("type") or "") == "budget_exceeded":
+            msg = _redact_secret(str(err_obj.get("message") or "API budget exceeded"), api_key)
+            raise ApiBudgetExceededError(msg) from error
+
     def _raise_http_error(
         self, error: urllib.error.HTTPError, api_key: str
     ) -> NoReturn:
+        self._maybe_raise_budget_exceeded(error, api_key)
         try:
             error_payload = json.loads(
                 _read_http_response(error, "provider error response").decode("utf-8")

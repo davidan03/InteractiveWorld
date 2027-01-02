@@ -281,6 +281,33 @@ class ApiBudgetTest(unittest.TestCase):
         self.assertFalse(_official_provider_host("openai-compatible", tinker_ep))
         self.assertFalse(_billed_provider_host("openai-compatible", "http://127.0.0.1:18200/v1/chat/completions"))
 
+    def test_bridge_429_budget_exceeded_raises_immediately_without_retry(self) -> None:
+        import io
+        import urllib.error
+
+        with patch.dict(os.environ, {"TINKER_BRIDGE_LOCAL_KEY": "tinker-vision-bridge"}):
+            client = ab.ProviderClient(
+                "openai-compatible",
+                model="Qwen/Qwen4-35B-A3B",
+                base_url="http://127.0.0.1:19200/v1",
+                role="assistant",
+                api_key_env="TINKER_BRIDGE_LOCAL_KEY",
+            )
+            calls = 0
+
+            def _fake_open(_req, _timeout):
+                nonlocal calls
+                calls += 1
+                body = json.dumps({"error": {"type": "budget_exceeded", "message": "API budget cap exceeded"}}).encode()
+                raise urllib.error.HTTPError(
+                    client.endpoint, 429, "Too Many Requests", {}, io.BytesIO(body)
+                )
+
+            with patch("simulator.interaction.assistant_backend._open_http_request", side_effect=_fake_open):
+                with self.assertRaises(ab.ApiBudgetExceededError):
+                    client._post_provider({"model": client.model, "messages": []}, "k", 5.0)
+            self.assertEqual(calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

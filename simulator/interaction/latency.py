@@ -901,6 +901,16 @@ class SimulationClock:
             self.human_reaction_count += 1
         return dt
 
+    def record_human_reaction(self, reaction_s: float) -> float:
+        """Record an asynchronous human reaction latency without blocking sim_time_s."""
+        if not self.enabled:
+            return 0.0
+        dt = max(0.0, float(reaction_s))
+        if dt > 0.0:
+            self.total_human_reaction_time_s += dt
+            self.human_reaction_count += 1
+        return dt
+
     def record_talk_over(
         self,
         tick: int,

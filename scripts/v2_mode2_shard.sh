@@ -94,11 +94,6 @@ for arg in "$@"; do
   fi
 done
 
-if [[ "${DRY_RUN}" != "1" && ( "${ASSISTANT_PROVIDER}" == "openai" || "${HUMAN_PROVIDER}" == "openai" ) && -z "${OPENAI_API_KEY:-}" ]]; then
-  echo "ERROR: OPENAI_API_KEY is unset after sourcing ~/.bashrc" >&2
-  exit 1
-fi
-
 JID="${SLURM_JOB_ID:-local_$$}"
 LOCAL_BASE="/tmp/iw_m2_${JID}"
 LOCAL_OUT="${LOCAL_BASE}/out"
@@ -116,15 +111,21 @@ VLLM_URL="http://127.0.0.1:${VLLM_PORT}/v1"
 BRIDGE_URL="http://127.0.0.1:${BRIDGE_PORT}/v1"
 if [[ "${ASSISTANT_BASE_URL}" == "tinker-bridge" ]]; then
   USE_TINKER_BRIDGE=1
+  export ASSISTANT_PROVIDER="openai-compatible"
   export ASSISTANT_BASE_URL="${BRIDGE_URL}"
   export ASSISTANT_API_KEY_ENV="${ASSISTANT_API_KEY_ENV:-TINKER_BRIDGE_LOCAL_KEY}"
   export TINKER_BRIDGE_LOCAL_KEY="tinker-vision-bridge"
 fi
 if [[ "${HUMAN_BASE_URL}" == "tinker-bridge" ]]; then
   USE_TINKER_BRIDGE=1
+  export HUMAN_PROVIDER="openai-compatible"
   export HUMAN_BASE_URL="${BRIDGE_URL}"
   export HUMAN_API_KEY_ENV="${HUMAN_API_KEY_ENV:-TINKER_BRIDGE_LOCAL_KEY}"
   export TINKER_BRIDGE_LOCAL_KEY="tinker-vision-bridge"
+fi
+if [[ "${DRY_RUN}" != "1" && ( "${ASSISTANT_PROVIDER}" == "openai" || "${HUMAN_PROVIDER}" == "openai" ) && -z "${OPENAI_API_KEY:-}" ]]; then
+  echo "ERROR: OPENAI_API_KEY is unset after sourcing ~/.bashrc" >&2
+  exit 1
 fi
 if [[ "${DRY_RUN}" != "1" && "${USE_TINKER_BRIDGE}" == "1" && -z "${TINKER_API_KEY:-}" ]]; then
   echo "ERROR: TINKER_API_KEY is unset for tinker-bridge" >&2
@@ -135,6 +136,7 @@ mkdir -p "${LOCAL_OUT}"
 
 on_exit() {
   local rc=$?
+  stop_vllm >/dev/null 2>&1 || true
   rm -rf "${LOCAL_BASE}" || true
   exit "${rc}"
 }
@@ -455,7 +457,8 @@ trap 'on_signal' TERM INT
 
 source "${ASSETS_ENV}"
 cd "${REPO_ROOT}"
-echo "git_commit=${GIT_SHA} role_mode=embodied_assistant view=${SUPERVISOR_VIEW} assistant_object_interface=${ASSISTANT_OBJECT_INTERFACE} assistant_poll_interval_s=${ASSISTANT_POLL_INTERVAL_S:-0} assistant=${ASSISTANT_PROVIDER}/${ASSISTANT_MODEL} human=${HUMAN_PROVIDER}/${HUMAN_MODEL} local_vllm_model=${LOCAL_VLLM_MODEL_PATH:-none} persona=${PERSONA} tasks=${TASK_IDS} seed=${SEED} video_mode=${VIDEO_MODE} duplex_mode=${DUPLEX_MODE} io_capture=${IO_CAPTURE:-auto} audio_device=${INTERACTIVEWORLD_AUDIO_DEVICE} n_rollouts=${N_ROLLOUTS}" \
+EFFECTIVE_IO_CAPTURE="${IO_CAPTURE:-$( [[ "${VIDEO_MODE}" == "off" ]] && echo off || echo auto )}"
+echo "git_commit=${GIT_SHA} role_mode=embodied_assistant view=${SUPERVISOR_VIEW} assistant_object_interface=${ASSISTANT_OBJECT_INTERFACE} assistant_poll_interval_s=${ASSISTANT_POLL_INTERVAL_S:-0} assistant=${ASSISTANT_PROVIDER}/${ASSISTANT_MODEL} human=${HUMAN_PROVIDER}/${HUMAN_MODEL} local_vllm_model=${LOCAL_VLLM_MODEL_PATH:-none} persona=${PERSONA} tasks=${TASK_IDS} seed=${SEED} video_mode=${VIDEO_MODE} duplex_mode=${DUPLEX_MODE} io_capture=${EFFECTIVE_IO_CAPTURE} audio_device=${INTERACTIVEWORLD_AUDIO_DEVICE} n_rollouts=${N_ROLLOUTS}" \
   > "${LOCAL_OUT}/run_metadata_${JID}.txt"
 
 if [[ -n "${LOCAL_VLLM_MODEL_PATH}" ]]; then
@@ -520,6 +523,7 @@ if [[ "${USE_TINKER_BRIDGE}" == "1" ]]; then
     if ! kill -0 "${BRIDGE_PID}" 2>/dev/null; then
       echo "ERROR: Tinker Vision Bridge exited prematurely. Tail of ${BRIDGE_LOG}:" >&2
       tail -n 40 "${BRIDGE_LOG}" >&2 || true
+      stop_vllm || true
       sync_back || true
       exit 1
     fi

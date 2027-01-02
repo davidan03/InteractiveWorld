@@ -7320,7 +7320,7 @@ def _run_embodied_assistant_episode_impl(
                             if popped_tb is not None:
                                 _emit_assistant_delivery(popped_tb[0], popped_tb[1], tick)
                         if sup_delay_s > 0.0:
-                            sim_clock.sim_time_s += sup_delay_s
+                            sim_clock.advance_for_human_reaction(sup_delay_s)
                             proto._n["supervisor_think_wait_s"] = round(
                                 float(proto._n.get("supervisor_think_wait_s", 0.0) or 0.0)
                                 + sup_delay_s,
@@ -7337,6 +7337,8 @@ def _run_embodied_assistant_episode_impl(
                         )
                         just_interrupted = True
                     else:
+                        if sup_delay_s > 0.0:
+                            sim_clock.record_human_reaction(sup_delay_s)
                         sup_ready_at = sim_clock.sim_time_s + max(0.0, sup_delay_s)
                         sup_in_flight = {
                             "ready_at_s": sup_ready_at,
