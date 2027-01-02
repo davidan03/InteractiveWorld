@@ -2480,6 +2480,36 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="fixed or base human cognitive/reaction delay in seconds (default: 0.0)",
     )
     parser.add_argument(
+        "--human-reaction-urgent-s",
+        type=float,
+        default=0.0,
+        help="optional shorter base human reaction delay in seconds for urgent $error$ stops (default: 0.0 = use --human-reaction-s)",
+    )
+    parser.add_argument(
+        "--policy-driven-preemption",
+        action="store_true",
+        default=False,
+        help="keep active motion running when supervisor speaks in Mode 2 so the policy decides stop()/replan vs continue",
+    )
+    parser.add_argument(
+        "--backchannel-prob",
+        type=float,
+        default=0.0,
+        help="probability of injecting a non-blocking supervisor backchannel during Mode-2 motion when supervisor is silent (default: 0.0)",
+    )
+    parser.add_argument(
+        "--silent-failure-prob",
+        type=float,
+        default=0.0,
+        help="probability of suppressing text last_cmd_error on injected System-1 stalls/slips so System 2 relies on vision (default: 0.0)",
+    )
+    parser.add_argument(
+        "--random-ambiguity-prob",
+        type=float,
+        default=0.0,
+        help="probability of resolving ambiguous NL targets to a random visible match instead of returning an oracle ambiguity error (default: 0.0)",
+    )
+    parser.add_argument(
         "--human-reaction-scale",
         type=float,
         default=1.0,

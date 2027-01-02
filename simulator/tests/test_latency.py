@@ -5115,6 +5115,23 @@ class WalkChunkingIntegrationTest(unittest.TestCase):
         self.assertAlmostEqual(cfg_ns.token_rate_ttft_s, 0.25)
         self.assertAlmostEqual(cfg_ns.token_rate_tps, 75.0)
 
+        # Two-tier human reaction split: urgent $error$ (~0.40s/speed) faster than corrective $interrupt$ (~0.80s/speed).
+        h_clk = SimulationClock(
+            LatencyConfig(
+                mode="token_rate",
+                human_reaction_mode="persona",
+                human_reaction_s=0.80,
+                human_reaction_urgent_s=0.40,
+                human_reaction_min_s=0.25,
+                human_reaction_max_s=1.40,
+            )
+        )
+        d_err = h_clk.compute_human_reaction_s(5.0, persona_speed=1.2, urgent=True)
+        d_int = h_clk.compute_human_reaction_s(5.0, persona_speed=1.2, urgent=False)
+        self.assertAlmostEqual(d_err, 0.40 / 1.2, places=5)
+        self.assertAlmostEqual(d_int, 0.80 / 1.2, places=5)
+        self.assertLess(d_err, d_int)
+
 
 if __name__ == "__main__":
     unittest.main()

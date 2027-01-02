@@ -191,6 +191,37 @@ class Mode2RewardTest(unittest.TestCase):
         self.assertAlmostEqual(sum(adv), 0.0, places=6)
         self.assertGreater(adv[-1], adv[0])
 
+    def test_turn_returns_to_go_conservation_and_local_credit(self) -> None:
+        ev = _make_ev(
+            dmcr=1.0,
+            strict_pass=True,
+            phys_ok=True,
+            stop_reason="assistant_done",
+            sup_err=1,
+            walk_pre=1,
+            self_stop=1,
+        )
+        dlg = {
+            "events": [
+                {"tick": 0, "kind": "utterance", "speaker": "human", "ref": None},
+                {"tick": 0, "marker": "human_speech_time", "ref": "sim_time_s=1.00"},
+                {"tick": 1, "marker": "assistant_self_stop", "ref": "sim_time_s=2.00"},
+                {"tick": 2, "marker": "env_step", "text": "[Walk] <mug> (1)", "refused": False},
+                {"tick": 3, "marker": "assistant_done", "ref": "sim_time_s=5.00"},
+            ]
+        }
+        ep = mr.score_episode(ev, dlg)
+        turns_g1 = mr.compute_turn_returns_to_go(ev, dlg, gamma=1.0)
+        self.assertEqual(len(turns_g1), 4)
+        self.assertAlmostEqual(sum(t["r_t"] for t in turns_g1), ep["r_total"], places=3)
+        self.assertAlmostEqual(turns_g1[0]["g_t"], ep["r_total"], places=3)
+        # Preemption bonus lands specifically on tick 1 (turn_idx 1), not tick 0.
+        self.assertIn("preemption_compliance", turns_g1[1]["events"])
+        self.assertEqual(turns_g1[0]["r_t"], 0.0)
+        # With gamma < 1.0, early turns discount terminal reward cleanly.
+        turns_disc = mr.compute_turn_returns_to_go(ev, dlg, gamma=0.5)
+        self.assertLess(turns_disc[0]["g_t"], turns_disc[3]["g_t"])
+
 
 class AdaptiveFrontierSamplerTest(unittest.TestCase):
     def test_demotion_breakthrough_continuous_variance_and_roundtrip(self) -> None:

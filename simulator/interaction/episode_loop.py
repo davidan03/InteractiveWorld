@@ -5885,8 +5885,15 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
                     **dict(getattr(proto, "_domain_randomization_cfg", {}) or {}),
                     "system1_stall_injected": int(n.get("system1_stall_injected", 0)),
                     "system1_slip_injected": int(n.get("system1_slip_injected", 0)),
+                    "system1_silent_failure_injected": int(
+                        n.get("system1_silent_failure_injected", 0)
+                    ),
                     "supervisor_paraphrase_applied": int(
                         n.get("supervisor_paraphrase_applied", 0)
+                    ),
+                    "supervisor_backchannel": int(n.get("supervisor_backchannel", 0)),
+                    "nl_grounding_random_ambiguity": int(
+                        n.get("nl_grounding_random_ambiguity", 0)
                     ),
                     "fpv_frames_dropped": int(n.get("fpv_frames_dropped", 0)),
                 }
@@ -6422,12 +6429,20 @@ def _run_embodied_assistant_episode_impl(
     system1_slip_prob = _parse_dr_prob("system1_slip_prob")
     supervisor_paraphrase_prob = _parse_dr_prob("supervisor_paraphrase_prob")
     fpv_frame_drop_prob = _parse_dr_prob("fpv_frame_drop_prob")
+    policy_driven_preemption = bool(getattr(args, "policy_driven_preemption", False))
+    backchannel_prob = _parse_dr_prob("backchannel_prob")
+    silent_failure_prob = _parse_dr_prob("silent_failure_prob")
+    random_ambiguity_prob = _parse_dr_prob("random_ambiguity_prob")
     _dr_active = bool(
         audio_cfg.audio_aug
         or system1_stall_prob > 0.0
         or system1_slip_prob > 0.0
         or supervisor_paraphrase_prob > 0.0
         or fpv_frame_drop_prob > 0.0
+        or policy_driven_preemption
+        or backchannel_prob > 0.0
+        or silent_failure_prob > 0.0
+        or random_ambiguity_prob > 0.0
     )
     proto._domain_randomization_cfg = (
         {
@@ -6442,6 +6457,10 @@ def _run_embodied_assistant_episode_impl(
             "system1_slip_prob": system1_slip_prob,
             "supervisor_paraphrase_prob": supervisor_paraphrase_prob,
             "fpv_frame_drop_prob": fpv_frame_drop_prob,
+            "policy_driven_preemption": policy_driven_preemption,
+            "backchannel_prob": backchannel_prob,
+            "silent_failure_prob": silent_failure_prob,
+            "random_ambiguity_prob": random_ambiguity_prob,
         }
         if _dr_active
         else None
@@ -6450,7 +6469,23 @@ def _run_embodied_assistant_episode_impl(
     dr_slip_rng = random.Random((_dr_seed_base * 1000003 + _dr_task_crc + 211) & 0x7FFFFFFF)
     dr_para_rng = random.Random((_dr_seed_base * 1000003 + _dr_task_crc + 307) & 0x7FFFFFFF)
     dr_fpv_rng = random.Random((_dr_seed_base * 1000003 + _dr_task_crc + 401) & 0x7FFFFFFF)
+    dr_bc_rng = random.Random((_dr_seed_base * 1000003 + _dr_task_crc + 503) & 0x7FFFFFFF)
+    dr_silent_rng = random.Random((_dr_seed_base * 1000003 + _dr_task_crc + 607) & 0x7FFFFFFF)
+    proto._random_ambiguity_prob = random_ambiguity_prob
+    proto._random_ambiguity_rng = (
+        random.Random((_dr_seed_base * 1000003 + _dr_task_crc + 709) & 0x7FFFFFFF)
+        if random_ambiguity_prob > 0.0
+        else None
+    )
     last_tick_dr_injected = False
+    policy_interrupt_pending = False
+    active_walk_started_s = 0.0
+    _BACKCHANNEL_PHRASES: tuple[str, ...] = (
+        "Looks good, keep going.",
+        "Yeah, right there, continue.",
+        "Uh-huh, keep at it.",
+        "Good, stay on track.",
+    )
     proto._audio_channel = audio_channel
     proto._last_assistant_audio = None
     proto._last_human_audio = None
@@ -6623,7 +6658,7 @@ def _run_embodied_assistant_episode_impl(
         *,
         dispatched_at_tick: int | None = None,
     ) -> bool:
-        nonlocal active_walk_cmd, active_walk_is_manip, preempted_walk_cmd, pending_sup_say, pending_sup_audio_b64, assistant_partial_prefix, last_assistant_say, assistant_spoke_this_turn
+        nonlocal active_walk_cmd, active_walk_is_manip, preempted_walk_cmd, pending_sup_say, pending_sup_audio_b64, assistant_partial_prefix, last_assistant_say, assistant_spoke_this_turn, policy_interrupt_pending
         delivered_text = (
             sup_utt.delivered_text()
             if sup_utt is not None
@@ -6779,23 +6814,27 @@ def _run_embodied_assistant_episode_impl(
             proto._n.get("supervisor_interrupts", 0) + 1
         )
         preempted = False
-        if active_walk_cmd is not None:
-            env.cancel_walk()
-            preempted_walk_cmd = active_walk_cmd
-            was_manip = active_walk_is_manip
-            active_walk_cmd = None
-            active_walk_is_manip = False
-            pk = "manip_preempted" if was_manip else "walk_preempted"
-            proto._n[pk] = proto._n.get(pk, 0) + 1
-            dlog.marker(
-                pk,
-                text=f"tick={cur_tick}",
-                ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
-            )
-            preempted = True
-        if proto._pending_cmds:
-            proto._n["queue_interrupted"] = proto._n.get("queue_interrupted", 0) + 1
-            proto._pending_cmds = []
+        if sup_mode_d == "backchannel" or policy_driven_preemption:
+            if active_walk_cmd is not None:
+                policy_interrupt_pending = True
+        else:
+            if active_walk_cmd is not None:
+                env.cancel_walk()
+                preempted_walk_cmd = active_walk_cmd
+                was_manip = active_walk_is_manip
+                active_walk_cmd = None
+                active_walk_is_manip = False
+                pk = "manip_preempted" if was_manip else "walk_preempted"
+                proto._n[pk] = proto._n.get(pk, 0) + 1
+                dlog.marker(
+                    pk,
+                    text=f"tick={cur_tick}",
+                    ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                )
+                preempted = True
+            if proto._pending_cmds:
+                proto._n["queue_interrupted"] = proto._n.get("queue_interrupted", 0) + 1
+                proto._pending_cmds = []
         dlog.utterance(
             "human",
             delivered_text,
@@ -6833,6 +6872,9 @@ def _run_embodied_assistant_episode_impl(
 
     def _query_embodied_assistant(
         cur_tick: int,
+        *,
+        active_action_str: str = "",
+        active_action_elapsed_s: float = 0.0,
     ) -> tuple[list[str], str, bool, str, str, bool]:
         nonlocal first_assistant_turn, pending_sup_say, pending_sup_audio_b64
         nonlocal preempted_walk_cmd, fpv_pending_intervals, turn_opened_for_tick
@@ -6868,6 +6910,8 @@ def _run_embodied_assistant_episode_impl(
             "heard": pending_sup_say,
             "audio_wav_b64": pending_sup_audio_b64,
             "preempted_walk": preempted_walk_cmd,
+            "active_action": active_action_str,
+            "active_action_elapsed_s": active_action_elapsed_s,
             "last_cmd_error": proto._last_cmd_error,
             "goal_text": assistant_goal_text,
         }
@@ -7265,6 +7309,7 @@ def _run_embodied_assistant_episode_impl(
                                 )
                                 or 1.0
                             ),
+                            urgent=(sup_mode == "error"),
                         )
                     else:
                         sup_delay_s = sim_clock.compute_inference_delay_s(sup_gen_s)
@@ -7311,6 +7356,24 @@ def _run_embodied_assistant_episode_impl(
                         sup_out, sup_utt, tick, dispatched_at_tick=tick
                     )
                     just_interrupted = True
+            elif (
+                backchannel_prob > 0.0
+                and active_walk_cmd is not None
+                and dr_bc_rng.random() < backchannel_prob
+            ):
+                bc_phrase = dr_bc_rng.choice(_BACKCHANNEL_PHRASES)
+                bc_utt = audio_channel.process_utterance(
+                    bc_phrase, speaker="human", tick=tick
+                )
+                proto._n["supervisor_backchannel"] = (
+                    proto._n.get("supervisor_backchannel", 0) + 1
+                )
+                _deliver_supervisor_interrupt(
+                    {"mode": "backchannel", "say": bc_phrase},
+                    bc_utt,
+                    tick,
+                    dispatched_at_tick=tick,
+                )
             else:
                 dlog.silence("human", channel="supervisor")
 
@@ -7328,13 +7391,16 @@ def _run_embodied_assistant_episode_impl(
         mid_walk_stopped = False
         pending_step_marker: tuple[str, bool, str, bool] | None = None
         step_succeeded_flag: bool | None = None
-        if (
-            active_walk_cmd is not None
-            and sim_clock.enabled
-            and sim_clock.config.assistant_poll_interval_s > 0.0
-            and sim_clock.is_assistant_poll_due()
-            and not just_interrupted
+        if active_walk_cmd is not None and (
+            policy_interrupt_pending
+            or (
+                sim_clock.enabled
+                and sim_clock.config.assistant_poll_interval_s > 0.0
+                and sim_clock.is_assistant_poll_due()
+                and not just_interrupted
+            )
         ):
+            policy_interrupt_pending = False
             (
                 p_cmds,
                 a_say,
@@ -7342,7 +7408,13 @@ def _run_embodied_assistant_episode_impl(
                 a_decision_raw,
                 a_mode_str,
                 a_turn_captured,
-            ) = _query_embodied_assistant(tick)
+            ) = _query_embodied_assistant(
+                tick,
+                active_action_str=active_walk_cmd,
+                active_action_elapsed_s=max(
+                    0.0, sim_clock.sim_time_s - active_walk_started_s
+                ),
+            )
             assistant_queried_this_turn = True
             if a_done:
                 if hasattr(env, "cancel_walk"):
@@ -7396,9 +7468,16 @@ def _run_embodied_assistant_episode_impl(
                 active_walk_cmd = None
                 active_walk_is_manip = False
                 proto._pending_cmds = []
-                proto._last_cmd_error = (
+                stall_err = (
                     "System-1 controller stalled mid-execution; inspect camera and retry or replan."
                 )
+                if silent_failure_prob > 0.0 and dr_silent_rng.random() < silent_failure_prob:
+                    proto._last_cmd_error = ""
+                    proto._n["system1_silent_failure_injected"] = (
+                        proto._n.get("system1_silent_failure_injected", 0) + 1
+                    )
+                else:
+                    proto._last_cmd_error = stall_err
                 proto._n["system1_stall_injected"] = (
                     proto._n.get("system1_stall_injected", 0) + 1
                 )
@@ -7631,9 +7710,16 @@ def _run_embodied_assistant_episode_impl(
                     and not dr_cooldown_active
                     and dr_slip_rng.random() < system1_slip_prob
                 ):
-                    proto._last_cmd_error = (
+                    slip_err = (
                         "System-1 manipulation slip (transient failure); visually verify object state and retry."
                     )
+                    if silent_failure_prob > 0.0 and dr_silent_rng.random() < silent_failure_prob:
+                        proto._last_cmd_error = ""
+                        proto._n["system1_silent_failure_injected"] = (
+                            proto._n.get("system1_silent_failure_injected", 0) + 1
+                        )
+                    else:
+                        proto._last_cmd_error = slip_err
                     proto._n["system1_slip_injected"] = (
                         proto._n.get("system1_slip_injected", 0) + 1
                     )
@@ -7728,6 +7814,7 @@ def _run_embodied_assistant_episode_impl(
                                 proto._pending_cmds = []
                         if new_obs.get("walk_in_progress") and not has_no_motion:
                             active_walk_cmd = cmd
+                            active_walk_started_s = sim_clock.sim_time_s
                             is_chunk_step = True
                             is_manip_step = bool(new_obs.get("manip_in_progress"))
                             active_walk_is_manip = is_manip_step

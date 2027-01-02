@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import math
+import random
 import re
 from typing import Any, Mapping, Sequence
 
@@ -743,6 +744,8 @@ def resolve_nl_target(
     exclude_keys: Sequence[str] = (),
     container_keys: Sequence[str] = (),
     prefer_containers: bool = False,
+    random_ambiguity_prob: float = 0.0,
+    random_ambiguity_rng: random.Random | None = None,
 ) -> GroundingResult:
     """Resolve an open-vocabulary NL phrase strictly over currently visible entities."""
     raw_query = str(query or "").strip().strip("\"'")
@@ -848,6 +851,21 @@ def resolve_nl_target(
             spatial_tiebreak=hint,
         )
 
+    if (
+        random_ambiguity_prob > 0.0
+        and len(tied_keys) >= 2
+        and (random_ambiguity_rng or random.Random(0)).random() < random_ambiguity_prob
+    ):
+        chosen_amb = (random_ambiguity_rng or random.Random(0)).choice(sorted(tied_keys))
+        return GroundingResult(
+            ok=True,
+            entity_key=chosen_amb,
+            query=raw_query,
+            candidates=tuple(tied_keys),
+            score=round(best_score, 4),
+            spatial_tiebreak="random_ambiguity",
+        )
+
     safe_q = _safe_query_label(raw_query)
     if hint == "left_right_hint":
         err_msg = f"Multiple matching '{safe_q}' are visible (left and right); specify which one."
@@ -948,6 +966,8 @@ def parse_and_resolve_nl_skills(
     container_keys: Sequence[str] = (),
     surface_keys: Sequence[str] = (),
     nav_memory_keys: Sequence[str] | set[str] | frozenset[str] = (),
+    random_ambiguity_prob: float = 0.0,
+    random_ambiguity_rng: random.Random | None = None,
 ) -> NLResolutionResult:
     """Parse ``<action>`` NL skills and ground targets strictly over visible objects."""
     parsed, parse_err = parse_nl_action_lines(action_text)
@@ -1043,7 +1063,14 @@ def parse_and_resolve_nl_skills(
                     grounding_results=tuple(groundings),
                     error_message=gr.error_message,
                 )
-            gr = resolve_nl_target(act.arg, obs, object_desc, exclude_keys=held_sim)
+            gr = resolve_nl_target(
+                act.arg,
+                obs,
+                object_desc,
+                exclude_keys=held_sim,
+                random_ambiguity_prob=random_ambiguity_prob,
+                random_ambiguity_rng=random_ambiguity_rng,
+            )
             groundings.append(gr)
             if not gr.ok:
                 return NLResolutionResult(
@@ -1125,6 +1152,8 @@ def parse_and_resolve_nl_skills(
                 exclude_keys=held_sim,
                 container_keys=container_keys,
                 prefer_containers=(prep_verb == "PutInside"),
+                random_ambiguity_prob=random_ambiguity_prob,
+                random_ambiguity_rng=random_ambiguity_rng,
             )
             groundings.append(gr)
             if not gr.ok:
@@ -1162,6 +1191,8 @@ def parse_and_resolve_nl_skills(
                 exclude_keys=exclude,
                 container_keys=container_keys,
                 prefer_containers=(verb in ("open", "close")),
+                random_ambiguity_prob=random_ambiguity_prob,
+                random_ambiguity_rng=random_ambiguity_rng,
             )
             if (
                 not gr.ok

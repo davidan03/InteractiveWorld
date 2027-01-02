@@ -416,6 +416,103 @@ class Mode2AudioChannelAndLoopDRTest(unittest.TestCase):
                     task_id="NARRATE-12801",
                 )
 
+    def test_policy_driven_preemption_backchannels_silent_failure_and_random_ambiguity(self) -> None:
+        import argparse
+        from simulator.interaction.episode_loop import eval_counters, run_episode
+        from simulator.interaction.nl_grounding import resolve_nl_target
+        from simulator.physical_world.dialogue_log import DialogueLog
+        from simulator.tests.test_embodied_assistant import (
+            _FakeAssistantBackend,
+            _FakeMode2Env,
+            _MockSupervisorServer,
+            _frame_image_patch,
+            _make_proto,
+            _png_b64,
+        )
+
+        # 1) Random ambiguity DR resolves tied mugs instead of returning oracle error.
+        amb_obs = {"_visible_object_keys_full": ["mug_a", "mug_b"], "_visible_object_spatial": None}
+        amb_desc = {"mug_a": "red ceramic mug", "mug_b": "red ceramic mug"}
+        gr_clean = resolve_nl_target("red mug", amb_obs, amb_desc)
+        self.assertFalse(gr_clean.ok)
+        self.assertEqual(gr_clean.error_kind, "ambiguous")
+        gr_dr = resolve_nl_target(
+            "red mug",
+            amb_obs,
+            amb_desc,
+            random_ambiguity_prob=1.0,
+            random_ambiguity_rng=random.Random(3),
+        )
+        self.assertTrue(gr_dr.ok)
+        self.assertIn(gr_dr.entity_key, {"mug_a", "mug_b"})
+        self.assertEqual(gr_dr.spatial_tiebreak, "random_ambiguity")
+
+        # 2) Policy-driven preemption + backchannel keeps walk alive when policy emits empty <action>;
+        #    explicit stop() cancels walk; silent_failure hides text last_cmd_error.
+        fpv = _png_b64((15, 25, 35))
+        tpv = _png_b64((45, 55, 65))
+        args = argparse.Namespace(
+            role_mode="embodied_assistant",
+            supervisor_view="tpv",
+            assistant_object_interface="full_ids",
+            latency_mode="fixed",
+            fixed_latency_s=0.1,
+            action_chunk_s=1.0,
+            manip_chunk_s=0.5,
+            barge_in=True,
+            streaming_speech=True,
+            simultaneous_talk_over=True,
+            tts_mode="estimated",
+            audio_tokenizer_mode="passthrough",
+            human_tts=True,
+            seed=11,
+            max_ticks=8,
+            policy_driven_preemption=True,
+            backchannel_prob=1.0,
+            system1_stall_prob=0.0,
+            system1_slip_prob=1.0,
+            silent_failure_prob=1.0,
+            random_ambiguity_prob=0.0,
+        )
+        with _frame_image_patch(), tempfile.TemporaryDirectory() as td, _MockSupervisorServer(
+            ["$silent$", "$silent$", "$silent$", "$silent$", "$silent$"]
+        ) as sup:
+            env = _FakeMode2Env(fpv_b64=fpv, tpv_b64=tpv, walk_chunks=3, frames_per_chunk=2)
+            proto = _make_proto(sup.url, max_ticks=8)
+            backend = _FakeAssistantBackend(
+                [
+                    "<reasoning>walk</reasoning><action>[Walk] <mug> (1)</action><speak></speak>",
+                    # On backchannel 1 during walk: empty <action> -> must NOT cancel walk!
+                    "<reasoning>continue1</reasoning><action></action><speak></speak>",
+                    # On backchannel 2 during walk: empty <action> -> must NOT cancel walk!
+                    "<reasoning>continue2</reasoning><action></action><speak></speak>",
+                    "<reasoning>grab</reasoning><action>[Grab] <mug> (1)</action><speak></speak>",
+                    "<reasoning>done</reasoning><action></action><speak>$done$</speak>",
+                ]
+            )
+            dlog = DialogueLog(Path(td) / "pdp.json")
+            run_episode(env, proto, backend, dlog, args, env._obs(walk_in_progress=False), task_id="")
+            dlog.close(stop_reason=proto._stop_reason)
+            c = eval_counters(proto, backend)
+            dr = c["domain_randomization"]
+            self.assertTrue(dr["policy_driven_preemption"])
+            self.assertGreaterEqual(dr["supervisor_backchannel"], 1)
+            self.assertEqual(env.cancels, 0)
+            self.assertGreaterEqual(env.resumes, 1)
+            self.assertGreaterEqual(dr["system1_slip_injected"], 1)
+            self.assertGreaterEqual(dr["system1_silent_failure_injected"], 1)
+            # Active action prompt delivered on mid-walk backchannel, and silent slip suppressed error string.
+            all_user_texts = [
+                str(part.get("text") or "")
+                for call in backend.calls
+                for msg in call
+                if msg.get("role") == "user"
+                for part in (msg.get("content") if isinstance(msg.get("content"), list) else [])
+                if isinstance(part, dict)
+            ]
+            self.assertTrue(any("CURRENTLY EXECUTING" in t for t in all_user_texts))
+            self.assertFalse(any("RESULT of your last action" in t for t in all_user_texts))
+
 
 if __name__ == "__main__":
     unittest.main()

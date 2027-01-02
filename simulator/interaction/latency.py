@@ -86,6 +86,7 @@ class LatencyConfig:
     streaming_idle_words_per_step: int = 0
     human_reaction_mode: str = "off"
     human_reaction_s: float = 0.0
+    human_reaction_urgent_s: float = 0.0
     human_reaction_scale: float = 1.0
     human_reaction_min_s: float = 0.0
     human_reaction_max_s: float = 5.0
@@ -138,14 +139,21 @@ class LatencyConfig:
             "assistant_poll_interval_s",
             "streaming_chunk_s",
             "human_reaction_s",
+            "human_reaction_urgent_s",
             "human_reaction_scale",
             "human_reaction_min_s",
             "human_reaction_max_s",
         ):
             if not math.isfinite(getattr(self, name)):
                 raise ValueError(f"{name} must be finite")
-        if self.human_reaction_s < 0.0 or self.human_reaction_scale < 0.0:
-            raise ValueError("human_reaction_s and human_reaction_scale must be >= 0")
+        if (
+            self.human_reaction_s < 0.0
+            or self.human_reaction_urgent_s < 0.0
+            or self.human_reaction_scale < 0.0
+        ):
+            raise ValueError(
+                "human_reaction_s, human_reaction_urgent_s, and human_reaction_scale must be >= 0"
+            )
         if self.human_reaction_min_s < 0.0 or self.human_reaction_max_s < 0.0:
             raise ValueError("human_reaction_min_s and human_reaction_max_s must be >= 0")
         if (
@@ -251,6 +259,9 @@ class LatencyConfig:
             .strip()
             .lower(),
             human_reaction_s=float(getattr(args, "human_reaction_s", 0.0) or 0.0),
+            human_reaction_urgent_s=float(
+                getattr(args, "human_reaction_urgent_s", 0.0) or 0.0
+            ),
             human_reaction_scale=float(
                 getattr(args, "human_reaction_scale", 1.0)
                 if getattr(args, "human_reaction_scale", None) is not None
@@ -850,20 +861,25 @@ class SimulationClock:
         return wait_s
 
     def compute_human_reaction_s(
-        self, measured_human_s: float, *, persona_speed: float = 1.0
+        self,
+        measured_human_s: float,
+        *,
+        persona_speed: float = 1.0,
+        urgent: bool = False,
     ) -> float:
         """Compute simulated human cognitive/reaction delay in seconds."""
         if not self.enabled or self.config.human_reaction_mode == "off":
             return 0.0
         mode = self.config.human_reaction_mode
+        base_s = (
+            self.config.human_reaction_urgent_s
+            if (urgent and self.config.human_reaction_urgent_s > 0.0)
+            else self.config.human_reaction_s
+        )
         if mode == "fixed":
-            delay = self.config.human_reaction_s
+            delay = base_s
         elif mode == "persona":
-            base = (
-                self.config.human_reaction_s
-                if self.config.human_reaction_s > 0.0
-                else 0.5
-            )
+            base = base_s if base_s > 0.0 else (0.40 if urgent else 0.80)
             spd = max(0.5, float(persona_speed or 1.0))
             delay = base / spd
         else:

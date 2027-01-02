@@ -2654,6 +2654,8 @@ class IsaacAgentLoop:
         audio_wav_b64: str | list[str] = "",
         audio_only_boundary: bool = False,
         preempted_walk: str = "",
+        active_action: str = "",
+        active_action_elapsed_s: float = 0.0,
         last_cmd_error: str = "",
         goal_text: str = "",
         object_interface: str | None = None,
@@ -2694,6 +2696,13 @@ class IsaacAgentLoop:
         desc = {**spec_desc, **(obs.get("object_desc") or {})}
         if iface == "nl_id_free":
             lines = [f"You are holding: {format_held_nl(held, desc)}."]
+            if active_action:
+                act_nl = format_preempted_walk_nl(active_action, desc)
+                lines.append(
+                    f"CURRENTLY EXECUTING ({max(0.0, float(active_action_elapsed_s)):.1f}s elapsed): {act_nl}. "
+                    "Emit stop() to halt immediately, emit a new skill to override, "
+                    "or leave <action></action> empty to continue."
+                )
             if preempted_walk:
                 pw_nl = format_preempted_walk_nl(preempted_walk, desc)
                 lines.append(
@@ -2774,6 +2783,11 @@ class IsaacAgentLoop:
             self._objlist_block(objs, desc, vis_only).rstrip("\n"),
             f"You are holding: {(', '.join(held) if held else 'nothing')}.",
         ]
+        if active_action:
+            lines.append(
+                f'CURRENTLY EXECUTING ({max(0.0, float(active_action_elapsed_s)):.1f}s elapsed): "{active_action}". '
+                "Emit a new command to override or leave <action></action> empty to continue."
+            )
         if preempted_walk:
             lines.append(
                 f'NOTE: Your previous walk "{preempted_walk}" was interrupted mid-trajectory '
@@ -2854,6 +2868,10 @@ class IsaacAgentLoop:
                     container_keys=tuple(getattr(self, "_container_keys", ()) or ()),
                     surface_keys=tuple(getattr(self, "_surface_keys", ()) or ()),
                     nav_memory_keys=tuple(getattr(self, "_nav_memory_keys", ()) or ()),
+                    random_ambiguity_prob=float(
+                        getattr(self, "_random_ambiguity_prob", 0.0) or 0.0
+                    ),
+                    random_ambiguity_rng=getattr(self, "_random_ambiguity_rng", None),
                 )
                 self._last_nl_resolution = res
                 self._last_nl_stop_requested = bool(res.stop_requested)
@@ -2867,6 +2885,10 @@ class IsaacAgentLoop:
                         self._n["nl_grounding_ok"] = (
                             self._n.get("nl_grounding_ok", 0) + 1
                         )
+                        if gr.spatial_tiebreak == "random_ambiguity":
+                            self._n["nl_grounding_random_ambiguity"] = (
+                                self._n.get("nl_grounding_random_ambiguity", 0) + 1
+                            )
                     else:
                         had_grounding_err = True
                         self._n["nl_grounding_fail"] = (

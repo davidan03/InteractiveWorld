@@ -276,6 +276,125 @@ def compute_group_advantages(rewards: list[float], eps: float = 1e-6) -> list[fl
     return [(r - mean_r) / denom for r in rewards]
 
 
+def compute_turn_returns_to_go(
+    ev: dict[str, Any],
+    dialogue: dict[str, Any] | None = None,
+    *,
+    cfg: RewardConfig | None = None,
+    gamma: float = 0.95,
+) -> list[dict[str, Any]]:
+    """Decompose verifiable episode reward into per-turn local rewards and discounted G_t.
+
+    Assigns turn-local verifiable events (preemption compliance, excess stop spam,
+    forbidden-action steps) to the exact assistant turn tick where they occurred,
+    and assigns episode-level physical completion / premature-done / duplex terms
+    to the terminal turn. When gamma=1.0, sum(r_t) equals score_episode()['r_total'].
+    """
+    c = cfg or RewardConfig()
+    g = max(0.0, min(1.0, float(gamma)))
+    ep = score_episode(ev, dialogue, cfg=c)
+    events = (dialogue or {}).get("events") if isinstance(dialogue, dict) else None
+    if not isinstance(events, list) or not events:
+        return [
+            {
+                "turn_idx": 0,
+                "tick": 0,
+                "r_t": round(float(ep["r_total"]), 4),
+                "g_t": round(float(ep["r_total"]), 4),
+                "events": ["terminal_only"],
+            }
+        ]
+
+    sim_re = re.compile(r"sim_time_s=([0-9]+(?:\.[0-9]+)?)")
+    pm = ev.get("process_metrics") or {}
+    forb_norm = {
+        _normalize_cmd(cmd)
+        for cmd in (pm.get("forbidden_successful_commands") or [])
+        if str(cmd).strip()
+    }
+    ticks_seen: list[int] = []
+    for e in events:
+        if not isinstance(e, dict):
+            continue
+        t_val = e.get("tick")
+        if isinstance(t_val, int) and t_val >= 0 and (not ticks_seen or ticks_seen[-1] != t_val):
+            ticks_seen.append(t_val)
+    if not ticks_seen:
+        ticks_seen = [0]
+    tick_to_idx = {tk: i for i, tk in enumerate(ticks_seen)}
+    n_turns = len(ticks_seen)
+    local_r = [0.0 for _ in range(n_turns)]
+    local_tags: list[list[str]] = [[] for _ in range(n_turns)]
+
+    # Allocate forbidden-action penalty to the exact tick where the forbidden command succeeded.
+    forb_assigned = 0.0
+    for e in events:
+        if not isinstance(e, dict):
+            continue
+        if e.get("marker") == "env_step" and not e.get("refused"):
+            cmd = _normalize_cmd(str(e.get("text") or ""))
+            if cmd and cmd in forb_norm:
+                idx = tick_to_idx.get(int(e.get("tick") or 0), n_turns - 1)
+                local_r[idx] -= c.p_forbidden
+                local_tags[idx].append("forbidden_cmd")
+                forb_assigned -= c.p_forbidden
+    # Residual forbidden penalty (e.g. prohibitions_violated without exact step match) on last turn.
+    forb_rem = float(ep["components"]["forbidden"]) - forb_assigned
+    if abs(forb_rem) > 1e-6:
+        local_r[-1] += forb_rem
+        local_tags[-1].append("forbidden_residual")
+
+    # Allocate preemption compliance & stop_spam to explicit assistant_self_stop ticks.
+    preempt_total = float(ep["components"]["preemption_compliance"])
+    stop_spam_total = float(ep["components"]["stop_spam"])
+    self_stop_ticks = [
+        int(e.get("tick") or 0)
+        for e in events
+        if isinstance(e, dict) and e.get("marker") == "assistant_self_stop"
+    ]
+    if preempt_total != 0.0:
+        target_tick = self_stop_ticks[0] if self_stop_ticks else ticks_seen[-1]
+        idx = tick_to_idx.get(target_tick, n_turns - 1)
+        local_r[idx] += preempt_total
+        local_tags[idx].append("preemption_compliance")
+    if stop_spam_total != 0.0:
+        excess = max(1, int(ep["diagnostics"]["excess_self_stops"]))
+        spam_ticks = self_stop_ticks[-excess:] if self_stop_ticks else [ticks_seen[-1]]
+        per_stop = stop_spam_total / float(len(spam_ticks))
+        for st in spam_ticks:
+            idx = tick_to_idx.get(st, n_turns - 1)
+            local_r[idx] += per_stop
+            local_tags[idx].append("stop_spam")
+
+    # Assign terminal task & duplex outcomes to the final turn so gamma=1.0 conserves r_total.
+    terminal_r = float(ep["r_task"]) + float(ep["r_duplex"])
+    local_r[-1] += terminal_r
+    if ep["strict_pass"]:
+        local_tags[-1].append("strict_pass")
+    elif ep["delta_mcr"] > 0.0:
+        local_tags[-1].append("partial_dmcr")
+    if ep["diagnostics"]["premature_done"]:
+        local_tags[-1].append("premature_done")
+    if ep["r_duplex"] < 0.0:
+        local_tags[-1].append("duplex_penalty")
+
+    g_vals = [0.0 for _ in range(n_turns)]
+    running = 0.0
+    for i in range(n_turns - 1, -1, -1):
+        running = local_r[i] + g * running
+        g_vals[i] = running
+    return [
+        {
+            "turn_idx": i,
+            "tick": ticks_seen[i],
+            "r_t": round(local_r[i], 4),
+            "g_t": round(g_vals[i], 4),
+            "events": local_tags[i],
+        }
+        for i in range(n_turns)
+    ]
+
+
 def _discover_eval_files(roots: list[str]) -> list[Path]:
     found: set[Path] = set()
     for root in roots:
