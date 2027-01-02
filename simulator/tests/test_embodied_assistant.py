@@ -4270,6 +4270,89 @@ class EmbodiedAssistantTest(unittest.TestCase):
             self.assertEqual(proto._sim_clock.superseded, [])
             self.assertGreater(len(proto._tk["t_human_s"]), 0)
             self.assertTrue(gw.update_live_context.called)
+            # Verify eval_counters exports supervisor_think_wait_s when accumulated in Mode 2.
+            proto._n["supervisor_think_wait_s"] = 12.345
+            proto._role_mode = "embodied_assistant"
+            ev_c = bel.eval_counters(proto, backend)
+            self.assertAlmostEqual(ev_c["supervisor_think_wait_s"], 12.345, places=3)
+
+    def test_restore_manip_snapshot_neutralizes_openable_frames_and_reapplies_controller(self) -> None:
+        from unittest import mock
+        try:
+            from simulator.environment import isaac_env as ie_mod
+        except Exception as exc:
+            self.skipTest(f"isaac_env unavailable in this env: {exc}")
+
+        applied: list[tuple[dict, dict]] = []
+        fake_er = types.SimpleNamespace(
+            _apply_openable_state=lambda ctrls, st: applied.append((dict(ctrls), dict(st)))
+        )
+        fake_reset = types.SimpleNamespace(restore_graspable_poses=lambda _s, _p: None)
+        f0 = types.SimpleNamespace(openable_key="unit_fridge")
+        f1 = types.SimpleNamespace(openable_key="unit_fridge")
+        fake_env_obj = types.SimpleNamespace(
+            st=None,
+            motion=types.SimpleNamespace(frames=[f0, f1]),
+            reports=[],
+            report_detail={},
+            report_frame_span={},
+            report_state={},
+        )
+        fake_scene = types.SimpleNamespace(held=set(), on={}, inside={}, open_objs=set(), entities={})
+        ctrl_fridge = {"kind": "revolute", "cur_angle": 1.5}
+        ctrl_other = {"kind": "revolute", "cur_angle": 0.9}
+        ie = object.__new__(ie_mod.IsaacEnv)
+        ie.env = fake_env_obj
+        ie.scene_obj = fake_scene
+        ie.ctx = {"controllers": {"unit_fridge": ctrl_fridge, "other_door": ctrl_other}}
+        ie._step_out = []
+        ie._world_epoch = 1
+        ie._fk_clear = lambda: None
+        snap = {
+            "frame_start": 1,
+            "state": None,
+            "poses": {},
+            "held": set(),
+            "on": {},
+            "inside": {},
+            "open_objs": set(),
+            "dynamic": {},
+            "entity_groundings": {},
+            "controller_states": {"unit_fridge": ("__dict__", {"cur_angle": 0.0})},
+            "reports": [],
+            "report_detail": {},
+            "report_frame_span": {},
+            "report_state": {},
+            "step_out": [],
+            "world_epoch": 1,
+        }
+        with (
+            mock.patch.dict(sys.modules, {"episode_runtime": fake_er}),
+            mock.patch.object(ie_mod, "_reset", fake_reset),
+        ):
+            ie._restore_manip_snapshot(snap, restore_frames=False, keep_body_pose=True)
+        # Pre-manip frame f0 untouched; preempted manip frame f1 neutralized.
+        self.assertEqual(f0.openable_key, "unit_fridge")
+        self.assertIsNone(f1.openable_key)
+        self.assertEqual(len(applied), 1)
+        self.assertEqual(set(applied[0][0].keys()), {"unit_fridge"})
+        self.assertEqual(applied[0][1], {"unit_fridge": 0.0})
+        self.assertEqual(ctrl_other["cur_angle"], 0.9)
+
+    def test_scene_state_is_unmoved_false_when_held(self) -> None:
+        try:
+            from simulator.physical_world.scene_state import Pred, SceneState
+        except Exception as exc:
+            self.skipTest(f"scene_state unavailable in this env: {exc}")
+        sc = SceneState()
+        sc.motion_max_m["skin_cream"] = 0.0
+        sc.motion_max_deg["skin_cream"] = 0.0
+        sc.tracked_unmoved.add("skin_cream")
+        self.assertTrue(sc.is_unmoved("skin_cream"))
+        sc.held.add("skin_cream")
+        self.assertFalse(sc.is_unmoved("skin_cream"))
+        rels = sc.relations(source="declared")
+        self.assertNotIn((Pred.UNMOVED, "skin_cream", None), rels)
 
 
 if __name__ == "__main__":

@@ -1557,6 +1557,8 @@ class SceneState:
         return angle >= float(entity.meta.get("raised_angle_threshold_deg", 45.0))
 
     def is_unmoved(self, name: str) -> bool:
+        if name in self.held:
+            return False
         self.note_motion((name,))
         return (
             self.motion_max_m.get(name, float("inf")) <= 0.02
@@ -1709,7 +1711,10 @@ class SceneState:
             rel = {
                 row
                 for row in rel
-                if not (row[0] in {Pred.ON, Pred.INSIDE} and row[1] in self.held)
+                if not (
+                    row[0] in {Pred.ON, Pred.INSIDE, Pred.UNMOVED}
+                    and row[1] in self.held
+                )
             }
         return rel
 

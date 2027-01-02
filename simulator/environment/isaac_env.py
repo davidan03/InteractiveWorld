@@ -1935,6 +1935,12 @@ class IsaacEnv:
             )
         if restore_frames:
             del env.motion.frames[int(snap["frame_start"]) :]
+        else:
+            # Neutralize openable replay metadata on kept preempted frames so later FK
+            # replay cannot re-open/re-close the canceled manipulation's joint.
+            for fr in env.motion.frames[int(snap["frame_start"]) :]:
+                if getattr(fr, "openable_key", None) is not None:
+                    fr.openable_key = None
         env.st = copy.deepcopy(snap["state"])
         if saved_body is not None and env.st is not None:
             (
@@ -1966,6 +1972,7 @@ class IsaacEnv:
                 if len(g_vals) >= 4 and hasattr(ent, "meta") and g_vals[3] is not None:
                     ent.meta = copy.deepcopy(g_vals[3])
         controllers = self.ctx.get("controllers") or {}
+        restored_openable: dict[str, float] = {}
         for k, (attr, val) in (snap.get("controller_states") or {}).items():
             ctrl = controllers.get(k)
             if ctrl is None:
@@ -1973,11 +1980,20 @@ class IsaacEnv:
             if attr == "__dict__" and isinstance(ctrl, dict) and isinstance(val, dict):
                 for dk, dv in val.items():
                     ctrl[dk] = copy.deepcopy(dv)
+                if ctrl.get("kind") == "revolute" and "cur_angle" in ctrl:
+                    restored_openable[str(k)] = float(ctrl["cur_angle"])
+                elif "cur_disp" in ctrl:
+                    restored_openable[str(k)] = float(ctrl["cur_disp"])
             elif hasattr(ctrl, attr):
                 try:
                     setattr(ctrl, attr, copy.deepcopy(val))
                 except Exception:  # noqa: BLE001
                     pass
+        if restored_openable:
+            import episode_runtime
+
+            subset = {k: controllers[k] for k in restored_openable if k in controllers}
+            episode_runtime._apply_openable_state(subset, restored_openable)
         env.reports = list(snap["reports"])
         env.report_detail = dict(snap["report_detail"])
         env.report_frame_span = dict(snap["report_frame_span"])

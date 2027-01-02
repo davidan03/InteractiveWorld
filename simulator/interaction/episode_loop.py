@@ -5835,6 +5835,9 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
                 "supervisor_error": int(n.get("supervisor_error", 0)),
                 "supervisor_silence": int(n.get("supervisor_silence", 0)),
                 "supervisor_done": int(n.get("supervisor_done", 0)),
+                "supervisor_think_wait_s": round(
+                    float(n.get("supervisor_think_wait_s", 0.0) or 0.0), 3
+                ),
                 "prologue_step_failures": int(n.get("prologue_step_failures", 0)),
                 "nl_grounding_ok": int(n.get("nl_grounding_ok", 0)),
                 "nl_grounding_fail": int(n.get("nl_grounding_fail", 0)),

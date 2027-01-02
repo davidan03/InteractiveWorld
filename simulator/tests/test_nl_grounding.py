@@ -1271,6 +1271,23 @@ class NLResolutionTest(unittest.TestCase):
         self.assertEqual(res_2arg.sim_commands, ())
         self.assertIn("single destination", res_2arg.error_message.lower())
 
+    def test_spatial_cue_strips_trailing_side_on_disambiguated_query(self) -> None:
+        obs = {
+            "_visible_object_keys_full": ["left_counter", "right_counter"],
+            "_visible_object_spatial": {
+                "left_counter": {"ndc_x": -0.55, "ndc_y": 0.0, "dist_m": 2.0},
+                "right_counter": {"ndc_x": 0.60, "ndc_y": 0.0, "dist_m": 2.0},
+            },
+        }
+        desc = {"left_counter": "countertop", "right_counter": "countertop"}
+        res = parse_and_resolve_nl_skills(
+            'go_to("counter on the right side of the room, near the window with the outdoor view")',
+            obs,
+            desc,
+        )
+        self.assertEqual(res.sim_commands, ("[Walk] <right_counter> (1)",))
+        self.assertEqual(res.grounding_results[0].spatial_tiebreak, "right")
+
 
 if __name__ == "__main__":
     unittest.main()

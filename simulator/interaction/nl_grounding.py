@@ -118,11 +118,14 @@ for _gi, _grp in enumerate(_SYNONYM_GROUPS):
     for _tok in _grp:
         _TOKEN_TO_SYN_GROUP[_tok] = _gi
 
+_SIDE_OF_ROOM_OPT = (
+    r"(?:\s+side(?:\s+of\s+(?:the\s+)?(?:room|kitchen|bedroom|dining\s+room|living\s+room|hallway|space|area|view|screen|frame))?)?"
+)
 _SPATIAL_CUE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("left", re.compile(r"\b(?:leftmost|on\s+the\s+left|to\s+the\s+left|far\s+left|left)\b", re.IGNORECASE)),
-    ("right", re.compile(r"\b(?:rightmost|on\s+the\s+right|to\s+the\s+right|far\s+right|right)\b", re.IGNORECASE)),
-    ("closest", re.compile(r"\b(?:closest|nearest|frontmost|in\s+front|front)\b", re.IGNORECASE)),
-    ("farthest", re.compile(r"\b(?:farthest|furthest|backmost|in\s+the\s+back|back|rear)\b", re.IGNORECASE)),
+    ("left", re.compile(rf"\b(?:leftmost|(?:on\s+the|to\s+the|far)?\s*left{_SIDE_OF_ROOM_OPT})\b", re.IGNORECASE)),
+    ("right", re.compile(rf"\b(?:rightmost|(?:on\s+the|to\s+the|far)?\s*right{_SIDE_OF_ROOM_OPT})\b", re.IGNORECASE)),
+    ("closest", re.compile(r"\b(?:closest|nearest|frontmost|in\s+front|front(?:\s+side)?)\b", re.IGNORECASE)),
+    ("farthest", re.compile(r"\b(?:farthest|furthest|backmost|in\s+the\s+back|back(?:\s+side)?|rear(?:\s+side)?)\b", re.IGNORECASE)),
     ("top", re.compile(r"\b(?:topmost|uppermost|highest|upper|top)\b", re.IGNORECASE)),
     ("bottom", re.compile(r"\b(?:bottommost|lowermost|lowest|lower|bottom)\b", re.IGNORECASE)),
 )
