@@ -27,6 +27,7 @@ import io
 import logging
 import math
 import os
+import random
 import re
 import shutil
 import struct
@@ -34,9 +35,17 @@ import subprocess
 import tempfile
 import time
 import wave
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from simulator.interaction.audio_aug import (
+    AudioAugConfig,
+    augment_pcm16,
+    inject_hesitation,
+    simulate_streaming_prefix,
+)
 
 TTS_MODES: tuple[str, ...] = ("off", "estimated", "kokoro", "piper", "espeak")
 TOKENIZER_MODES: tuple[str, ...] = ("off", "passthrough", "mimi", "encodec", "whisper")
@@ -169,6 +178,17 @@ class AudioConfig:
     asr_beam_size: int = 5
     asr_normalize_acronyms: bool = False
     audio_boundary_mode: str = "hybrid"
+    audio_aug: bool = False
+    audio_aug_seed: int = 0
+    audio_aug_held_out_voices: bool = False
+    audio_aug_snr_min_db: float = 5.0
+    audio_aug_snr_max_db: float = 25.0
+    audio_aug_noise_prob: float = 0.85
+    audio_aug_dropout_prob: float = 0.30
+    audio_aug_hesitation_prob: float = 0.25
+    audio_aug_speed_min: float = 0.8
+    audio_aug_speed_max: float = 1.25
+    audio_aug_partial_prob: float = 0.0
 
     def __post_init__(self) -> None:
         if self.tts_mode not in TTS_MODES:
@@ -208,6 +228,34 @@ class AudioConfig:
             raise ValueError("base_overhead_s must be >= 0")
         if self.kokoro_speed <= 0.0 or self.human_kokoro_speed <= 0.0:
             raise ValueError("kokoro_speed and human_kokoro_speed must be > 0")
+        for name in (
+            "audio_aug_snr_min_db",
+            "audio_aug_snr_max_db",
+            "audio_aug_noise_prob",
+            "audio_aug_dropout_prob",
+            "audio_aug_hesitation_prob",
+            "audio_aug_speed_min",
+            "audio_aug_speed_max",
+            "audio_aug_partial_prob",
+        ):
+            if not math.isfinite(float(getattr(self, name))):
+                raise ValueError(f"{name} must be finite")
+        if not (0.0 <= self.audio_aug_partial_prob <= 1.0):
+            raise ValueError("audio_aug_partial_prob must be in [0, 1]")
+        if self.audio_aug:
+            self.build_audio_aug_config()
+
+    def build_audio_aug_config(self) -> AudioAugConfig:
+        return AudioAugConfig(
+            enabled=bool(self.audio_aug),
+            speed_min=float(self.audio_aug_speed_min),
+            speed_max=float(self.audio_aug_speed_max),
+            snr_min_db=float(self.audio_aug_snr_min_db),
+            snr_max_db=float(self.audio_aug_snr_max_db),
+            noise_prob=float(self.audio_aug_noise_prob),
+            dropout_prob=float(self.audio_aug_dropout_prob),
+            hesitation_prob=float(self.audio_aug_hesitation_prob),
+        )
 
     @property
     def enabled(self) -> bool:
@@ -265,6 +313,55 @@ class AudioConfig:
             )
             .strip()
             .lower(),
+            audio_aug=bool(getattr(args, "audio_aug", False)),
+            audio_aug_seed=int(
+                getattr(args, "audio_aug_seed", None)
+                if getattr(args, "audio_aug_seed", None) is not None
+                else (getattr(args, "seed", 0) or 0)
+            ),
+            audio_aug_held_out_voices=bool(
+                getattr(args, "audio_aug_held_out_voices", False)
+            ),
+            audio_aug_snr_min_db=float(
+                getattr(args, "audio_aug_snr_min_db", 5.0)
+                if getattr(args, "audio_aug_snr_min_db", None) is not None
+                else 5.0
+            ),
+            audio_aug_snr_max_db=float(
+                getattr(args, "audio_aug_snr_max_db", 25.0)
+                if getattr(args, "audio_aug_snr_max_db", None) is not None
+                else 25.0
+            ),
+            audio_aug_noise_prob=float(
+                getattr(args, "audio_aug_noise_prob", 0.85)
+                if getattr(args, "audio_aug_noise_prob", None) is not None
+                else 0.85
+            ),
+            audio_aug_dropout_prob=float(
+                getattr(args, "audio_aug_dropout_prob", 0.30)
+                if getattr(args, "audio_aug_dropout_prob", None) is not None
+                else 0.30
+            ),
+            audio_aug_hesitation_prob=float(
+                getattr(args, "audio_aug_hesitation_prob", 0.25)
+                if getattr(args, "audio_aug_hesitation_prob", None) is not None
+                else 0.25
+            ),
+            audio_aug_speed_min=float(
+                getattr(args, "audio_aug_speed_min", 0.8)
+                if getattr(args, "audio_aug_speed_min", None) is not None
+                else 0.8
+            ),
+            audio_aug_speed_max=float(
+                getattr(args, "audio_aug_speed_max", 1.25)
+                if getattr(args, "audio_aug_speed_max", None) is not None
+                else 1.25
+            ),
+            audio_aug_partial_prob=float(
+                getattr(args, "audio_aug_partial_prob", 0.0)
+                if getattr(args, "audio_aug_partial_prob", None) is not None
+                else 0.0
+            ),
         )
 
 
@@ -1081,6 +1178,7 @@ class AudioChannel:
         self.asr_wall_s: float = 0.0
         self.tts_device: str = ""
         self.asr_device: str = ""
+        self._aug_call_idx: int = 0
 
     @property
     def enabled(self) -> bool:
@@ -1099,15 +1197,71 @@ class AudioChannel:
             return None
         if speaker == "human" and not self.config.human_tts:
             return None
+        clean_text = (text or "").strip()
+        synth_text = text
+        aug_meta: dict[str, Any] | None = None
+        utt_seed = 0
+        aug_cfg: AudioAugConfig | None = None
+        if self.config.audio_aug and speaker == "human":
+            aug_cfg = self.config.build_audio_aug_config()
+            task_crc = zlib.crc32(self.task_id.encode("utf-8")) & 0xFFFFFFFF
+            utt_seed = (
+                int(self.config.audio_aug_seed) * 1000003
+                + task_crc
+                + (int(tick) + 17) * 97
+                + self._aug_call_idx * 7919
+            ) & 0x7FFFFFFF
+            self._aug_call_idx += 1
+            synth_text, hmeta = inject_hesitation(
+                text, aug_cfg, rng=random.Random(utt_seed ^ 0x5A5A)
+            )
+            aug_meta = {
+                "hesitation": hmeta,
+                "voice": self.config.human_kokoro_voice or self.config.kokoro_voice,
+                "speed": float(self.config.human_kokoro_speed),
+            }
         t0 = time.perf_counter()
-        utt = self.tts.synthesize(text, speaker=speaker)
+        utt = self.tts.synthesize(synth_text, speaker=speaker)
         self.tts_wall_s += time.perf_counter() - t0
+        if aug_meta is not None:
+            if aug_meta["hesitation"].get("applied"):
+                utt.metadata["hesitation_text"] = synth_text
+                utt.text = clean_text
+            if utt.pcm_bytes and aug_cfg is not None:
+                aug_pcm, nmeta = augment_pcm16(
+                    utt.pcm_bytes, utt.sample_rate, aug_cfg, seed=utt_seed
+                )
+                utt.pcm_bytes = aug_pcm
+                aug_meta.update(nmeta)
+            else:
+                aug_meta["applied"] = bool(aug_meta["hesitation"].get("applied"))
         tts_dev = str(getattr(self.tts, "_device", "") or "")
         if tts_dev:
             self.tts_device = tts_dev
         t1 = time.perf_counter()
         utt = self.tokenizer.encode(utt)
         self.asr_wall_s += time.perf_counter() - t1
+        if aug_meta is not None:
+            partial_applied = False
+            partial_frac: float | None = None
+            if (
+                self.config.audio_aug_partial_prob > 0.0
+                and utt.asr_text is not None
+                and len(utt.asr_text.split()) >= 4
+            ):
+                p_rng = random.Random(utt_seed ^ 0xA5A5)
+                if p_rng.random() < self.config.audio_aug_partial_prob:
+                    partial_frac = round(p_rng.uniform(0.45, 0.85), 3)
+                    aug_meta["full_asr_text"] = utt.asr_text
+                    utt.asr_text = simulate_streaming_prefix(
+                        utt.asr_text, partial_frac
+                    )
+                    partial_applied = True
+            aug_meta["partial_asr_applied"] = partial_applied
+            aug_meta["partial_asr_fraction"] = partial_frac
+            if partial_applied or aug_meta["hesitation"].get("applied"):
+                aug_meta["applied"] = True
+            utt.metadata["audio_aug"] = aug_meta
         asr_dev = str(getattr(self.tokenizer, "_device", "") or "")
         if asr_dev:
             self.asr_device = asr_dev
@@ -1133,6 +1287,8 @@ class AudioChannel:
             utt.write_wav(out_file)
             wav_path_str = str(out_file)
         record = {"tick": rec_tick, **utt.summary_dict()}
+        if aug_meta is not None:
+            record["audio_aug"] = dict(aug_meta)
         if opening:
             record["channel"] = "opening"
         if utt.asr_text is not None:
@@ -1263,4 +1419,38 @@ class AudioChannel:
         out["asr_wall_s"] = round(self.asr_wall_s, 3)
         out["tts_device"] = self.tts_device
         out["asr_device"] = self.asr_device
+        if self.config.audio_aug:
+            aug_recs = [
+                r["audio_aug"]
+                for r in self.records
+                if isinstance(r.get("audio_aug"), dict)
+            ]
+            snrs = [
+                float(a["actual_snr_db"])
+                for a in aug_recs
+                if isinstance(a.get("actual_snr_db"), (int, float))
+            ]
+            out["audio_aug"] = {
+                "enabled": True,
+                "held_out_voices": bool(self.config.audio_aug_held_out_voices),
+                "human_voice": self.config.human_kokoro_voice or self.config.kokoro_voice,
+                "human_speed": round(float(self.config.human_kokoro_speed), 3),
+                "utterances_augmented": sum(1 for a in aug_recs if a.get("applied")),
+                "utterances_total": len(aug_recs),
+                "hesitations_injected": sum(
+                    1
+                    for a in aug_recs
+                    if isinstance(a.get("hesitation"), dict)
+                    and a["hesitation"].get("applied")
+                ),
+                "total_dropouts": sum(int(a.get("n_dropouts") or 0) for a in aug_recs),
+                "partial_asr_applied": sum(
+                    1 for a in aug_recs if a.get("partial_asr_applied")
+                ),
+                "mean_actual_snr_db": (
+                    round(sum(snrs) / len(snrs), 3) if snrs else None
+                ),
+                "min_actual_snr_db": round(min(snrs), 3) if snrs else None,
+                "max_actual_snr_db": round(max(snrs), 3) if snrs else None,
+            }
         return out

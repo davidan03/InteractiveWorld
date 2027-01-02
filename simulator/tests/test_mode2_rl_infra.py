@@ -173,6 +173,11 @@ class Mode2RewardTest(unittest.TestCase):
         self.assertEqual(res_spam["diagnostics"]["excess_self_stops"], 3)
         self.assertAlmostEqual(res_spam["components"]["stop_spam"], -0.45, places=3)
 
+        ev_spam_loop = _make_ev(sup_err=0, sup_int=0, self_stop=28)
+        res_spam_loop = mr.score_episode(ev_spam_loop)
+        self.assertEqual(res_spam_loop["diagnostics"]["excess_self_stops"], 28)
+        self.assertAlmostEqual(res_spam_loop["components"]["stop_spam"], -1.0, places=3)
+
         ev_dup = _make_ev(talk_over_s=30.0, nl_ok=0, nl_fail=10)
         cfg = mr.RewardConfig(duplex_weight=10.0)
         res_dup = mr.score_episode(ev_dup, cfg=cfg)

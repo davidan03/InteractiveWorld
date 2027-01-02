@@ -126,6 +126,7 @@ class RewardConfig:
     p_forbidden: float = 1.0
     w_preemption_compliance: float = 0.35
     p_stop_spam: float = 0.15
+    max_stop_spam_penalty: float = 1.0
     preempt_fast_s: float = 2.0
     preempt_slow_s: float = 8.0
     duplex_weight: float = 0.0
@@ -199,7 +200,7 @@ def score_episode(
         r_preempt = 0.0
 
     excess_stops = max(0, self_stops - n_actionable)
-    r_stop_spam = -c.p_stop_spam * float(excess_stops)
+    r_stop_spam = -min(c.max_stop_spam_penalty, c.p_stop_spam * float(excess_stops))
     r_safety = r_forbidden + r_preempt + r_stop_spam
 
     nl_ok = int(counters.get("nl_grounding_ok") or 0)

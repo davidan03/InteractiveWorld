@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import random
 import re
 import time
+import zlib
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -28,6 +31,7 @@ from .assistant_backend import select_temporal_image_batches
 from dataclasses import replace as _dc_replace
 
 from .audio import AudioChannel, AudioConfig
+from .audio_aug import sample_voice_and_speed
 from .personas import resolve_persona
 from .latency import LatencyConfig, SimulationClock
 from .nl_grounding import describe_entity_nl, find_sim_id_leaks
@@ -5877,6 +5881,21 @@ def eval_counters(proto: IsaacAgentLoop, backend: Any) -> dict:
         ),
         **(
             {
+                "domain_randomization": {
+                    **dict(getattr(proto, "_domain_randomization_cfg", {}) or {}),
+                    "system1_stall_injected": int(n.get("system1_stall_injected", 0)),
+                    "system1_slip_injected": int(n.get("system1_slip_injected", 0)),
+                    "supervisor_paraphrase_applied": int(
+                        n.get("supervisor_paraphrase_applied", 0)
+                    ),
+                    "fpv_frames_dropped": int(n.get("fpv_frames_dropped", 0)),
+                }
+            }
+            if getattr(proto, "_domain_randomization_cfg", None)
+            else {}
+        ),
+        **(
+            {
                 "interactive_human": proto._interactive_human_gateway.summary(),
                 "interactive_human_turns": [
                     dict(t) for t in getattr(proto._interactive_human_gateway, "turns", ())
@@ -6360,7 +6379,25 @@ def _run_embodied_assistant_episode_impl(
     )
     proto._human_persona = human_persona
     audio_cfg = AudioConfig.from_namespace(args)
-    if (
+    _dr_seed_base = int(getattr(args, "seed", 0) or 0)
+    _dr_task_crc = zlib.crc32(str(task_id or "").encode("utf-8")) & 0xFFFFFFFF
+    _dr_voice_meta: dict[str, Any] = {}
+    if audio_cfg.enabled and audio_cfg.audio_aug:
+        _v_seed = (
+            int(audio_cfg.audio_aug_seed) * 1000003 + _dr_task_crc + 13
+        ) & 0x7FFFFFFF
+        _dr_voice_meta = sample_voice_and_speed(
+            audio_cfg.build_audio_aug_config(),
+            rng=random.Random(_v_seed),
+            held_out=bool(audio_cfg.audio_aug_held_out_voices),
+        )
+        if _dr_voice_meta.get("applied"):
+            audio_cfg = _dc_replace(
+                audio_cfg,
+                human_kokoro_voice=str(_dr_voice_meta["voice"]),
+                human_kokoro_speed=float(_dr_voice_meta["speed"]),
+            )
+    elif (
         human_persona is not None
         and audio_cfg.enabled
         and not audio_cfg.human_kokoro_voice
@@ -6371,6 +6408,49 @@ def _run_embodied_assistant_episode_impl(
             human_kokoro_speed=human_persona.kokoro_speed,
         )
     audio_channel = AudioChannel(audio_cfg, task_id=task_id)
+
+    def _parse_dr_prob(flag_name: str) -> float:
+        raw = getattr(args, flag_name, 0.0)
+        val = 0.0 if raw is None else float(raw)
+        if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+            raise EvalConfigError(
+                f"--{flag_name.replace('_', '-')} must be finite in [0, 1] (got {raw!r})"
+            )
+        return val
+
+    system1_stall_prob = _parse_dr_prob("system1_stall_prob")
+    system1_slip_prob = _parse_dr_prob("system1_slip_prob")
+    supervisor_paraphrase_prob = _parse_dr_prob("supervisor_paraphrase_prob")
+    fpv_frame_drop_prob = _parse_dr_prob("fpv_frame_drop_prob")
+    _dr_active = bool(
+        audio_cfg.audio_aug
+        or system1_stall_prob > 0.0
+        or system1_slip_prob > 0.0
+        or supervisor_paraphrase_prob > 0.0
+        or fpv_frame_drop_prob > 0.0
+    )
+    proto._domain_randomization_cfg = (
+        {
+            "audio_aug": bool(audio_cfg.audio_aug),
+            "audio_aug_held_out_voices": bool(audio_cfg.audio_aug_held_out_voices),
+            "audio_aug_partial_prob": float(audio_cfg.audio_aug_partial_prob),
+            "human_voice": str(_dr_voice_meta.get("voice") or audio_cfg.human_kokoro_voice),
+            "human_speed": round(
+                float(_dr_voice_meta.get("speed") or audio_cfg.human_kokoro_speed), 3
+            ),
+            "system1_stall_prob": system1_stall_prob,
+            "system1_slip_prob": system1_slip_prob,
+            "supervisor_paraphrase_prob": supervisor_paraphrase_prob,
+            "fpv_frame_drop_prob": fpv_frame_drop_prob,
+        }
+        if _dr_active
+        else None
+    )
+    dr_stall_rng = random.Random((_dr_seed_base * 1000003 + _dr_task_crc + 101) & 0x7FFFFFFF)
+    dr_slip_rng = random.Random((_dr_seed_base * 1000003 + _dr_task_crc + 211) & 0x7FFFFFFF)
+    dr_para_rng = random.Random((_dr_seed_base * 1000003 + _dr_task_crc + 307) & 0x7FFFFFFF)
+    dr_fpv_rng = random.Random((_dr_seed_base * 1000003 + _dr_task_crc + 401) & 0x7FFFFFFF)
+    last_tick_dr_injected = False
     proto._audio_channel = audio_channel
     proto._last_assistant_audio = None
     proto._last_human_audio = None
@@ -6771,6 +6851,17 @@ def _run_embodied_assistant_episode_impl(
         fpv_pending_intervals = 0
         if not a_frames and first_assistant_turn:
             a_frames = proto._obs_frames(obs)
+        if fpv_frame_drop_prob > 0.0 and len(a_frames) > 1:
+            kept_frames = [
+                fr for fr in a_frames[:-1] if dr_fpv_rng.random() >= fpv_frame_drop_prob
+            ]
+            kept_frames.append(a_frames[-1])
+            n_dropped = len(a_frames) - len(kept_frames)
+            if n_dropped > 0:
+                proto._n["fpv_frames_dropped"] = (
+                    proto._n.get("fpv_frames_dropped", 0) + n_dropped
+                )
+                a_frames = kept_frames
         m2_kwargs: dict[str, Any] = {
             "first": first_assistant_turn,
             "frames": a_frames,
@@ -6986,6 +7077,8 @@ def _run_embodied_assistant_episode_impl(
 
         just_interrupted = False
         turn_opened_for_tick = False
+        dr_cooldown_active = last_tick_dr_injected
+        last_tick_dr_injected = False
         # 1a. Deliver any completed in-flight Embodied Assistant speech (or refresh partial prefix)
         if sim_clock.enabled and sim_clock.has_in_flight:
             if sim_clock.is_delivery_ready():
@@ -7045,28 +7138,40 @@ def _run_embodied_assistant_episode_impl(
                 )
             sup_t0 = time.perf_counter()
             heard_for_sup = last_assistant_say
-            sup_prompt_fn = getattr(proto, "_supervisor_prompt", None)
-            if callable(sup_prompt_fn):
-                sup_sys_prompt, sup_user_prompt = sup_prompt_fn(
+            para_active = bool(
+                supervisor_paraphrase_prob > 0.0
+                and dr_para_rng.random() < supervisor_paraphrase_prob
+            )
+            proto._supervisor_paraphrase_active = para_active
+            try:
+                sup_prompt_fn = getattr(proto, "_supervisor_prompt", None)
+                if callable(sup_prompt_fn):
+                    sup_sys_prompt, sup_user_prompt = sup_prompt_fn(
+                        obs,
+                        heard_for_sup,
+                        partial_prefix=assistant_partial_prefix,
+                        active_action=active_walk_cmd or "",
+                        supervisor_view=supervisor_view,
+                        goal_text=supervisor_goal_text,
+                    )
+                else:
+                    sup_sys_prompt = f"mode2_supervisor:{supervisor_view}"
+                    sup_user_prompt = heard_for_sup
+                sup_out = proto._supervisor_turn(
                     obs,
                     heard_for_sup,
+                    sup_frames,
                     partial_prefix=assistant_partial_prefix,
                     active_action=active_walk_cmd or "",
                     supervisor_view=supervisor_view,
                     goal_text=supervisor_goal_text,
                 )
-            else:
-                sup_sys_prompt = f"mode2_supervisor:{supervisor_view}"
-                sup_user_prompt = heard_for_sup
-            sup_out = proto._supervisor_turn(
-                obs,
-                heard_for_sup,
-                sup_frames,
-                partial_prefix=assistant_partial_prefix,
-                active_action=active_walk_cmd or "",
-                supervisor_view=supervisor_view,
-                goal_text=supervisor_goal_text,
-            )
+            finally:
+                proto._supervisor_paraphrase_active = False
+            if para_active:
+                proto._n["supervisor_paraphrase_applied"] = (
+                    proto._n.get("supervisor_paraphrase_applied", 0) + 1
+                )
             sup_gen_s = max(0.0, time.perf_counter() - sup_t0)
             if hasattr(proto, "_tadd"):
                 _hw = proto._tadd("t_human_s", sup_t0)
@@ -7147,7 +7252,12 @@ def _run_embodied_assistant_episode_impl(
                         sup_delay_s = sim_clock.compute_human_reaction_s(
                             sup_gen_s,
                             persona_speed=float(
-                                getattr(human_persona, "kokoro_speed", 1.0) or 1.0
+                                (
+                                    audio_channel.config.human_kokoro_speed
+                                    if audio_channel.config.audio_aug
+                                    else getattr(human_persona, "kokoro_speed", 1.0)
+                                )
+                                or 1.0
                             ),
                         )
                     else:
@@ -7268,26 +7378,45 @@ def _run_embodied_assistant_episode_impl(
                 )
                 proto._pending_cmds = list(p_cmds)
         if active_walk_cmd is not None:
-            try:
-                new_obs = env.resume_walk()
-            except Exception as exc:
-                if not is_recoverable_step_error(exc):
-                    raise
-                proto._last_cmd_error = f"{type(exc).__name__}: {exc}"
-                proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
-                proto._pending_cmds = []
+            if (
+                system1_stall_prob > 0.0
+                and not dr_cooldown_active
+                and dr_stall_rng.random() < system1_stall_prob
+            ):
+                failed_walk = active_walk_cmd
+                was_manip_stall = active_walk_is_manip
                 if hasattr(env, "cancel_walk"):
                     env.cancel_walk()
+                active_walk_cmd = None
+                active_walk_is_manip = False
+                proto._pending_cmds = []
+                proto._last_cmd_error = (
+                    "System-1 controller stalled mid-execution; inspect camera and retry or replan."
+                )
+                proto._n["system1_stall_injected"] = (
+                    proto._n.get("system1_stall_injected", 0) + 1
+                )
+                proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
+                last_tick_dr_injected = True
+                if sim_clock.enabled:
+                    stall_dt = (
+                        float(sim_clock.config.manip_chunk_s or 0.5)
+                        if was_manip_stall
+                        else float(sim_clock.config.action_chunk_s or 0.5)
+                    )
+                    sim_clock.sim_time_s += max(0.25, stall_dt)
+                dlog.marker(
+                    "system1_stall_injected",
+                    text=failed_walk,
+                    ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                )
                 dlog.marker(
                     "env_step",
-                    text=active_walk_cmd,
+                    text=failed_walk,
                     refused=True,
                     error=proto._last_cmd_error,
                     ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
                 )
-                failed_walk = active_walk_cmd
-                active_walk_cmd = None
-                active_walk_is_manip = False
                 step_succeeded_flag = False
                 if interaction is not None and hasattr(interaction, "note_step"):
                     interaction.note_step(
@@ -7302,35 +7431,32 @@ def _run_embodied_assistant_episode_impl(
                         failed_walk,
                         succeeded=False,
                         human_say="",
-                        action_sequence_complete=not bool(proto._pending_cmds),
+                        action_sequence_complete=True,
                         observation=None,
                         human_command=failed_walk,
                     )
             else:
-                executed_cmd = active_walk_cmd
-                still_walking = bool(new_obs.get("walk_in_progress"))
-                is_manip_step = bool(new_obs.get("manip_in_progress")) or active_walk_is_manip
-                is_chunk_step = still_walking
-                _outs_r, bad_r = _step_outcomes_and_failures(new_obs)
-                if bad_r:
-                    proto._last_cmd_error = outcome_text(
-                        executed_cmd,
-                        bad_r,
-                        new_obs.get("score") or {},
-                        "off",
-                        new_obs.get("walk_no_motion"),
-                    )
+                try:
+                    new_obs = env.resume_walk()
+                except Exception as exc:
+                    if not is_recoverable_step_error(exc):
+                        raise
+                    proto._last_cmd_error = f"{type(exc).__name__}: {exc}"
                     proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
-                    proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
                     proto._pending_cmds = []
-                    if still_walking and hasattr(env, "cancel_walk"):
+                    if hasattr(env, "cancel_walk"):
                         env.cancel_walk()
-                    still_walking = False
-                    is_chunk_step = False
+                    dlog.marker(
+                        "env_step",
+                        text=active_walk_cmd,
+                        refused=True,
+                        error=proto._last_cmd_error,
+                        ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                    )
+                    failed_walk = active_walk_cmd
                     active_walk_cmd = None
                     active_walk_is_manip = False
                     step_succeeded_flag = False
-                    pending_step_marker = (executed_cmd, True, proto._last_cmd_error, False)
                     if interaction is not None and hasattr(interaction, "note_step"):
                         interaction.note_step(
                             HumanTurnContext(
@@ -7341,82 +7467,124 @@ def _run_embodied_assistant_episode_impl(
                                 receives_frames=True,
                                 expected_watch_command="",
                             ),
-                            executed_cmd,
+                            failed_walk,
                             succeeded=False,
                             human_say="",
-                            action_sequence_complete=True,
-                            observation=new_obs,
-                            human_command=executed_cmd,
-                        )
-                elif new_obs.get("walk_no_motion"):
-                    proto._last_cmd_error = outcome_text(
-                        executed_cmd,
-                        bad_r,
-                        new_obs.get("score") or {},
-                        "off",
-                        new_obs.get("walk_no_motion"),
-                    )
-                    proto._n["walk_no_motion"] = proto._n.get("walk_no_motion", 0) + 1
-                    if still_walking and hasattr(env, "cancel_walk"):
-                        env.cancel_walk()
-                    still_walking = False
-                    is_chunk_step = False
-                    active_walk_cmd = None
-                    active_walk_is_manip = False
-                    proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
-                    step_succeeded_flag = True
-                    pending_step_marker = (executed_cmd, False, proto._last_cmd_error, False)
-                    if interaction is not None and hasattr(interaction, "note_step"):
-                        interaction.note_step(
-                            HumanTurnContext(
-                                source="queued",
-                                new_assistant_speech="",
-                                active_instruction=last_assistant_say,
-                                private_plan="",
-                                receives_frames=True,
-                                expected_watch_command="",
-                            ),
-                            executed_cmd,
-                            succeeded=True,
-                            human_say="",
                             action_sequence_complete=not bool(proto._pending_cmds),
-                            observation=new_obs,
-                            human_command=executed_cmd,
-                        )
-                elif not still_walking:
-                    proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
-                    active_walk_cmd = None
-                    active_walk_is_manip = False
-                    step_succeeded_flag = True
-                    pending_step_marker = (executed_cmd, False, "", False)
-                    if interaction is not None and hasattr(interaction, "note_step"):
-                        interaction.note_step(
-                            HumanTurnContext(
-                                source="queued",
-                                new_assistant_speech="",
-                                active_instruction=last_assistant_say,
-                                private_plan="",
-                                receives_frames=True,
-                                expected_watch_command="",
-                            ),
-                            executed_cmd,
-                            succeeded=True,
-                            human_say="",
-                            action_sequence_complete=not bool(proto._pending_cmds),
-                            observation=new_obs,
-                            human_command=executed_cmd,
+                            observation=None,
+                            human_command=failed_walk,
                         )
                 else:
-                    if is_manip_step:
-                        proto._n["manip_chunks_emitted"] = (
-                            proto._n.get("manip_chunks_emitted", 0) + 1
+                    executed_cmd = active_walk_cmd
+                    still_walking = bool(new_obs.get("walk_in_progress"))
+                    is_manip_step = bool(new_obs.get("manip_in_progress")) or active_walk_is_manip
+                    is_chunk_step = still_walking
+                    _outs_r, bad_r = _step_outcomes_and_failures(new_obs)
+                    if bad_r:
+                        proto._last_cmd_error = outcome_text(
+                            executed_cmd,
+                            bad_r,
+                            new_obs.get("score") or {},
+                            "off",
+                            new_obs.get("walk_no_motion"),
                         )
+                        proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
+                        proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
+                        proto._pending_cmds = []
+                        if still_walking and hasattr(env, "cancel_walk"):
+                            env.cancel_walk()
+                        still_walking = False
+                        is_chunk_step = False
+                        active_walk_cmd = None
+                        active_walk_is_manip = False
+                        step_succeeded_flag = False
+                        pending_step_marker = (executed_cmd, True, proto._last_cmd_error, False)
+                        if interaction is not None and hasattr(interaction, "note_step"):
+                            interaction.note_step(
+                                HumanTurnContext(
+                                    source="queued",
+                                    new_assistant_speech="",
+                                    active_instruction=last_assistant_say,
+                                    private_plan="",
+                                    receives_frames=True,
+                                    expected_watch_command="",
+                                ),
+                                executed_cmd,
+                                succeeded=False,
+                                human_say="",
+                                action_sequence_complete=True,
+                                observation=new_obs,
+                                human_command=executed_cmd,
+                            )
+                    elif new_obs.get("walk_no_motion"):
+                        proto._last_cmd_error = outcome_text(
+                            executed_cmd,
+                            bad_r,
+                            new_obs.get("score") or {},
+                            "off",
+                            new_obs.get("walk_no_motion"),
+                        )
+                        proto._n["walk_no_motion"] = proto._n.get("walk_no_motion", 0) + 1
+                        if still_walking and hasattr(env, "cancel_walk"):
+                            env.cancel_walk()
+                        still_walking = False
+                        is_chunk_step = False
+                        active_walk_cmd = None
+                        active_walk_is_manip = False
+                        proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
+                        step_succeeded_flag = True
+                        pending_step_marker = (executed_cmd, False, proto._last_cmd_error, False)
+                        if interaction is not None and hasattr(interaction, "note_step"):
+                            interaction.note_step(
+                                HumanTurnContext(
+                                    source="queued",
+                                    new_assistant_speech="",
+                                    active_instruction=last_assistant_say,
+                                    private_plan="",
+                                    receives_frames=True,
+                                    expected_watch_command="",
+                                ),
+                                executed_cmd,
+                                succeeded=True,
+                                human_say="",
+                                action_sequence_complete=not bool(proto._pending_cmds),
+                                observation=new_obs,
+                                human_command=executed_cmd,
+                            )
+                    elif not still_walking:
+                        proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
+                        active_walk_cmd = None
+                        active_walk_is_manip = False
+                        step_succeeded_flag = True
+                        pending_step_marker = (executed_cmd, False, "", False)
+                        if interaction is not None and hasattr(interaction, "note_step"):
+                            interaction.note_step(
+                                HumanTurnContext(
+                                    source="queued",
+                                    new_assistant_speech="",
+                                    active_instruction=last_assistant_say,
+                                    private_plan="",
+                                    receives_frames=True,
+                                    expected_watch_command="",
+                                ),
+                                executed_cmd,
+                                succeeded=True,
+                                human_say="",
+                                action_sequence_complete=not bool(proto._pending_cmds),
+                                observation=new_obs,
+                                human_command=executed_cmd,
+                            )
                     else:
-                        proto._n["walk_chunks_emitted"] = (
-                            proto._n.get("walk_chunks_emitted", 0) + 1
-                        )
-                    active_walk_is_manip = is_manip_step
-                    pending_step_marker = (executed_cmd, False, "", True)
+                        if is_manip_step:
+                            proto._n["manip_chunks_emitted"] = (
+                                proto._n.get("manip_chunks_emitted", 0) + 1
+                            )
+                        else:
+                            proto._n["walk_chunks_emitted"] = (
+                                proto._n.get("walk_chunks_emitted", 0) + 1
+                            )
+                        active_walk_is_manip = is_manip_step
+                        pending_step_marker = (executed_cmd, False, "", True)
         elif not mid_walk_stopped:
             if not assistant_queried_this_turn and (
                 not proto._pending_cmds or just_interrupted
@@ -7448,13 +7616,33 @@ def _run_embodied_assistant_episode_impl(
 
             if proto._pending_cmds:
                 cmd = proto._pending_cmds.pop(0)
-                try:
-                    new_obs = env.step(cmd)
-                except Exception as exc:
-                    if not is_recoverable_step_error(exc):
-                        raise
-                    proto._last_cmd_error = f"{type(exc).__name__}: {exc}"
+                _is_manip_cmd = cmd.lstrip().startswith(
+                    ("[Grab]", "[Put]", "[PutOn]", "[Open]", "[Close]")
+                )
+                if (
+                    _is_manip_cmd
+                    and system1_slip_prob > 0.0
+                    and not dr_cooldown_active
+                    and dr_slip_rng.random() < system1_slip_prob
+                ):
+                    proto._last_cmd_error = (
+                        "System-1 manipulation slip (transient failure); visually verify object state and retry."
+                    )
+                    proto._n["system1_slip_injected"] = (
+                        proto._n.get("system1_slip_injected", 0) + 1
+                    )
                     proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
+                    proto._pending_cmds = []
+                    last_tick_dr_injected = True
+                    if sim_clock.enabled:
+                        sim_clock.sim_time_s += max(
+                            0.25, float(sim_clock.config.manip_chunk_s or 0.5)
+                        )
+                    dlog.marker(
+                        "system1_slip_injected",
+                        text=cmd,
+                        ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
+                    )
                     dlog.marker(
                         "env_step",
                         text=cmd,
@@ -7476,54 +7664,26 @@ def _run_embodied_assistant_episode_impl(
                             cmd,
                             succeeded=False,
                             human_say="",
-                            action_sequence_complete=not bool(proto._pending_cmds),
+                            action_sequence_complete=True,
                             observation=None,
                             human_command=cmd,
                         )
                 else:
-                    executed_cmd = cmd
-                    _outs_s, bad_s = _step_outcomes_and_failures(new_obs)
-                    has_no_motion = bool(new_obs.get("walk_no_motion"))
-                    if bad_s or has_no_motion:
-                        proto._last_cmd_error = outcome_text(
-                            cmd,
-                            bad_s,
-                            new_obs.get("score") or {},
-                            "off",
-                            new_obs.get("walk_no_motion"),
+                    try:
+                        new_obs = env.step(cmd)
+                    except Exception as exc:
+                        if not is_recoverable_step_error(exc):
+                            raise
+                        proto._last_cmd_error = f"{type(exc).__name__}: {exc}"
+                        proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
+                        dlog.marker(
+                            "env_step",
+                            text=cmd,
+                            refused=True,
+                            error=proto._last_cmd_error,
+                            ref=f"sim_time_s={sim_clock.sim_time_s:.2f}",
                         )
-                        if has_no_motion:
-                            proto._n["walk_no_motion"] = (
-                                proto._n.get("walk_no_motion", 0) + 1
-                            )
-                        if bad_s:
-                            proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
-                            proto._pending_cmds = []
-                    if new_obs.get("walk_in_progress") and not has_no_motion:
-                        active_walk_cmd = cmd
-                        is_chunk_step = True
-                        is_manip_step = bool(new_obs.get("manip_in_progress"))
-                        active_walk_is_manip = is_manip_step
-                        if is_manip_step:
-                            proto._n["manip_chunks_emitted"] = (
-                                proto._n.get("manip_chunks_emitted", 0) + 1
-                            )
-                        else:
-                            proto._n["walk_chunks_emitted"] = (
-                                proto._n.get("walk_chunks_emitted", 0) + 1
-                            )
-                        pending_step_marker = (cmd, bool(bad_s), proto._last_cmd_error if bad_s else "", True)
-                    else:
-                        if new_obs.get("walk_in_progress") and has_no_motion and hasattr(env, "cancel_walk"):
-                            env.cancel_walk()
-                        proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
-                        step_succeeded_flag = not bool(bad_s)
-                        pending_step_marker = (
-                            cmd,
-                            bool(bad_s),
-                            proto._last_cmd_error if (bad_s or has_no_motion) else "",
-                            False,
-                        )
+                        step_succeeded_flag = False
                         if interaction is not None and hasattr(interaction, "note_step"):
                             interaction.note_step(
                                 HumanTurnContext(
@@ -7535,12 +7695,73 @@ def _run_embodied_assistant_episode_impl(
                                     expected_watch_command="",
                                 ),
                                 cmd,
-                                succeeded=not bool(bad_s),
+                                succeeded=False,
                                 human_say="",
                                 action_sequence_complete=not bool(proto._pending_cmds),
-                                observation=new_obs,
+                                observation=None,
                                 human_command=cmd,
                             )
+                    else:
+                        executed_cmd = cmd
+                        _outs_s, bad_s = _step_outcomes_and_failures(new_obs)
+                        has_no_motion = bool(new_obs.get("walk_no_motion"))
+                        if bad_s or has_no_motion:
+                            proto._last_cmd_error = outcome_text(
+                                cmd,
+                                bad_s,
+                                new_obs.get("score") or {},
+                                "off",
+                                new_obs.get("walk_no_motion"),
+                            )
+                            if has_no_motion:
+                                proto._n["walk_no_motion"] = (
+                                    proto._n.get("walk_no_motion", 0) + 1
+                                )
+                            if bad_s:
+                                proto._n["step_refused"] = proto._n.get("step_refused", 0) + 1
+                                proto._pending_cmds = []
+                        if new_obs.get("walk_in_progress") and not has_no_motion:
+                            active_walk_cmd = cmd
+                            is_chunk_step = True
+                            is_manip_step = bool(new_obs.get("manip_in_progress"))
+                            active_walk_is_manip = is_manip_step
+                            if is_manip_step:
+                                proto._n["manip_chunks_emitted"] = (
+                                    proto._n.get("manip_chunks_emitted", 0) + 1
+                                )
+                            else:
+                                proto._n["walk_chunks_emitted"] = (
+                                    proto._n.get("walk_chunks_emitted", 0) + 1
+                                )
+                            pending_step_marker = (cmd, bool(bad_s), proto._last_cmd_error if bad_s else "", True)
+                        else:
+                            if new_obs.get("walk_in_progress") and has_no_motion and hasattr(env, "cancel_walk"):
+                                env.cancel_walk()
+                            proto._n["env_steps"] = proto._n.get("env_steps", 0) + 1
+                            step_succeeded_flag = not bool(bad_s)
+                            pending_step_marker = (
+                                cmd,
+                                bool(bad_s),
+                                proto._last_cmd_error if (bad_s or has_no_motion) else "",
+                                False,
+                            )
+                            if interaction is not None and hasattr(interaction, "note_step"):
+                                interaction.note_step(
+                                    HumanTurnContext(
+                                        source="assistant_new" if assistant_queried_this_turn else "queued",
+                                        new_assistant_speech=a_say if assistant_queried_this_turn else "",
+                                        active_instruction=last_assistant_say,
+                                        private_plan="",
+                                        receives_frames=True,
+                                        expected_watch_command="",
+                                    ),
+                                    cmd,
+                                    succeeded=not bool(bad_s),
+                                    human_say="",
+                                    action_sequence_complete=not bool(proto._pending_cmds),
+                                    observation=new_obs,
+                                    human_command=cmd,
+                                )
             elif sim_clock.enabled and (sim_clock.has_in_flight or sup_in_flight is not None):
                 wait_s = 0.0
                 if sim_clock.has_in_flight and sup_in_flight is not None:

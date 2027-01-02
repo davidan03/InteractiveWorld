@@ -2631,6 +2631,84 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="audio_only omits spoken transcript text when raw WAV audio is attached for omni assistants (default: hybrid)",
     )
     parser.add_argument(
+        "--audio-aug",
+        action="store_true",
+        default=False,
+        help="enable deterministic Mode-2 RL audio/voice/noise/hesitation augmentation on human speech (default: off)",
+    )
+    parser.add_argument(
+        "--audio-aug-seed",
+        type=int,
+        default=None,
+        help="seed for Mode-2 audio augmentation (defaults to --seed)",
+    )
+    parser.add_argument(
+        "--audio-aug-held-out-voices",
+        action="store_true",
+        default=False,
+        help="sample human Kokoro voices from the held-out eval voice pool when --audio-aug is enabled",
+    )
+    parser.add_argument(
+        "--audio-aug-snr-min-db",
+        type=float,
+        default=5.0,
+        help="minimum ambient noise SNR in dB when --audio-aug is enabled (default: 5.0)",
+    )
+    parser.add_argument(
+        "--audio-aug-snr-max-db",
+        type=float,
+        default=25.0,
+        help="maximum ambient noise SNR in dB when --audio-aug is enabled (default: 25.0)",
+    )
+    parser.add_argument(
+        "--audio-aug-noise-prob",
+        type=float,
+        default=0.85,
+        help="probability of mixing ambient noise into human speech when --audio-aug is enabled (default: 0.85)",
+    )
+    parser.add_argument(
+        "--audio-aug-dropout-prob",
+        type=float,
+        default=0.30,
+        help="probability of short audio packet dropouts in human speech when --audio-aug is enabled (default: 0.30)",
+    )
+    parser.add_argument(
+        "--audio-aug-hesitation-prob",
+        type=float,
+        default=0.25,
+        help="probability of inserting a spoken hesitation filler into human speech when --audio-aug is enabled (default: 0.25)",
+    )
+    parser.add_argument(
+        "--audio-aug-partial-prob",
+        type=float,
+        default=0.0,
+        help="probability of truncating human Whisper ASR transcript to a streaming prefix when --audio-aug is enabled (default: 0.0)",
+    )
+    parser.add_argument(
+        "--system1-stall-prob",
+        type=float,
+        default=0.0,
+        help="probability of injecting a transient System-1 mid-execution stall during Mode-2 chunked actions (default: 0.0)",
+    )
+    parser.add_argument(
+        "--system1-slip-prob",
+        type=float,
+        default=0.0,
+        help="probability of injecting a transient System-1 grasp/manipulation slip in Mode 2 (default: 0.0)",
+    )
+    parser.add_argument(
+        "--supervisor-paraphrase-prob",
+        type=float,
+        default=0.0,
+        help="probability per supervisor turn of requesting varied NL referring expressions in Mode 2 (default: 0.0)",
+    )
+    parser.add_argument(
+        "--fpv-frame-drop-prob",
+        type=float,
+        default=0.0,
+        help="probability of dropping non-latest FPV frames delivered to the Mode-2 assistant (default: 0.0)",
+    )
+    parser.add_argument(
         "--assistant-native-audio-out",
         action="store_true",
         default=False,

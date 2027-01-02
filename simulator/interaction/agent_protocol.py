@@ -2954,6 +2954,11 @@ class IsaacAgentLoop:
             lines.append(f'The assistant just said: "{assistant_say}"')
         else:
             lines.append("The assistant has not spoken since the previous update.")
+        if getattr(self, "_supervisor_paraphrase_active", False):
+            lines.append(
+                "When referring to objects or surfaces, use natural everyday synonyms, "
+                "colors, or spatial cues rather than repeating identical labels."
+            )
         lines.append(
             "Respond with $silent$, $interrupt$ <text>, $error$ <text>, or $done$."
         )

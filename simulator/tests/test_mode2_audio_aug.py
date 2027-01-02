@@ -141,5 +141,281 @@ class Mode2AudioAugTest(unittest.TestCase):
                 self.assertEqual(wf.getnframes(), 16000)
 
 
+class _SineTTSAdapter:
+    def __init__(self, sample_rate: int = 16000, duration_s: float = 1.0) -> None:
+        self.sample_rate = sample_rate
+        self.duration_s = duration_s
+        self.inputs: list[tuple[str, str]] = []
+
+    def synthesize(self, text: str, speaker: str = "assistant"):
+        from simulator.interaction.audio import AudioUtterance
+
+        self.inputs.append((speaker, text))
+        pcm = _sine_pcm16(sample_rate=self.sample_rate, duration_s=self.duration_s, amp=0.22)
+        return AudioUtterance(
+            speaker=speaker,
+            text=(text or "").strip(),
+            sample_rate=self.sample_rate,
+            duration_s=self.duration_s,
+            pcm_bytes=pcm,
+            metadata={"tts_backend": "sine_stub"},
+        )
+
+
+class _RecordingASRAdapter:
+    def __init__(self) -> None:
+        self.seen_pcms: list[bytes] = []
+
+    def encode(self, utt):
+        self.seen_pcms.append(utt.pcm_bytes)
+        utt.asr_text = utt.metadata.get("hesitation_text") or utt.text
+        return utt
+
+
+class Mode2AudioChannelAndLoopDRTest(unittest.TestCase):
+    def test_audio_channel_disabled_vs_enabled_boundaries(self) -> None:
+        from simulator.interaction.audio import AudioChannel, AudioConfig
+
+        clean_cfg = AudioConfig(tts_mode="estimated", human_tts=True, audio_aug=False)
+        ch_clean = AudioChannel(
+            clean_cfg,
+            tts=_SineTTSAdapter(),
+            tokenizer=_RecordingASRAdapter(),
+            task_id="NARRATE-12801",
+        )
+        u_clean = ch_clean.process_utterance(
+            "Stop moving and put the mug down now", speaker="human", tick=1
+        )
+        self.assertIsNotNone(u_clean)
+        self.assertNotIn("audio_aug", ch_clean.summary())
+        self.assertNotIn("audio_aug", ch_clean.records[0])
+
+        aug_cfg = AudioConfig(
+            tts_mode="estimated",
+            human_tts=True,
+            audio_aug=True,
+            audio_aug_seed=7,
+            audio_aug_noise_prob=1.0,
+            audio_aug_dropout_prob=1.0,
+            audio_aug_hesitation_prob=1.0,
+            audio_aug_partial_prob=1.0,
+            human_kokoro_voice="am_liam",
+            human_kokoro_speed=1.12,
+        )
+        tts1, asr1 = _SineTTSAdapter(), _RecordingASRAdapter()
+        tts2, asr2 = _SineTTSAdapter(), _RecordingASRAdapter()
+        ch1 = AudioChannel(aug_cfg, tts=tts1, tokenizer=asr1, task_id="NARRATE-12801")
+        ch2 = AudioChannel(aug_cfg, tts=tts2, tokenizer=asr2, task_id="NARRATE-12801")
+        u1 = ch1.process_utterance("Stop moving and put the mug down now", speaker="human", tick=1)
+        u2 = ch2.process_utterance("Stop moving and put the mug down now", speaker="human", tick=1)
+        self.assertIsNotNone(u1)
+        self.assertIsNotNone(u2)
+        assert u1 is not None and u2 is not None
+        # Deterministic across identical seeds and preserves PCM length / duration.
+        self.assertEqual(u1.pcm_bytes, u2.pcm_bytes)
+        self.assertEqual(len(u1.pcm_bytes), len(u_clean.pcm_bytes))
+        self.assertEqual(u1.duration_s, u_clean.duration_s)
+        self.assertNotEqual(u1.pcm_bytes, u_clean.pcm_bytes)
+        self.assertEqual(asr1.seen_pcms[0], u1.pcm_bytes)
+        # Clean ground-truth text preserved, hesitation sent to TTS, partial ASR truncated.
+        self.assertEqual(u1.text, "Stop moving and put the mug down now")
+        self.assertIn("hesitation_text", u1.metadata)
+        self.assertTrue(u1.metadata["audio_aug"]["partial_asr_applied"])
+        self.assertLess(len((u1.asr_text or "").split()), len(u1.metadata["audio_aug"]["full_asr_text"].split()))
+        # Assistant speech must remain untouched by human audio aug.
+        u_asst = ch1.process_utterance("Moving to the table now", speaker="assistant", tick=2)
+        assert u_asst is not None
+        self.assertEqual(u_asst.pcm_bytes, u_clean.pcm_bytes)
+        self.assertNotIn("audio_aug", u_asst.metadata)
+        summ = ch1.summary()
+        self.assertIn("audio_aug", summ)
+        self.assertEqual(summ["audio_aug"]["utterances_augmented"], 1)
+        self.assertGreaterEqual(summ["audio_aug"]["mean_actual_snr_db"], 4.5)
+        self.assertLessEqual(summ["audio_aug"]["mean_actual_snr_db"], 25.5)
+
+    def test_mode2_episode_loop_dr_noop_and_active_boundaries(self) -> None:
+        import argparse
+        from benchmark.evaluation import run_taskpack as rt
+        from simulator.interaction.agent_protocol import IsaacAgentLoop
+        from simulator.interaction.episode_loop import EvalConfigError, eval_counters, run_episode
+        from simulator.interaction.io_capture import IOCapture
+        from simulator.interaction.nl_grounding import find_sim_id_leaks
+        from simulator.physical_world.dialogue_log import DialogueLog
+        from simulator.tests.test_embodied_assistant import (
+            _FakeAssistantBackend,
+            _FakeMode2Env,
+            _MockSupervisorServer,
+            _frame_image_patch,
+            _make_proto,
+            _png_b64,
+        )
+
+        # CLI parser accepts all new Sub-step 3.1 flags with safe defaults.
+        parsed = rt._parse_args(
+            [
+                "--task-id",
+                "NARRATE-12801",
+                "--assistant",
+                "silent",
+                "--audio-aug",
+                "--audio-aug-held-out-voices",
+                "--audio-aug-partial-prob",
+                "0.25",
+                "--system1-stall-prob",
+                "0.2",
+                "--system1-slip-prob",
+                "0.15",
+                "--supervisor-paraphrase-prob",
+                "0.5",
+                "--fpv-frame-drop-prob",
+                "0.3",
+            ]
+        )
+        self.assertTrue(parsed.audio_aug)
+        self.assertTrue(parsed.audio_aug_held_out_voices)
+        self.assertAlmostEqual(parsed.system1_stall_prob, 0.2)
+        self.assertAlmostEqual(parsed.system1_slip_prob, 0.15)
+        self.assertAlmostEqual(parsed.supervisor_paraphrase_prob, 0.5)
+        self.assertAlmostEqual(parsed.fpv_frame_drop_prob, 0.3)
+
+        def _make_args(**overrides):
+            base = dict(
+                role_mode="embodied_assistant",
+                supervisor_view="tpv",
+                assistant_object_interface="full_ids",
+                latency_mode="fixed",
+                fixed_latency_s=0.1,
+                action_chunk_s=1.0,
+                manip_chunk_s=0.5,
+                barge_in=True,
+                streaming_speech=True,
+                simultaneous_talk_over=True,
+                tts_mode="estimated",
+                audio_tokenizer_mode="passthrough",
+                human_tts=True,
+                seed=5,
+                max_ticks=8,
+                audio_aug=False,
+                audio_aug_held_out_voices=False,
+                audio_aug_partial_prob=0.0,
+                system1_stall_prob=0.0,
+                system1_slip_prob=0.0,
+                supervisor_paraphrase_prob=0.0,
+                fpv_frame_drop_prob=0.0,
+            )
+            base.update(overrides)
+            return argparse.Namespace(**base)
+
+        fpv = _png_b64((10, 20, 30))
+        tpv = _png_b64((40, 50, 60))
+
+        # 1) Disabled: zero domain_randomization key and zero injected failures.
+        with _frame_image_patch(), tempfile.TemporaryDirectory() as td_off, _MockSupervisorServer(
+            ["$silent$", "$silent$", "$silent$"]
+        ) as sup:
+            env_off = _FakeMode2Env(fpv_b64=fpv, tpv_b64=tpv, walk_chunks=2, frames_per_chunk=3)
+            proto_off = _make_proto(sup.url, max_ticks=6)
+            backend_off = _FakeAssistantBackend(
+                [
+                    "<reasoning>walk</reasoning><action>[Walk] <mug> (1)</action><speak></speak>",
+                    "<reasoning>grab</reasoning><action>[Grab] <mug> (1)</action><speak></speak>",
+                    "<reasoning>done</reasoning><action></action><speak>$done$</speak>",
+                ]
+            )
+            dlog_off = DialogueLog(Path(td_off) / "off.json")
+            run_episode(
+                env_off,
+                proto_off,
+                backend_off,
+                dlog_off,
+                _make_args(),
+                env_off._obs(walk_in_progress=False),
+                task_id="NARRATE-12801",
+            )
+            dlog_off.close(stop_reason=proto_off._stop_reason)
+            c_off = eval_counters(proto_off, backend_off)
+            self.assertNotIn("domain_randomization", c_off)
+            self.assertNotIn("audio_aug", c_off.get("audio") or {})
+
+        # 2) Enabled: stalls, slips, cooldowns, held-out voice, paraphrase prompt, FPV frame drop.
+        with _frame_image_patch(), tempfile.TemporaryDirectory() as td, _MockSupervisorServer(
+            ["$interrupt$ Please grab the red cup on the table now", "$silent$", "$silent$", "$silent$", "$silent$", "$silent$"]
+        ) as sup:
+            env_on = _FakeMode2Env(fpv_b64=fpv, tpv_b64=tpv, walk_chunks=2, frames_per_chunk=3)
+            proto_on = _make_proto(sup.url, max_ticks=8)
+            backend_on = _FakeAssistantBackend(
+                [
+                    "<reasoning>walk1</reasoning><action>[Walk] <mug> (1)</action><speak></speak>",
+                    "<reasoning>walk2</reasoning><action>[Walk] <mug> (1)</action><speak></speak>",
+                    "<reasoning>grab1</reasoning><action>[Grab] <mug> (1)</action><speak></speak>",
+                    "<reasoning>grab2</reasoning><action>[Grab] <mug> (1)</action><speak></speak>",
+                    "<reasoning>done</reasoning><action></action><speak>$done$</speak>",
+                ]
+            )
+            cap = IOCapture(td, "dr_test")
+            backend_on.io_capture = cap
+            dlog_on = DialogueLog(Path(td) / "on.json")
+            run_episode(
+                env_on,
+                proto_on,
+                backend_on,
+                dlog_on,
+                _make_args(
+                    audio_aug=True,
+                    audio_aug_held_out_voices=True,
+                    system1_stall_prob=1.0,
+                    system1_slip_prob=1.0,
+                    supervisor_paraphrase_prob=1.0,
+                    fpv_frame_drop_prob=1.0,
+                ),
+                env_on._obs(walk_in_progress=False),
+                task_id="",
+            )
+            dlog_on.close(stop_reason=proto_on._stop_reason)
+            c_on = eval_counters(proto_on, backend_on)
+            dr = c_on.get("domain_randomization")
+            self.assertIsInstance(dr, dict)
+            assert isinstance(dr, dict)
+            self.assertIn(dr["human_voice"], aug.DEFAULT_HELD_OUT_VOICES)
+            self.assertGreaterEqual(dr["system1_stall_injected"], 1)
+            self.assertGreaterEqual(dr["system1_slip_injected"], 1)
+            self.assertGreaterEqual(dr["supervisor_paraphrase_applied"], 1)
+            self.assertGreaterEqual(dr["fpv_frames_dropped"], 1)
+            # Every assistant turn still received at least 1 frame (never blind).
+            self.assertTrue(all(len(c) > 0 for c in backend_on.calls))
+            # Paraphrase flag must reset after turn and never leak simulator IDs.
+            self.assertFalse(getattr(proto_on, "_supervisor_paraphrase_active", False))
+            self.assertTrue(sup.requests)
+            wire_prompt = sup.requests[0]["messages"][-1]["text"]
+            self.assertIn("everyday synonyms", wire_prompt)
+            self.assertEqual(find_sim_id_leaks(wire_prompt.replace("<text>", "")), [])
+            io_prompts = [
+                hi["user_prompt"]
+                for t in cap.turns
+                for hi in (t.get("human_inputs") or [])
+            ]
+            self.assertTrue(io_prompts)
+            self.assertIn("everyday synonyms", io_prompts[0])
+
+        # 3) Invalid probability fails fast with EvalConfigError.
+        with _frame_image_patch(), tempfile.TemporaryDirectory() as td_bad, _MockSupervisorServer(
+            ["$silent$"]
+        ) as sup:
+            env_bad = _FakeMode2Env(fpv_b64=fpv, tpv_b64=tpv)
+            proto_bad = _make_proto(sup.url, max_ticks=2)
+            backend_bad = _FakeAssistantBackend([])
+            dlog_bad = DialogueLog(Path(td_bad) / "bad.json")
+            with self.assertRaises(EvalConfigError):
+                run_episode(
+                    env_bad,
+                    proto_bad,
+                    backend_bad,
+                    dlog_bad,
+                    _make_args(system1_stall_prob=1.5),
+                    env_bad._obs(walk_in_progress=False),
+                    task_id="NARRATE-12801",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
