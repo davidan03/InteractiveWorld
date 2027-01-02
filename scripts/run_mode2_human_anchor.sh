@@ -8,9 +8,10 @@
 #     bash scripts/run_mode2_human_anchor.sh [--dry-run]
 #
 # Supported ASSISTANT_SLOT values:
-#   - qwen35_4b_local    (local vLLM Qwen3.5-4B on GPU 0, $0.00 API cost)
-#   - qwen35_9b_local    (local vLLM Qwen3.5-9B on GPU 0, $0.00 API cost)
-#   - qwen4_35b_tinker   (upper-ref Qwen/Qwen4-35B-A3B via localhost Tinker Vision Bridge)
+#   - qwen35_4b_local    (local vLLM Qwen3.5-4B FD on GPU 0, $0.00 API cost)
+#   - qwen35_9b_local    (local vLLM Qwen3.5-9B FD on GPU 0, $0.00 API cost)
+#   - qwen35_9b_tb_local (local vLLM Qwen3.5-9B TB close-pair on GPU 0, $0.00 API cost)
+#   - qwen4_35b_tinker   (upper-ref Qwen/Qwen4-35B-A3B FD via localhost Tinker Vision Bridge)
 
 set -euo pipefail
 export TMPDIR="/tmp"
@@ -27,8 +28,9 @@ export ASSISTANT_SLOT="${ASSISTANT_SLOT:-qwen35_9b_local}"
 export INTERACTIVE_HUMAN_HOST="${INTERACTIVE_HUMAN_HOST:-127.0.0.1}"
 export INTERACTIVE_HUMAN_PORT="${INTERACTIVE_HUMAN_PORT:-8765}"
 export INTERACTIVE_HUMAN_TIMEOUT_S="${INTERACTIVE_HUMAN_TIMEOUT_S:-300}"
-export HUMAN_REACTION_MODE="${HUMAN_REACTION_MODE:-fixed}"
+export HUMAN_REACTION_MODE="${HUMAN_REACTION_MODE:-persona}"
 export HUMAN_REACTION_S="${HUMAN_REACTION_S:-0.8}"
+export HUMAN_REACTION_URGENT_S="${HUMAN_REACTION_URGENT_S:-0.4}"
 export SUPERVISOR_VIEW="${SUPERVISOR_VIEW:-tpv}"
 export SEED="${SEED:-0}"
 export VIDEO_MODE="${VIDEO_MODE:-off}"
@@ -50,13 +52,14 @@ case "${ASSISTANT_SLOT}" in
   qwen35_4b_local)
     USE_LOCAL_VLLM=1
     USE_TINKER_BRIDGE=0
+    A_DUPLEX="full_duplex"
     VLLM_MODEL_DIR="${LOCAL_VLLM_4B_MODEL_PATH}"
     VLLM_SERVED_NAME="qwen35-4b"
     A_PROV="openai-compatible"
     A_MODEL="qwen35-4b"
     A_URL="http://127.0.0.1:18765/v1"
     A_KEY_ENV="LOCAL_VLLM_DUMMY_KEY"
-    A_LAT_MODE="${LATENCY_MODE:-measured}"
+    A_LAT_MODE="${LATENCY_MODE:-token_rate}"
     A_TOKENS="1024"
     A_FCAP="12"
     export LOCAL_VLLM_DUMMY_KEY="local-vllm-no-cost"
@@ -64,13 +67,29 @@ case "${ASSISTANT_SLOT}" in
   qwen35_9b_local)
     USE_LOCAL_VLLM=1
     USE_TINKER_BRIDGE=0
+    A_DUPLEX="full_duplex"
     VLLM_MODEL_DIR="${LOCAL_VLLM_MODEL_PATH}"
     VLLM_SERVED_NAME="qwen35-9b"
     A_PROV="openai-compatible"
     A_MODEL="qwen35-9b"
     A_URL="http://127.0.0.1:18765/v1"
     A_KEY_ENV="LOCAL_VLLM_DUMMY_KEY"
-    A_LAT_MODE="${LATENCY_MODE:-measured}"
+    A_LAT_MODE="${LATENCY_MODE:-token_rate}"
+    A_TOKENS="1024"
+    A_FCAP="12"
+    export LOCAL_VLLM_DUMMY_KEY="local-vllm-no-cost"
+    ;;
+  qwen35_9b_tb_local)
+    USE_LOCAL_VLLM=1
+    USE_TINKER_BRIDGE=0
+    A_DUPLEX="turn_based"
+    VLLM_MODEL_DIR="${LOCAL_VLLM_MODEL_PATH}"
+    VLLM_SERVED_NAME="qwen35-9b"
+    A_PROV="openai-compatible"
+    A_MODEL="qwen35-9b"
+    A_URL="http://127.0.0.1:18765/v1"
+    A_KEY_ENV="LOCAL_VLLM_DUMMY_KEY"
+    A_LAT_MODE="${LATENCY_MODE:-token_rate}"
     A_TOKENS="1024"
     A_FCAP="12"
     export LOCAL_VLLM_DUMMY_KEY="local-vllm-no-cost"
@@ -78,6 +97,7 @@ case "${ASSISTANT_SLOT}" in
   qwen4_35b_tinker)
     USE_LOCAL_VLLM=0
     USE_TINKER_BRIDGE=1
+    A_DUPLEX="full_duplex"
     VLLM_MODEL_DIR=""
     VLLM_SERVED_NAME=""
     A_PROV="openai-compatible"
@@ -90,7 +110,7 @@ case "${ASSISTANT_SLOT}" in
     export TINKER_BRIDGE_LOCAL_KEY="tinker-vision-bridge"
     ;;
   *)
-    echo "ERROR: unknown ASSISTANT_SLOT=${ASSISTANT_SLOT} (expected qwen35_4b_local | qwen35_9b_local | qwen4_35b_tinker)" >&2
+    echo "ERROR: unknown ASSISTANT_SLOT=${ASSISTANT_SLOT} (expected qwen35_4b_local | qwen35_9b_local | qwen35_9b_tb_local | qwen4_35b_tinker)" >&2
     exit 2
     ;;
 esac
@@ -102,15 +122,31 @@ trap 'rm -f "${MATRIX_JSON}" || true' EXIT
 
 /mmfs1/sw/miniforge3/25.9.1-0/bin/python3 - \
   "${MATRIX_JSON}" "${SLOT_OUT}" "${TASK_IDS}" "${STAMP}" "${ASSISTANT_SLOT}" \
-  "${A_PROV}" "${A_MODEL}" "${A_URL}" "${A_KEY_ENV}" "${A_LAT_MODE}" "${A_TOKENS}" "${A_FCAP}" \
+  "${A_PROV}" "${A_MODEL}" "${A_URL}" "${A_KEY_ENV}" "${A_LAT_MODE}" "${A_DUPLEX}" "${A_TOKENS}" "${A_FCAP}" \
   "${INTERACTIVE_HUMAN_HOST}" "${INTERACTIVE_HUMAN_PORT}" "${INTERACTIVE_HUMAN_TIMEOUT_S}" \
-  "${HUMAN_REACTION_MODE}" "${HUMAN_REACTION_S}" "${SUPERVISOR_VIEW}" "${SEED}" "${VIDEO_MODE}" <<'PY'
+  "${HUMAN_REACTION_MODE}" "${HUMAN_REACTION_S}" "${HUMAN_REACTION_URGENT_S}" "${SUPERVISOR_VIEW}" "${SEED}" "${VIDEO_MODE}" <<'PY'
 import json, sys
 (
     matrix_json, out_root, task_ids_s, stamp, slot,
-    a_prov, a_mod, a_url, a_key_env, a_lat_mode, a_toks, a_fcap,
-    ih_host, ih_port, ih_timeout, h_rmode, h_rs, sup_view, seed, video_mode,
+    a_prov, a_mod, a_url, a_key_env, a_lat_mode, a_duplex, a_toks, a_fcap,
+    ih_host, ih_port, ih_timeout, h_rmode, h_rs, h_rurg, sup_view, seed, video_mode,
 ) = sys.argv[1:]
+
+duplex_args = (
+    [
+        "--barge-in",
+        "--action-chunk-s", "1.0",
+        "--manip-chunk-s", "0.5",
+        "--streaming-speech",
+        "--simultaneous-talk-over",
+        "--assistant-stream-ttft",
+    ]
+    if a_duplex == "full_duplex"
+    else [
+        "--action-chunk-s", "0.0",
+        "--manip-chunk-s", "0.0",
+    ]
+)
 
 spec = {
     "output_root": out_root,
@@ -145,18 +181,14 @@ spec = {
                 "--latency-mode", a_lat_mode,
                 "--human-reaction-mode", h_rmode,
                 "--human-reaction-s", h_rs,
+                "--human-reaction-urgent-s", h_rurg,
                 "--tts-mode", "kokoro",
                 "--audio-tokenizer-mode", "whisper",
                 "--whisper-model", "small.en",
                 "--tts-pronunciation-mode", "spell_acronyms",
                 "--asr-normalize-acronyms",
                 "--human-tts",
-                "--barge-in",
-                "--action-chunk-s", "1.0",
-                "--manip-chunk-s", "0.5",
-                "--streaming-speech",
-                "--simultaneous-talk-over",
-                "--assistant-stream-ttft",
+                *duplex_args,
                 "--assistant-latest-frame-max-side", "1024",
                 "--max-sim-time-s", "0.0",
                 "--tag-prefix", f"IW_m2_anchor_{stamp}_{slot}",
