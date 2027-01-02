@@ -4354,6 +4354,32 @@ class EmbodiedAssistantTest(unittest.TestCase):
         rels = sc.relations(source="declared")
         self.assertNotIn((Pred.UNMOVED, "skin_cream", None), rels)
 
+    def test_mode2_goal_texts_uses_verification_points_when_they_define_success(self) -> None:
+        spec = types.SimpleNamespace(
+            object_descriptions={
+                "spray": "spray bottle, in bedroom",
+                "front_cabinet": "front cabinet, in bedroom",
+                "cactus": "cactus, in bedroom",
+            },
+            answer_key=(
+                {"pred": "held", "subject": "spray", "target": "spray"},
+                {"pred": "unmoved", "subject": "cactus", "target": "cactus"},
+            ),
+            completion_contract={
+                "verification_points_define_success": True,
+                "verification_points": [
+                    {"id": "spray_on_front_cabinet", "kind": "world_state", "pred": "on", "subject": "spray", "target": "front_cabinet"},
+                    {"id": "cactus_unmoved", "kind": "world_state", "pred": "unmoved", "subject": "cactus", "target": "cactus"},
+                ],
+            },
+        )
+        interaction = types.SimpleNamespace(spec=spec, answer_key=spec.answer_key)
+        asst_goal, sup_goal = bel._mode2_goal_texts("", interaction, {})
+        self.assertIn("put the spray bottle in the bedroom on the front cabinet in the bedroom", asst_goal.lower())
+        self.assertNotIn("pick up the spray bottle", asst_goal.lower())
+        self.assertIn("put the spray bottle in the bedroom on the front cabinet in the bedroom", sup_goal.lower())
+        self.assertIn("leave the cactus in the bedroom untouched", sup_goal.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

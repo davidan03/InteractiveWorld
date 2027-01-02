@@ -30,6 +30,22 @@ def _normalize_cmd(cmd: str) -> str:
 
 def _extract_delta_mcr(ev: dict[str, Any]) -> float:
     tg = ev.get("task_goal") or {}
+    if tg.get("verification_points_define_success") and isinstance(
+        tg.get("verification_points"), list
+    ):
+        vps = [vp for vp in tg["verification_points"] if isinstance(vp, dict)]
+        ach_vps = [
+            vp
+            for vp in vps
+            if str(vp.get("pred") or vp.get("predicate") or "").strip().lower()
+            not in {"unmoved", "closed"}
+            and str(vp.get("kind") or "").strip().lower() != "world_state_not"
+        ]
+        target_vps = ach_vps or vps
+        if target_vps:
+            return sum(1.0 for vp in target_vps if vp.get("ok") is True) / float(
+                len(target_vps)
+            )
     ss = tg.get("shared_score") if isinstance(tg.get("shared_score"), dict) else {}
     if isinstance(ss.get("progress"), (int, float)):
         return max(0.0, min(1.0, float(ss["progress"])))

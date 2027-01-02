@@ -6119,7 +6119,38 @@ def _mode2_goal_texts(
             return "object"
         return cleaned
 
-    answer_key = getattr(interaction, "answer_key", None) or getattr(spec, "answer_key", None) or ()
+    raw_answer_key = list(
+        getattr(interaction, "answer_key", None) or getattr(spec, "answer_key", None) or ()
+    )
+    cc = getattr(spec, "completion_contract", None)
+    if isinstance(cc, Mapping) and cc.get("verification_points_define_success"):
+        vp_rows: list[dict[str, str]] = []
+        vp_subjects: set[str] = set()
+        for raw_vp in cc.get("verification_points") or ():
+            if not isinstance(raw_vp, Mapping):
+                continue
+            if str(raw_vp.get("kind") or "").strip().lower() != "world_state":
+                continue
+            v_pred = str(raw_vp.get("pred") or raw_vp.get("predicate") or "").strip().lower()
+            v_subj = str(raw_vp.get("subject") or "").strip()
+            v_targ = str(raw_vp.get("target") or "").strip()
+            if v_pred and v_subj:
+                vp_rows.append({"pred": v_pred, "subject": v_subj, "target": v_targ})
+                vp_subjects.add(v_subj)
+        if vp_rows:
+            merged: list[Mapping[str, Any]] = []
+            for row in raw_answer_key:
+                if not isinstance(row, Mapping):
+                    continue
+                if str(row.get("subject") or "").strip() in vp_subjects:
+                    continue
+                merged.append(row)
+            merged.extend(vp_rows)
+            answer_key: Any = merged
+        else:
+            answer_key = raw_answer_key
+    else:
+        answer_key = raw_answer_key
     asst_clauses: list[str] = []
     sup_clauses: list[str] = []
     seen_asst: set[str] = set()

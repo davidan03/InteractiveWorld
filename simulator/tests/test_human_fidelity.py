@@ -189,6 +189,42 @@ class HumanFidelityTest(unittest.TestCase):
             self.assertAlmostEqual(c["vs_reference"]["mae"], 0.1, places=4)
             self.assertAlmostEqual(c["vs_reference"]["spearman_rho"], 1.0, places=4)
 
+    def test_vp_defined_success_does_not_inflate_world_pass_or_dmcr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            w = Path(tmp) / "workers" / "w0"
+            w.mkdir(parents=True)
+            (w / "ep1_eval.json").write_text(
+                json.dumps(
+                    {
+                        "task_id": "NARRATE-14005",
+                        "role_mode": "embodied_assistant",
+                        "eval_valid": True,
+                        "task_goal": {
+                            "met": False,
+                            "physical_met": True,
+                            "contract_world_success": False,
+                            "verification_points_define_success": True,
+                            "verification_points": [
+                                {"id": "spray_on_front_cabinet", "kind": "world_state", "pred": "on", "subject": "spray", "target": "front_cabinet", "ok": False},
+                                {"id": "cactus_unmoved", "kind": "world_state", "pred": "unmoved", "subject": "cactus", "target": "cactus", "ok": True},
+                            ],
+                            "shared_score": {"progress": 1.0},
+                        },
+                        "native_taskpack_outcome": {
+                            "contract_world_success": False,
+                            "strict_success": False,
+                        },
+                        "release_rubric_outcome": {"status": "UNSCORABLE", "strict_pass": None},
+                        "counters": {"role_mode": "embodied_assistant"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = ehf.analyze_group("vp", [tmp])
+            self.assertEqual(res["world_ok_n"], 0)
+            self.assertEqual(res["pass_n"], 0)
+            self.assertEqual(res["mean_dmcr"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

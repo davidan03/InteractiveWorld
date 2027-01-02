@@ -167,6 +167,20 @@ def _percentile(vals: list[float], q: float) -> float:
 
 def _delta_mcr(ev: dict[str, Any]) -> float:
     tg = ev.get("task_goal") or {}
+    if tg.get("verification_points_define_success") and isinstance(
+        tg.get("verification_points"), list
+    ):
+        vps = [vp for vp in tg["verification_points"] if isinstance(vp, dict)]
+        ach_vps = [
+            vp
+            for vp in vps
+            if str(vp.get("pred") or vp.get("predicate") or "").strip().lower()
+            not in {"unmoved", "closed"}
+            and str(vp.get("kind") or "").strip().lower() != "world_state_not"
+        ]
+        target_vps = ach_vps or vps
+        if target_vps:
+            return sum(1 for vp in target_vps if vp.get("ok") is True) / len(target_vps)
     shared = tg.get("shared_score")
     if isinstance(shared, dict) and isinstance(shared.get("progress"), (int, float)):
         return float(shared["progress"])
@@ -328,19 +342,23 @@ def analyze_group(label: str, patterns: list[str]) -> dict[str, Any]:
         else:
             mean_human_lat = None
 
-        world_ok = bool(
-            tg.get("met")
-            or tg.get("contract_world_success")
-            or tg.get("physical_met")
-            or native.get("contract_world_success")
-            or native.get("world_success")
-            or rel.get("world_success")
-        )
-        full_pass = bool(
-            rel.get("pass")
-            if isinstance(rel, dict) and "pass" in rel
-            else (world_ok and bool(ev.get("eval_valid")))
-        )
+        if isinstance(native, dict) and "contract_world_success" in native:
+            world_ok = bool(native["contract_world_success"])
+        elif isinstance(tg, dict) and "contract_world_success" in tg:
+            world_ok = bool(tg["contract_world_success"])
+        else:
+            world_ok = bool(
+                tg.get("met")
+                or tg.get("physical_met")
+                or native.get("world_success")
+                or rel.get("world_success")
+            )
+        if isinstance(rel, dict) and "pass" in rel:
+            full_pass = bool(rel["pass"])
+        elif isinstance(native, dict) and "strict_success" in native:
+            full_pass = bool(native["strict_success"])
+        else:
+            full_pass = bool(world_ok and bool(ev.get("eval_valid")))
         barge_list = [
             b for b in (counters.get("latency_barge_ins") or []) if isinstance(b, dict)
         ]

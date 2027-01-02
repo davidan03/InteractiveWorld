@@ -156,6 +156,17 @@ class Mode2RewardTest(unittest.TestCase):
         r_sim_stall = mr.score_episode(_make_ev(dmcr=0.0, n_env_steps=0, n_asst_turns=6, stop_reason="max_sim_time"))
         self.assertTrue(r_sim_stall["diagnostics"]["silent_stall"])
 
+        # verification_points_define_success=True must score achievement VPs, not legacy shared_score.progress.
+        ev_vp = _make_ev(dmcr=1.0, strict_pass=False, phys_ok=False, stop_reason="assistant_done")
+        ev_vp["task_goal"]["verification_points_define_success"] = True
+        ev_vp["task_goal"]["verification_points"] = [
+            {"id": "spray_on_front_cabinet", "kind": "world_state", "pred": "on", "subject": "spray", "target": "front_cabinet", "ok": False},
+            {"id": "cactus_unmoved", "kind": "world_state", "pred": "unmoved", "subject": "cactus", "target": "cactus", "ok": True},
+        ]
+        res_vp = mr.score_episode(ev_vp)
+        self.assertEqual(res_vp["delta_mcr"], 0.0)
+        self.assertAlmostEqual(res_vp["r_task"], -0.25, places=4)
+
     def test_stop_spam_and_capped_duplex_penalty(self) -> None:
         ev_spam = _make_ev(sup_err=0, sup_int=0, self_stop=3)
         res_spam = mr.score_episode(ev_spam)
