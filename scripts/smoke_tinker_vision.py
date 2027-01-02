@@ -21,7 +21,7 @@ if _REPO_ROOT not in sys.path:
 
 from simulator.interaction.api_budget import estimate_usage_cost_usd, pricing_for_model
 
-DEFAULT_TINKER_BASE_URL = "https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1"
+DEFAULT_TINKER_BASE_URL = "https://serving.thinkingmachines.dev/prod/oai/api/v1"
 
 
 def _tiny_png_b64(rgb: tuple[int, int, int] = (200, 40, 40), size: int = 16) -> str:
@@ -38,7 +38,7 @@ def _tiny_png_b64(rgb: tuple[int, int, int] = (200, 40, 40), size: int = 16) -> 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default="Qwen/Qwen4-35B-A3B")
+    parser.add_argument("--model", default="Qwen/Qwen4-35B-A3B:peft:262144:serving")
     parser.add_argument("--base-url", default=DEFAULT_TINKER_BASE_URL)
     parser.add_argument("--api-key-env", default="TINKER_API_KEY")
     parser.add_argument("--timeout-s", type=float, default=60.0)

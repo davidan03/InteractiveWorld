@@ -8,16 +8,16 @@
 #     bash scripts/run_mode2_human_anchor.sh [--dry-run]
 #
 # Supported ASSISTANT_SLOT values:
-#   - qwen35_4b_tinker   (weak anchor via Tinker)
-#   - qwen35_9b_local    (local vLLM Qwen3.5-9B on GPU 0)
-#   - qwen4_35b_tinker   (upper-ref Qwen/Qwen4-35B-A3B via Tinker)
+#   - qwen35_4b_local    (local vLLM Qwen3.5-4B on GPU 0, $0.00 API cost)
+#   - qwen35_9b_local    (local vLLM Qwen3.5-9B on GPU 0, $0.00 API cost)
+#   - qwen4_35b_tinker   (upper-ref Qwen/Qwen4-35B-A3B:peft:262144:serving via Tinker)
 
 set -euo pipefail
 export TMPDIR="/tmp"
 
 REPO_ROOT="${REPO_ROOT:-/mmfs1/gscratch/krishna/dan29/interaction-models}"
 ASSETS_ENV="/mmfs1/gscratch/krishna/dan29/interactiveworld-assets/env.sh"
-TINKER_BASE_URL="${TINKER_BASE_URL:-https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1}"
+TINKER_BASE_URL="${TINKER_BASE_URL:-https://serving.thinkingmachines.dev/prod/oai/api/v1}"
 
 # Curated 6-task short-horizon playlist (3 assistants x 6 tasks = 18 short Mode-2 eps, ~30 min total).
 DEFAULT_ANCHOR_TASKS="NARRATE-12801:FIND-16000:WATCH-14014:NARRATE-14005:FIND-14002:WATCH-16003"
@@ -33,6 +33,7 @@ export SUPERVISOR_VIEW="${SUPERVISOR_VIEW:-tpv}"
 export SEED="${SEED:-0}"
 export VIDEO_MODE="${VIDEO_MODE:-off}"
 export FINAL_OUT_ROOT="${FINAL_OUT_ROOT:?FINAL_OUT_ROOT required}"
+export LOCAL_VLLM_4B_MODEL_PATH="${LOCAL_VLLM_4B_MODEL_PATH:-/mmfs1/gscratch/krishna/dan29/hf/hub/models--Qwen--Qwen3.5-4B/snapshots/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a}"
 export LOCAL_VLLM_MODEL_PATH="${LOCAL_VLLM_MODEL_PATH:-/mmfs1/gscratch/krishna/dan29/hf/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a}"
 export VLLM_MEM_UTIL="${VLLM_MEM_UTIL:-0.55}"
 export VLLM_ENV_DIR="${VLLM_ENV_DIR:-/mmfs1/gscratch/krishna/dan29/conda/envs/vllm}"
@@ -46,17 +47,22 @@ for arg in "$@"; do
 done
 
 case "${ASSISTANT_SLOT}" in
-  qwen35_4b_tinker)
-    USE_LOCAL_VLLM=0
+  qwen35_4b_local)
+    USE_LOCAL_VLLM=1
+    VLLM_MODEL_DIR="${LOCAL_VLLM_4B_MODEL_PATH}"
+    VLLM_SERVED_NAME="qwen35-4b"
     A_PROV="openai-compatible"
-    A_MODEL="Qwen/Qwen3.5-4B"
-    A_URL="${TINKER_BASE_URL}"
-    A_KEY_ENV="TINKER_API_KEY"
+    A_MODEL="qwen35-4b"
+    A_URL="http://127.0.0.1:18765/v1"
+    A_KEY_ENV="LOCAL_VLLM_DUMMY_KEY"
     A_TOKENS="1024"
     A_FCAP="12"
+    export LOCAL_VLLM_DUMMY_KEY="local-vllm-no-cost"
     ;;
   qwen35_9b_local)
     USE_LOCAL_VLLM=1
+    VLLM_MODEL_DIR="${LOCAL_VLLM_MODEL_PATH}"
+    VLLM_SERVED_NAME="qwen35-9b"
     A_PROV="openai-compatible"
     A_MODEL="qwen35-9b"
     A_URL="http://127.0.0.1:18765/v1"
@@ -67,15 +73,17 @@ case "${ASSISTANT_SLOT}" in
     ;;
   qwen4_35b_tinker)
     USE_LOCAL_VLLM=0
+    VLLM_MODEL_DIR=""
+    VLLM_SERVED_NAME=""
     A_PROV="openai-compatible"
-    A_MODEL="Qwen/Qwen4-35B-A3B"
+    A_MODEL="Qwen/Qwen4-35B-A3B:peft:262144:serving"
     A_URL="${TINKER_BASE_URL}"
     A_KEY_ENV="TINKER_API_KEY"
     A_TOKENS="1024"
     A_FCAP="12"
     ;;
   *)
-    echo "ERROR: unknown ASSISTANT_SLOT=${ASSISTANT_SLOT} (expected qwen35_4b_tinker | qwen35_9b_local | qwen4_35b_tinker)" >&2
+    echo "ERROR: unknown ASSISTANT_SLOT=${ASSISTANT_SLOT} (expected qwen35_4b_local | qwen35_9b_local | qwen4_35b_tinker)" >&2
     exit 2
     ;;
 esac
@@ -198,8 +206,8 @@ if [[ "${USE_LOCAL_VLLM}" == "1" ]]; then
     CUDA_VISIBLE_DEVICES="${VLLM_GPU}" \
     LD_LIBRARY_PATH="${VLLM_ENV_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
     "${VLLM_PYTHON}" -u -m vllm.entrypoints.openai.api_server \
-    --model "${LOCAL_VLLM_MODEL_PATH}" \
-    --served-model-name "qwen35-9b" \
+    --model "${VLLM_MODEL_DIR}" \
+    --served-model-name "${VLLM_SERVED_NAME}" \
     --host 127.0.0.1 --port 18765 \
     --dtype bfloat16 --max-model-len 16384 \
     --gpu-memory-utilization "${VLLM_MEM_UTIL}" \

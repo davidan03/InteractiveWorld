@@ -257,6 +257,24 @@ class ApiBudgetTest(unittest.TestCase):
         self.assertEqual(g_out, 2000)
         self.assertAlmostEqual(g_cost, (1000 * 0.15 + 2000 * 0.60) / 1e6, places=7)
 
+        # Tinker Serverless Serving (:peft:262144:serving) multimodal pricing
+        self.assertEqual(
+            bud.pricing_for_model("Qwen/Qwen4-35B-A3B:peft:262144:serving"),
+            (0.12, 0.012, 0.96),
+        )
+        self.assertEqual(
+            bud.pricing_for_model("thinkingmachines/Inkling-2-Small:peft:262144:serving"),
+            (0.30, 0.03, 1.00),
+        )
+        self.assertEqual(
+            bud.pricing_for_model("zai-org/GLM-5.3-Flash:peft:262144:serving"),
+            (0.60, 0.12, 1.40),
+        )
+        self.assertEqual(
+            bud.pricing_for_model("deepseek-ai/DeepSeek-V4.1-Flash-1214:peft:262144:serving"),
+            (0.35, 0.035, 1.40),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
