@@ -72,6 +72,7 @@ export SEED="${SEED:-0}"
 export VIDEO_MODE="${VIDEO_MODE:-all}"
 export DUPLEX_MODE="${DUPLEX_MODE:-full_duplex}"
 export IO_CAPTURE="${IO_CAPTURE:-}"
+export KEEP_ASSISTANT_IO_IMAGES="${KEEP_ASSISTANT_IO_IMAGES:-0}"
 export N_ROLLOUTS="${N_ROLLOUTS:-1}"
 export LOCAL_JOB_BUDGET_USD="${LOCAL_JOB_BUDGET_USD:-8}"
 export FINAL_OUT_ROOT="${FINAL_OUT_ROOT:?FINAL_OUT_ROOT required}"
@@ -424,12 +425,15 @@ sync_back() {
   fi
   SYNCED=1
   mux_av || true
-  echo "=== Syncing ${LOCAL_OUT} -> ${FINAL_OUT_ROOT} (keeping videos/, videos_av/, *_io/ JSON & text logs, human_turn*.png) ==="
+  local rsync_excludes=(--exclude='audio/')
+  if [[ "${KEEP_ASSISTANT_IO_IMAGES}" != "1" ]]; then
+    rsync_excludes+=(--exclude='*_io/turn*_img*.png')
+  fi
+  echo "=== Syncing ${LOCAL_OUT} -> ${FINAL_OUT_ROOT} (keep_assistant_io_images=${KEEP_ASSISTANT_IO_IMAGES}) ==="
   for attempt in $(seq 1 12); do
     if mkdir -p "${FINAL_OUT_ROOT}" \
       && rsync -a \
-        --exclude='audio/' \
-        --exclude='*_io/turn*_img*.png' \
+        "${rsync_excludes[@]}" \
         "${LOCAL_OUT}/" "${FINAL_OUT_ROOT}/" \
       && { [[ ! -f "${LOCAL_BUDGET}" ]] || cp "${LOCAL_BUDGET}" "${FINAL_OUT_ROOT}/job_budget_${JID}.json"; }; then
       echo "=== Sync succeeded on attempt ${attempt} ==="
